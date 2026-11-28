@@ -81,6 +81,10 @@ __all__ = [
 
 PIN_FILE = ".dex-engine-pin"
 REPO_URL = "https://github.com/leeovery/dex"
+# uvx otherwise takes the newest interpreter on the machine, and onnxruntime
+# (faster-whisper's dependency) can trail a new CPython by months with no
+# wheels. instance/dex carries the same literal; a shim test holds them equal.
+ENGINE_PYTHON = "3.14"
 
 
 class ReleaseCheckError(RuntimeError):
@@ -334,7 +338,7 @@ def _announce(echo: Callable[[str], None], *, current: str, latest_tag: str, maj
 
 
 def _reexec_argv(repo_url: str, tag: str, *, previous: str | None) -> list[str]:
-    argv = ["uvx", "--from", f"git+{repo_url}@{tag}", "dex-sync"]
+    argv = ["uvx", "--python", ENGINE_PYTHON, "--from", f"git+{repo_url}@{tag}", "dex-sync"]
     if previous is not None:
         argv += ["--previous-pin", previous]
     return argv

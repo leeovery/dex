@@ -96,7 +96,7 @@ at a time (use your ask-user tool where available):
 Set `{instance}` = `{home}/{name}`. Scaffold it — from `{home}`:
 
 ```bash
-uvx --from git+https://github.com/leeovery/dex dex-new {name}
+uvx --python 3.14 --from git+https://github.com/leeovery/dex dex-new {name}
 ```
 
 This builds the whole instance from the engine's template: directory tree,

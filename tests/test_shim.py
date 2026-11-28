@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from dex_engine.sync import ENGINE_PYTHON
+
 SHIM = Path(__file__).resolve().parent.parent / "instance" / "dex"
 
 REPO = "git+https://github.com/leeovery/dex"
@@ -124,6 +126,12 @@ class TestPython:
     def test_the_launch_pins_python_3_14(self, shell, instance, elsewhere, fake_uvx):
         result = run_shim(shell, instance, elsewhere, fake_uvx, "sync")
         assert result.stdout.split()[:2] == ["--python", "3.14"]
+
+    def test_the_shim_and_syncs_reexec_pin_the_same_python(
+        self, shell, instance, elsewhere, fake_uvx
+    ):
+        result = run_shim(shell, instance, elsewhere, fake_uvx, "sync")
+        assert result.stdout.split()[1] == ENGINE_PYTHON
 
 
 class TestWhereThePinIsRead:

@@ -289,6 +289,8 @@ class TestBumpAndReexec:
         assert calls["exec"] == [
             [
                 "uvx",
+                "--python",
+                "3.14",
                 "--from",
                 "git+https://example.test/dex@v0.1.2",
                 "dex-sync",
@@ -320,7 +322,14 @@ class TestBumpAndReexec:
         assert report is None
         assert pin_text(inst) == f"v0.1.2 {commit_for('v0.1.2')}\n"
         assert calls["exec"] == [
-            ["uvx", "--from", "git+https://example.test/dex@v0.1.2", "dex-sync"]
+            [
+                "uvx",
+                "--python",
+                "3.14",
+                "--from",
+                "git+https://example.test/dex@v0.1.2",
+                "dex-sync",
+            ]
         ]
 
     def test_major_upgrade_announces_loudly_and_still_applies(self, inst, template):
