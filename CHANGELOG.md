@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.14] - 2026-11-28
+
+🐛 Fixed
+
+- Engine commands and `dex-sync` re-exec now run on Python 3.14 instead of the newest interpreter on the machine — avoids install failures when a brand-new Python has no `onnxruntime` wheels yet.
+
 ## [0.2.13] - 2026-10-13
 
 ✨ Added
