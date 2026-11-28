@@ -1,6 +1,6 @@
 """dex-new: scaffold a new dex instance from the engine's bundled template.
 
-``uvx --from git+https://github.com/leeovery/dex dex-new <name>``
+``uvx --python 3.14 --from git+https://github.com/leeovery/dex dex-new <name>``
 
 Creates ``./<name>``: the directory tree (tracked dirs plus the gitignored
 ``cache/``), the README and ``lens.md`` seeded with the instance's name (the
