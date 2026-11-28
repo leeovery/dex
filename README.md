@@ -296,7 +296,7 @@ for the corpus format.
 <summary><b>Under the hood</b> (for agents and the curious; humans never need this)</summary>
 
 Instances run the engine's mechanical commands via a `bin/dex` shim
-(`uvx --from git+https://github.com/leeovery/dex@<pinned-commit> dex-<cmd>`,
+(`uvx --python 3.14 --from git+https://github.com/leeovery/dex@<pinned-commit> dex-<cmd>`,
 cwd = instance root). The pin is one line in `.dex-engine-pin`, `<tag>
 <commit>`, bumped by sync and read beside the shim rather than from the
 working directory (chat clients spawn `serve` from anywhere). The shim
