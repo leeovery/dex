@@ -3,6 +3,7 @@ diff_exclude = ["design/"]
 [release]
 version_file = "pyproject.toml"
 version_pattern = 'version = "{version}"'
+diff_exclude = [".agents/", ".claude/", ".agntc/", "skills-lock.json", "tests/", "CLAUDE.md", "uv.lock"]
 
 [release.hooks]
 preflight = [
