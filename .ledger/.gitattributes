@@ -1,0 +1,5 @@
+record.jsonl merge=union
+sessions/** merge=union
+* filter=ledger diff=ledger -text
+.gitattributes -filter -diff
+access/** -filter -diff

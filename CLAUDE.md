@@ -505,3 +505,10 @@ that as two executors. Neither weakens an ordinary run.
   stop reviewing it.
 - **Decide the cheap ones.** A low-likelihood finding with a one-line fix is
   not a decision to escalate. Make the call, do it, and say what you decided.
+
+## The design record
+
+The design record is kept with Ledger, in `.ledger/`.
+
+- `ledger agent` prints how to keep it; the session-start hook prints the same at each start and after each compaction.
+- Only `ledger add` writes the record. Never edit `.ledger/record.jsonl`.
