@@ -16,7 +16,7 @@ from pathlib import Path
 
 from dex_engine.pipeline.types import Instance
 
-__all__ = ["NotFoundError", "Roster", "build_roster", "qualify"]
+__all__ = ["NotFoundError", "Roster", "build_roster", "instance_root", "qualify"]
 
 # The two directories every read goes through. Enough to tell an instance
 # root from a directory someone pointed at by mistake, and no more: `wiki/`
@@ -113,12 +113,7 @@ def build_roster(paths: Sequence[Path]) -> Roster:
     """
     instances: dict[str, Instance] = {}
     for path in paths:
-        root = path.expanduser().resolve()
-        if not root.is_dir():
-            raise ValueError(f"{path}: no such directory")
-        missing = [f"{name}/" for name in _INSTANCE_DIRS if not (root / name).is_dir()]
-        if missing:
-            raise ValueError(f"{path}: not a dex instance — it has no {' or '.join(missing)}")
+        root = instance_root(path)
         if root.name in instances:
             raise ValueError(
                 f"{path}: two instances would answer to the name {root.name!r} — the "
@@ -126,3 +121,19 @@ def build_roster(paths: Sequence[Path]) -> Roster:
             )
         instances[root.name] = Instance(root=root)
     return Roster(instances)
+
+
+def instance_root(path: Path) -> Path:
+    """``path`` resolved, once it is known to be an instance root.
+
+    Raises:
+        ValueError: ``path`` is not an existing directory, or holds no
+            ``corpus/`` or ``state/``.
+    """
+    root = path.expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"{path}: no such directory")
+    missing = [f"{name}/" for name in _INSTANCE_DIRS if not (root / name).is_dir()]
+    if missing:
+        raise ValueError(f"{path}: not a dex instance — it has no {' or '.join(missing)}")
+    return root

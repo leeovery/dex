@@ -10,10 +10,11 @@ visible immediately.
 
 ``roster`` decides which instances are served and how ids name them,
 ``library`` does the reading and the one write, ``steering`` holds the words
-that keep an impatient caller probing, ``server`` wires them onto MCP, and
-``cli`` is the entry point. ``connect`` is the other half of the surface: the
-one mechanical write into a chat client's own config, so the client launches
-that entry point itself.
+that keep an impatient caller probing, ``server`` wires them onto MCP,
+``http`` serves that over HTTP on the socket launchd holds, and ``cli`` is
+the entry point, speaking stdio or handing over to ``http``. ``connect`` is
+the other half of the surface: the one mechanical write into a chat client's
+own config, so the client launches that entry point itself.
 """
 
 from .roster import Roster, build_roster

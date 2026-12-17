@@ -12,7 +12,10 @@ the engine stays unaware of which ones exist.
   `dex-exclude`, `dex-inbox`, `dex-sync`, `dex-directive`, `dex-render`,
   `dex-new`, `dex-issue`, `dex-serve`, `dex-connect`) and run in instances
   through the `bin/dex` shim (`uvx --python 3.14 --from` this repo at the
-  pinned tag):
+  pinned tag; `serve --launchd` alone execs the `dex-serve` of the
+  environment uvx resolves for that release, because launchd hands a job
+  its socket only in the process it started and uvx runs its command as a
+  child):
   - `pipeline/` — the ledger-driven core: `types.py` (enums, dataclasses,
     Instance/Config), `ledger.py` (the one serialization boundary),
     `detect.py`, `registry.py` (explicit ordered driver list), `run.py`
@@ -41,15 +44,30 @@ the engine stays unaware of which ones exist.
   - `serve/` — the MCP server (`dex-serve`): `roster.py` (which instances
     one process serves, and the `<instance>/<item-id>` namespace),
     `library.py` (the reads: search, fetch, page, and the map reads
-    topics/entities/graph off `state/map.json`), `steering.py` (the
+    topics/entities/graph off `state/map.json`, each answer or refusal
+    noting any instance it drew on whose pin names another release), `steering.py` (the
     words: instructions, footers, the dex-query prompt read from the
-    bundled skill), `server.py` (the tool and resource wiring), `cli.py`,
-    and `connect.py` (`dex-connect` — the one write into a chat
-    client's own config, for every client on the machine: the desktop
-    app's file merged in process, Claude Code's through `claude mcp`,
-    both launching through an anchor instance's shim so no second
-    version pin exists). Hands, not an agent — it never calls a model and
-    never judges relevance; the calling model does the searching.
+    bundled skill), `server.py` (the tool and resource wiring), `cli.py`
+    (the server speaks stdio to the client that started it or, launched
+    by launchd, streamable HTTP on loopback to every Claude Code session),
+    `http.py` (that launchd mode: stateless HTTP on the loopback socket
+    launchd holds, exiting once nothing has been open for 15 minutes or
+    once the anchor's pin moves),
+    `launchd.py` (the one place that knows the launchd job behind that
+    shared server: its plist, loading and unloading it, putting back the
+    job a failed install replaced, the answer check, and reading back what
+    it serves), and `connect.py` (`dex-connect` —
+    the one write into a chat client's own config, for every client on
+    the machine: the desktop app's file merged in process, Claude Code's
+    through `claude mcp` — on macOS the shared server's URL, written once
+    its job is loaded and the server has answered, elsewhere the stdio
+    command — every server launching through an anchor instance's shim so
+    no second version pin exists; and the switch sync runs, which moves a
+    Mac whose Claude Code still runs the stdio launcher onto the shared
+    server the same way, never raises, and keeps a moved machine's job
+    loaded). Hands, not an agent — it never calls a
+    model and never judges relevance; the calling model does the
+    searching.
   - `migrations/` — numbered state migrations, run by sync before anything
     touches state.
   - `directives/` — numbered directives: judgment work on an instance's
@@ -96,6 +114,8 @@ the engine stays unaware of which ones exist.
     digest drawn
     from what it replaced through `enrich item digest`, the one verb it
     permits, carrying forward every fact still true.
+  - `pin.py` — the ONE `.dex-engine-pin` read/write point, shared by sync
+    and the server's launchd mode, which watches its anchor's pin.
   - `numbered_log.py` — the ONE `{number, engine, date}` log reader and
     appender, behind `state/migrations.jsonl` and `state/directives.jsonl`.
   - `corpus.py` — the ONE corpus-item frontmatter read/write point.
@@ -235,11 +255,16 @@ the engine stays unaware of which ones exist.
 - **Engine/instance separation.** Instances hold content plus synced
   machinery; every machinery change happens here and reaches instances via
   `bin/dex sync` (pinned: `.dex-engine-pin` is one line, `<tag> <commit>`;
-  Mint cuts releases, sync bumps pins, runs migrations and lists the
-  directives the run then performs). A run loads its instructions before
-  it syncs, so a sync that writes or removes CLAUDE.md, the contract or a
-  skill closes its report with a line ending the run in progress, and the
-  next run carries on under the new instructions; the line lives only in
+  Mint cuts releases, sync bumps pins, runs migrations, lists the
+  directives the run then performs, and on a Mac whose Claude Code someone
+  connected moves it onto the shared dex server by itself once the anchor
+  runs the release, filing any failure as an engine issue, leaving the
+  working entry in place and waiting a day before the same release tries
+  again). A run
+  loads its instructions before it syncs, so a sync that writes or removes
+  CLAUDE.md, the contract or a skill closes its report with a line ending
+  the run in progress, and the next run carries on under the new
+  instructions; the line lives only in
   the sync-report surface, because the report is the one text from the
   new release a first run reads. The shim reads
   the pin beside itself, never from the working directory, and launches by
@@ -392,7 +417,7 @@ one aborts with "nothing matches". An audit of such a method is hand work:
 apply the operator with an edit, run the suite, revert.
 
 `mutants/` is a scratch copy of the tree; it is gitignored and safe to delete.
-Two accommodations make a run possible at all, and both are commented where
+Three accommodations make a run possible at all, and each is commented where
 they live: three tests are deselected in `[tool.mutmut]`, because mutmut
 instruments by renaming functions and writing mutant copies beside them, and
 those three assert on a traceback frame's function name
@@ -400,7 +425,11 @@ those three assert on a traceback frame's function name
 (`tests/pipeline/test_ledger.py`); and `tests/conftest.py` relaxes one
 hypothesis health check when `MUTANT_UNDER_TEST` is in the environment,
 because mutmut calls every property twice in one process and hypothesis reads
-that as two executors. Neither weakens an ordinary run.
+that as two executors. A third keeps one method out of mutation altogether:
+`serve/http.py`'s `Activity.__call__` carries `# pragma: no mutate block`,
+because uvicorn tells an app from an app factory by calling it with no
+arguments, mutmut's trampoline accepts any, and every served test then fails
+before a mutant runs; audit that method by hand. None weakens an ordinary run.
 
 ## When you change things (anti-drift rules)
 

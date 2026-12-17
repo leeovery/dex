@@ -1,7 +1,9 @@
 """The instance shim (instance/dex): pin-aware dispatch, POSIX sh.
 
 Run as a subprocess against a stub uvx on PATH — the shim's whole job is
-choosing the ref and exec'ing, so the stub just echoes the argv it got.
+choosing the ref and exec'ing, so the stub echoes the argv it got, and for
+the launchd form runs the shim's own resolve with a stand-in release
+environment's python.
 
 Every case runs under each POSIX shell the machine has, because "POSIX sh"
 is not one interpreter: macOS's /bin/sh is bash in POSIX mode and accepts
@@ -18,6 +20,7 @@ notice the difference.
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -39,9 +42,29 @@ SHELLS = ("sh", "bash", "dash", "ksh")
 # that stops shipping one FAILS instead of quietly shrinking the matrix.
 _REQUIRED = frozenset(os.environ.get("DEX_SHIM_SHELLS", "").split())
 
-# The stub uvx: it echoes the argv it was given, which is the whole of what
-# the shim decides. A run that reaches it at all is a run that launched.
-_FAKE_UVX = '#!/bin/sh\necho "$@"\n'
+# What the stub uvx does when asked to run `python`, as the launchd form's
+# resolve asks it: run the code it was given with the stand-in release
+# environment's python, as uvx would with the real one's.
+_RESOLVE = 'exec "{env}/python" "$@"'
+
+# The stand-in environment's dex-serve: its pid, then each argument it got, one
+# a line, so a space inside an argument cannot pass for two arguments.
+_FAKE_DEX_SERVE = '#!/bin/sh\nprintf \'%s\\n\' "$$" "$@"\n'
+
+
+def _uvx(resolve: str) -> str:
+    """The stub uvx: each call said on stderr, and a launch's argv echoed.
+
+    The echoed argv is the whole of what the shim decides for a launch, and a
+    run that reaches it at all is a run that launched. A call whose command
+    (its fifth argument, after --python and --from) is `python` is the
+    launchd form's resolve, and does what ``resolve`` says with the rest.
+    """
+    return (
+        '#!/bin/sh\necho "uvx $*" >&2\n'
+        f'if [ "$5" = python ]; then\n  shift 5\n  {resolve}\nfi\n'
+        'echo "$@"\n'
+    )
 
 
 @pytest.fixture(params=SHELLS)
@@ -73,13 +96,32 @@ def elsewhere(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def fake_uvx(tmp_path: Path) -> Path:
-    bin_dir = tmp_path / "fakebin"
-    bin_dir.mkdir()
+def release_env(tmp_path: Path) -> Path:
+    """A stand-in for uvx's environment of the release: the bin dir of one.
+
+    Its python is this suite's own interpreter under the environment's path,
+    so the resolve's code really runs and names wherever it was run from.
+    """
+    bin_dir = tmp_path / "release-env" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "python").symlink_to(sys.executable)
+    serve = bin_dir / "dex-serve"
+    serve.write_text(_FAKE_DEX_SERVE)
+    serve.chmod(0o755)
+    return bin_dir
+
+
+def write_uvx(bin_dir: Path, resolve: str) -> Path:
+    bin_dir.mkdir(exist_ok=True)
     uvx = bin_dir / "uvx"
-    uvx.write_text(_FAKE_UVX)
+    uvx.write_text(_uvx(resolve))
     uvx.chmod(0o755)
     return bin_dir
+
+
+@pytest.fixture
+def fake_uvx(tmp_path: Path, release_env: Path) -> Path:
+    return write_uvx(tmp_path / "fakebin", _RESOLVE.format(env=release_env))
 
 
 def run_shim(
@@ -95,6 +137,31 @@ def run_shim(
         check=False,
         timeout=30,
     )
+
+
+def run_as_one_process(
+    shell: str, instance: Path, cwd: Path, fake_bin: Path, *args: str
+) -> subprocess.CompletedProcess[str]:
+    """Run the shim as :func:`run_shim` does, its pid printed first on stdout.
+
+    A wrapper says its pid, then execs the shell running the shim, so the
+    shim runs in the process whose pid was said.
+    """
+    env = dict(os.environ, PATH=f"{fake_bin}:{os.environ['PATH']}")
+    wrapper = 'echo "$$"; exec "$@"'
+    return subprocess.run(  # noqa: S603 — test-built args, no shell
+        [shell, "-c", wrapper, "wrapper", shell, str(instance / "bin" / "dex"), *args],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+
+def uvx_calls(result: subprocess.CompletedProcess[str]) -> list[str]:
+    return [line for line in result.stderr.splitlines() if line.startswith("uvx ")]
 
 
 def pin(instance: Path, line: str | bytes) -> None:
@@ -132,6 +199,73 @@ class TestPython:
     ):
         result = run_shim(shell, instance, elsewhere, fake_uvx, "sync")
         assert result.stdout.split()[1] == ENGINE_PYTHON
+
+
+ANCHOR = "/Users/someone/My Drive/dex-coffee"
+LAUNCHD = ("serve", "--launchd", "--anchor", ANCHOR, "--instance", ANCHOR)
+
+
+class TestLaunchdServe:
+    """`serve --launchd` becomes the release's dex-serve, in the process launchd started.
+
+    launchd answers a socket-activated job's check-in only from that process,
+    and uvx would run the server as its child, so the shim asks uvx where the
+    release's environment is and execs that environment's dex-serve itself.
+    """
+
+    def test_the_server_runs_in_the_process_that_ran_the_shim(
+        self, shell, instance, elsewhere, fake_uvx
+    ):
+        result = run_as_one_process(shell, instance, elsewhere, fake_uvx, *LAUNCHD)
+        assert result.returncode == 0
+        shim_pid, serve_pid, *served = result.stdout.splitlines()
+        assert serve_pid == shim_pid
+        assert served == list(LAUNCHD[1:])
+
+    def test_the_flag_anywhere_in_the_arguments_counts(self, shell, instance, elsewhere, fake_uvx):
+        args = ("serve", "--instance", ANCHOR, "--anchor", ANCHOR, "--launchd")
+        result = run_shim(shell, instance, elsewhere, fake_uvx, *args)
+        assert result.stdout.splitlines()[1:] == list(args[1:])
+
+    def test_the_environment_is_asked_of_uvx_for_the_pinned_release(
+        self, shell, instance, elsewhere, fake_uvx
+    ):
+        pin(instance, f"v0.2.0 {COMMIT}\n")
+        result = run_shim(shell, instance, elsewhere, fake_uvx, *LAUNCHD)
+        (resolve,) = uvx_calls(result)
+        assert resolve.startswith(f"uvx {LAUNCH}@{COMMIT} python -c ")
+        assert resolve.split()[2] == ENGINE_PYTHON
+
+    @pytest.mark.parametrize(
+        "resolve",
+        [
+            pytest.param("exit 0", id="it-prints-nothing"),
+            pytest.param("echo 'error: no such ref' >&2; exit 2", id="uvx-fails"),
+            pytest.param('echo "$PWD"; exit 0', id="it-names-a-folder-with-no-dex-serve"),
+        ],
+    )
+    def test_a_resolve_that_names_no_server_fails_without_spawning_one(
+        self, shell, instance, elsewhere, tmp_path, resolve
+    ):
+        fake_bin = write_uvx(tmp_path / "fakebin", resolve)
+        result = run_shim(shell, instance, elsewhere, fake_bin, *LAUNCHD)
+        assert result.returncode == 1
+        assert "serve --launchd cannot start" in result.stderr
+        assert result.stdout == ""
+        assert len(uvx_calls(result)) == 1
+
+    def test_serve_without_the_flag_launches_through_uvx(
+        self, shell, instance, elsewhere, fake_uvx
+    ):
+        result = run_shim(shell, instance, elsewhere, fake_uvx, "serve", "--instance", "/x")
+        assert result.stdout.strip() == f"{LAUNCH}@main dex-serve --instance /x"
+        assert len(uvx_calls(result)) == 1
+
+    def test_the_flag_on_another_command_changes_nothing(
+        self, shell, instance, elsewhere, fake_uvx
+    ):
+        result = run_shim(shell, instance, elsewhere, fake_uvx, "lint", "--launchd")
+        assert result.stdout.strip() == f"{LAUNCH}@main dex-lint --launchd"
 
 
 class TestWhereThePinIsRead:

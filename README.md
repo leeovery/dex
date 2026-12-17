@@ -301,7 +301,11 @@ cwd = instance root). The pin is one line in `.dex-engine-pin`, `<tag>
 <commit>`, bumped by sync and read beside the shim rather than from the
 working directory (chat clients spawn `serve` from anywhere). The shim
 launches by the commit, which uv treats as immutable — no release lookup per
-launch — and falls back to the tag for a pin an older sync wrote:
+launch — and falls back to the tag for a pin an older sync wrote. One launch
+is exec'd rather than spawned: launchd hands a job its socket only in the
+process it started, and uvx runs its command as a child, so for `serve
+--launchd` the shim asks uvx where that release's environment is and becomes
+its `dex-serve`:
 
 | command | does |
 |---|---|
@@ -322,12 +326,12 @@ launch — and falls back to the tag for a pin an older sync wrote:
 | `dex-exclude <json>` | permanently drop items that yield nothing through the instance's lens, with their media, enrichment, digest, pass records and ledger entries, surviving re-normalization |
 | `dex-issue` | file one session-observed engine defect upstream from a JSON payload — mechanics only, refused whole on any content leak; the local record lands in `state/issue-reports.jsonl` |
 | `dex-inbox` | materialize staged binary captures: release asset to `media/<id>/` (LFS), asset deleted (`ensure` creates the standing inbox release) |
-| `dex-sync` | pin check and engine upgrade, migrations, machinery refresh, sync report (pending directives included, a lens note when `lens.md` still holds the seed's placeholders or cannot be read, and a closing line that ends the run in progress when the refresh changed CLAUDE.md, the contract or a skill): step 0 of every run |
+| `dex-sync` | pin check and engine upgrade, migrations, machinery refresh, moving a connected Mac's Claude Code onto the shared dex server, sync report (pending directives included, a lens note when `lens.md` still holds the seed's placeholders or cannot be read, and a closing line that ends the run in progress when the refresh changed CLAUDE.md, the contract or a skill): step 0 of every run |
 | `dex-directive` | the engine's directives, performed by the run after its pull: `list` the pending ones in order, `show <n>` one's instructions and any materials rendered for this instance (`--materials` prints those alone, byte for byte), `done <n>` to run its check and record it in `state/directives.jsonl` only when every condition holds |
 | `dex-render` | render a named report surface from a JSON payload as markdown, verbatim (state-bearing reports are never hand-drawn) |
 | `dex-new <name>` | scaffold a new instance from the engine's bundled template |
-| `dex-serve --instance <path>` | serve one or more instances to MCP clients over stdio: mechanical text search, item and wiki reads, the compiled-map reads (topics, entities, relation graph), instance-tagged and namespaced, plus capture into a named instance's inbox (repeat the flag per instance) |
-| `dex-connect --instance <path>` | file the `dex` server with this machine's chat clients — the Claude desktop app and Claude Code — so their sessions reach these instances (`--client`, `--anchor`, `--config`; repeat `--instance` per instance, and re-run to change the list) |
+| `dex-serve --instance <path>` | serve one or more instances to MCP clients — over stdio to the client that started it, or, started by launchd with `--launchd --anchor <path>`, over stateless HTTP on `127.0.0.1:47811` to every Claude Code session on the machine, exiting once nothing has been open for 15 minutes or once the anchor's pin moves: mechanical text search, item and wiki reads, the compiled-map reads (topics, entities, relation graph), instance-tagged and namespaced, plus capture into a named instance's inbox (repeat the flag per instance) |
+| `dex-connect --instance <path>` | file the `dex` server with this machine's chat clients — the Claude desktop app and Claude Code, which on macOS gets one shared server that launchd starts on demand — so their sessions reach these instances (`--client`, `--anchor`, `--config`; repeat `--instance` per instance, and re-run to change the list) |
 
 The pipeline is ledger-driven (`state/enrichment-ledger.jsonl` is the work
 queue, append-only, last-line-per-unit): drivers per source shape, one central
@@ -395,13 +399,22 @@ its general substance and dropping only content with nothing in it at all.
 Full protocol: `docs/capture.md`.
 
 Query surface: `dex-serve` is an MCP server — one process serving several
-instances, stateless between calls, every call a fresh read of disk. Seven
+instances, stateless between calls, every call a fresh read of disk — over
+stdio to the client that started it or, in its launchd mode (`serve/http.py`),
+over streamable HTTP on loopback to every Claude Code session on the machine:
+launchd starts it on the first connection, and it exits once nothing has been
+open for 15 minutes (a session's open `subscriptions/listen` counts) or once
+the anchor's pin moves, giving open requests a second, so the next connection
+starts it at the anchor's release. Seven
 tools — `search`, `fetch`, `page`, the three map reads (`topics`, `entities`,
 `graph` — the graph trimmed to a readable default, opened up by `around`,
 `min_weight` and `full`), and `capture` — hits tagged with the instance they
 came from and ids namespaced `<instance>/<item-id>`, plus each instance's
 `wiki/index.md`, `state/taxonomy.json` and compiled `state/map.json` attached
-as resources. Hands, not an
+as resources. Instances sync on their own schedules, so every result carries a
+notice for each instance it drew on whose pin is not the server's release,
+read at that call, and still reads the instance; captures into one instance
+take turns, so two sessions never race on its git index. Hands, not an
 agent: no model runs on that side and nothing is ranked, so the calling chat
 does the searching with its own inference. What keeps an impatient caller
 probing is prose rather than machinery (`serve/steering.py`) — connect-time
@@ -412,19 +425,59 @@ next-move line on each result, and a `dex-query` prompt read from the
 wheel-bundled skill template (`template.py`) so that procedure keeps a
 single home. `dex-connect` writes
 the client-side half, for every chat client on the machine: one
-`mcpServers.dex` entry per client, the same
-launcher in each — an anchor instance's `bin/dex`, so the anchor's pin stays
-the only version authority. The desktop app's copy is a merge into the JSON
-file it owns, carrying an `env.PATH` captured from the installing shell
-because a GUI-spawned child inherits launchd's bare PATH; Claude Code's is
-written by shelling out to `claude mcp` (remove, then add — an add onto an
-existing name refuses rather than replacing) and carries no PATH, since a session
-already has a real one. A client that is not installed is skipped, never
-guessed at, and a run that reached none of them fails rather than reporting
-success. Sync reads the same configs — read-only, silent wherever a client
-cannot be — and puts each gap on its report separately, so a session offers
-the connection rather than the owner having to know it exists. Setup:
-`docs/connect.md`.
+`mcpServers.dex` entry per client, every server launched through an anchor
+instance's `bin/dex`, so the anchor's pin stays the only version authority.
+The desktop app's copy is a merge into the JSON file it owns, carrying an
+`env.PATH` captured from the installing shell because a GUI-spawned child
+inherits launchd's bare PATH. Claude Code's is written by shelling out to
+`claude mcp` (remove, then add — an add onto an existing name refuses rather
+than replacing). On macOS it is the shared server's URL,
+`http://127.0.0.1:47811/mcp`: a launchd job (`serve/launchd.py`, label
+`com.github.leeovery.dex.serve`) holds the port and starts the anchor's
+`bin/dex serve --launchd` on the first connection, with the installing
+shell's PATH less what one run alone put there (uvx's environment under uv's
+cache, Claude Code's session folders under its config folder), so the machine
+runs one server for every session rather than one each, and a re-run from
+another session writes the same job. The entry is written only once that
+server has answered an MCP `initialize`; a job that will not load or answer
+is replaced by the one the machine had before (none, on a first connect) and
+Claude Code is not written. Unloading waits for a running server to exit,
+since launchd will not
+load the label again until it has, and a re-run that would write the same job
+leaves the running server alone. Elsewhere Claude Code's entry is the stdio
+command, carrying no PATH, since a session already has a real one. A client that is not
+installed is skipped, never guessed at, and a run that reached none of them
+fails rather than reporting success. Each client is written on its own: one
+that fails is named with its reason and the run exits non-zero, while the
+others' lines still print, since what they wrote stands. Sync reads the same
+configs — and, for the shared server, the job's plist, which holds what it
+serves and what it launches — read-only, silent wherever a client cannot
+be, and puts each gap
+on its report separately, so a session offers the connection rather than the
+owner having to know it exists. On a Mac whose Claude Code still runs the
+stdio launcher and serves the instance syncing, sync also moves it onto the
+shared server, unattended, once that entry's anchor is pinned to the release
+the sync runs: the job runs the anchor's shim, so an instance that reaches a
+release before its anchor leaves the move to the anchor's own sync. The move
+goes in connect's order: the job from the entry's own anchor and instances,
+the answer, and only then the rewrite. A lock in the user's caches keeps two
+instances syncing at once from both moving it. What a failure leaves depends
+on where it stopped. A job that will not load or answer is taken away, and the
+stdio entry was never touched. A rewrite the CLI refuses is judged by the
+entry it left, not by what the CLI said: the shared server's entry standing is
+a move made; the stdio entry standing, put back as it was read if the remove
+went through, keeps Claude Code on its own server, and the job goes; no dex
+entry at all keeps the job loaded and is reported as lost, for
+`bin/dex connect` to restore; and a config that will not read keeps the job
+too, for the next move to find. Each failure is filed as an engine issue carrying only
+the engine version and a reason code, and a failed move is remembered beside
+the lock: syncs on the same release leave it alone for a day, so a server that
+never answers does not cost every sync its minute's wait, while a newer
+release tries at once, once the anchor runs it. Every `claude mcp` and
+`launchctl` call gives up after 30 seconds, so neither can hang an unattended
+sync, and a look at the job that gets no answer leaves the job as it is. Once
+moved, each sync loads the job again if launchd reports it not loaded, and
+files an issue if its plist or anchor is gone. Setup: `docs/connect.md`.
 
 Instance layout: `CLAUDE.md` (the same in every instance, synced and
 engine-owned, left alone while git history does not hold it; imports the

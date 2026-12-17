@@ -1,6 +1,6 @@
 #!/bin/sh
 # dex engine dispatcher — run from the instance root.
-#   bin/dex normalize | enrich [run|status|transcribe|fetch|compact|mark|pass|place|item] | lint [--write] | map | exclude <file.json> | inbox [ensure] | sync | directive [list|show <n> [--materials]|done <n>] | render --file <payload> | new <name> | issue --file <payload.json> | serve --instance <path> | connect --instance <path> [--client <name>]
+#   bin/dex normalize | enrich [run|status|transcribe|fetch|compact|mark|pass|place|item] | lint [--write] | map | exclude <file.json> | inbox [ensure] | sync | directive [list|show <n> [--materials]|done <n>] | render --file <payload> | new <name> | issue --file <payload.json> | serve --instance <path> [--launchd --anchor <path>] | connect --instance <path> [--client <name>]
 # Runs the release pinned in .dex-engine-pin, read from THIS shim's instance
 # root and never from the working directory: chat clients spawn `serve` from
 # wherever the session happens to be, and a pin looked up there is never
@@ -35,4 +35,20 @@ fi
 # Python is pinned because uvx otherwise takes the newest interpreter on the
 # machine, and onnxruntime (faster-whisper's dependency) can trail a new
 # CPython by months with no wheels; uv fetches a managed 3.14 if none is here.
-exec uvx --python 3.14 --from "git+https://github.com/leeovery/dex@$ref" "dex-$cmd" "$@"
+python=3.14
+from="git+https://github.com/leeovery/dex@$ref"
+# launchd hands a job its socket only in the process it started, and uvx runs
+# the command as its child, so `serve --launchd` asks uvx where the release's
+# environment is and becomes that environment's dex-serve.
+if [ "$cmd" = serve ]; then
+  for arg in "$@"; do
+    [ "$arg" = --launchd ] || continue
+    bin=$(uvx --python "$python" --from "$from" python -c 'import os, sys; print(os.path.dirname(sys.executable))') || bin=
+    if [ -z "$bin" ] || [ ! -x "$bin/dex-serve" ]; then
+      echo "bin/dex: uvx named no environment holding dex-serve for $ref, so serve --launchd cannot start" >&2
+      exit 1
+    fi
+    exec "$bin/dex-serve" "$@"
+  done
+fi
+exec uvx --python "$python" --from "$from" "dex-$cmd" "$@"
