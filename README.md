@@ -407,7 +407,10 @@ tools — `search`, `fetch`, `page`, the three map reads (`topics`, `entities`,
 `min_weight` and `full`), and `capture` — hits tagged with the instance they
 came from and ids namespaced `<instance>/<item-id>`, plus each instance's
 `wiki/index.md`, `state/taxonomy.json` and compiled `state/map.json` attached
-as resources. Hands, not an
+as resources. Instances sync on their own schedules, so every result carries a
+notice for each instance it drew on whose pin is not the server's release,
+read at that call, and still reads the instance; captures into one instance
+take turns, so two sessions never race on its git index. Hands, not an
 agent: no model runs on that side and nothing is ranked, so the calling chat
 does the searching with its own inference. What keeps an impatient caller
 probing is prose rather than machinery (`serve/steering.py`) — connect-time
