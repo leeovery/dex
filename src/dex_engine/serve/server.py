@@ -15,7 +15,7 @@ connect-time instructions, the next-move footers — is ``steering``'s.
 import contextlib
 import datetime
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from importlib.resources.abc import Traversable
 from typing import TypeVar
 
@@ -82,6 +82,20 @@ def _add_tools(server: MCPServer, roster: Roster, release: str) -> None:
     """
     capturing = {name: threading.Lock() for name in roster.instances}
 
+    def stated(read: Callable[[], _Read], drawn_on: Iterable[str]) -> _Read:
+        """Run one read, restating its refusal as the error the caller can read.
+
+        The refusal carries the same release notices a result would: an
+        instance synced past this server can fail a read only because its
+        files moved on, and the caller must not be sent to mend a file that
+        is not broken.
+        """
+        try:
+            return read()
+        except ValueError as e:
+            said = [str(e), *library.notices(roster, drawn_on, release)]
+            raise ToolError("\n\n".join(said)) from e
+
     @server.tool()
     def search(query: str, instance: str | None = None) -> library.Search:
         """Search dex for text: candidate probes, rarely the answer.
@@ -98,7 +112,10 @@ def _add_tools(server: MCPServer, roster: Roster, release: str) -> None:
             type ``item`` open with ``fetch(id)``; rows of type ``page``
             open with ``page(name, instance)``.
         """
-        return _stated(lambda: library.search(roster, query, instance=instance, release=release))
+        return stated(
+            lambda: library.search(roster, query, instance=instance, release=release),
+            [instance] if instance is not None else roster.instances,
+        )
 
     @server.tool()
     def fetch(id: str, full: bool = False) -> library.Item:  # noqa: A002, FBT001, FBT002 — the wire contract's own names
@@ -114,7 +131,10 @@ def _add_tools(server: MCPServer, roster: Roster, release: str) -> None:
         Returns:
             The item.
         """
-        return _stated(lambda: library.fetch(roster, id, full=full, release=release))
+        return stated(
+            lambda: library.fetch(roster, id, full=full, release=release),
+            [id.partition("/")[0]],
+        )
 
     @server.tool()
     def page(name: str, instance: str) -> library.Page:
@@ -131,7 +151,10 @@ def _add_tools(server: MCPServer, roster: Roster, release: str) -> None:
             The page's body, and the wikilinks in it, each resolvable by
             another ``page`` call.
         """
-        return _stated(lambda: library.page(roster, name, instance, release=release))
+        return stated(
+            lambda: library.page(roster, name, instance, release=release),
+            [instance],
+        )
 
     @server.tool()
     def topics(instance: str) -> library.Topics:
@@ -147,7 +170,10 @@ def _add_tools(server: MCPServer, roster: Roster, release: str) -> None:
             Every topic: its description, how many items it files, whether
             a wiki page maps it, and its newest member's share date.
         """
-        return _stated(lambda: library.topics(roster, instance, release=release))
+        return stated(
+            lambda: library.topics(roster, instance, release=release),
+            [instance],
+        )
 
     @server.tool()
     def entities(instance: str) -> library.Entities:
@@ -162,7 +188,10 @@ def _add_tools(server: MCPServer, roster: Roster, release: str) -> None:
             Every entity: its kind, its aliases, how many items it reaches,
             and whether a wiki page maps it.
         """
-        return _stated(lambda: library.entities(roster, instance, release=release))
+        return stated(
+            lambda: library.entities(roster, instance, release=release),
+            [instance],
+        )
 
     @server.tool()
     def graph(
@@ -191,10 +220,11 @@ def _add_tools(server: MCPServer, roster: Roster, release: str) -> None:
             the map is large; `total` counts the whole map, and `next` says
             how to widen.
         """
-        return _stated(
+        return stated(
             lambda: library.graph(
                 roster, instance, around=around, min_weight=min_weight, full=full, release=release
-            )
+            ),
+            [instance],
         )
 
     @server.tool()
@@ -221,10 +251,11 @@ def _add_tools(server: MCPServer, roster: Roster, release: str) -> None:
         # An instance this server does not serve takes no lock: the
         # library refuses it by name.
         with capturing.get(instance) or contextlib.nullcontext():
-            return _stated(
+            return stated(
                 lambda: library.capture(
                     roster, instance=instance, url=url, note=note, now=_now(), release=release
-                )
+                ),
+                [instance],
             )
 
 
@@ -272,11 +303,3 @@ def _add_resources(server: MCPServer, roster: Roster) -> None:
                     path=path,
                 )
             )
-
-
-def _stated(read: Callable[[], _Read]) -> _Read:
-    """Run one read, restating its refusal as the error the caller can read."""
-    try:
-        return read()
-    except ValueError as e:
-        raise ToolError(str(e)) from e

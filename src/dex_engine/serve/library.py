@@ -76,6 +76,7 @@ __all__ = [
     "entities",
     "fetch",
     "graph",
+    "notices",
     "page",
     "search",
     "topics",
@@ -123,9 +124,7 @@ class HitType(StrEnum):
 # this tree: the SDK builds a tool's output schema by asking the class for
 # each field's default, a slot descriptor answers that question, and the
 # schema then fails to build — leaving the tool returning text with no
-# structured content at all. Every one a tool returns carries `notices`:
-# one line per instance it draws on whose pinned release is not the one
-# this server runs, empty when every pin matches.
+# structured content at all.
 @dataclass(frozen=True, kw_only=True)
 class Hit:
     """One search row: where the match was, and enough to decide whether to open it."""
@@ -302,7 +301,7 @@ def search(roster: Roster, query: str, *, instance: str | None = None, release: 
         hits=hits,
         total=total,
         next=steering.search_next(shown=len(hits), total=total),
-        notices=_notices(selected, release),
+        notices=notices(roster, [name for name, _ in selected], release),
     )
 
 
@@ -353,7 +352,7 @@ def fetch(roster: Roster, item_id: str, *, full: bool, release: str) -> Item:
         signal=_signal(digest),
         digest=frontmatter.body(digest).strip() or None,
         enrichment=_enrichment(instance, bare) if full else None,
-        notices=_notices([(name, instance)], release),
+        notices=notices(roster, [name], release),
     )
 
 
@@ -394,7 +393,7 @@ def page(roster: Roster, name: str, instance: str, *, release: str) -> Page:
         text=content,
         wikilinks=_wikilinks(content),
         next=steering.PAGE_NEXT,
-        notices=_notices([(instance, served)], release),
+        notices=notices(roster, [instance], release),
     )
 
 
@@ -433,7 +432,7 @@ def topics(roster: Roster, instance: str, *, release: str) -> Topics:
         ),
         instance=instance,
         next=steering.TOPICS_NEXT,
-        notices=_notices([(instance, served)], release),
+        notices=notices(roster, [instance], release),
     )
 
 
@@ -472,7 +471,7 @@ def entities(roster: Roster, instance: str, *, release: str) -> Entities:
         ),
         instance=instance,
         next=steering.ENTITIES_NEXT,
-        notices=_notices([(instance, served)], release),
+        notices=notices(roster, [instance], release),
     )
 
 
@@ -549,7 +548,7 @@ def graph(  # noqa: PLR0913 — the tool's own parameters, and the release it ch
         total=len(edges),
         instance=instance,
         next=steering.graph_next(shown=len(served), total=len(edges)),
-        notices=_notices([(instance, located)], release),
+        notices=notices(roster, [instance], release),
     )
 
 
@@ -586,7 +585,7 @@ def capture(  # noqa: PLR0913 — the tool's own parameters, and the clock and r
         instance=instance,
         committed=failure is None,
         detail="" if failure is None else f"written, but not committed: {failure}",
-        notices=_notices([(instance, served)], release),
+        notices=notices(roster, [instance], release),
     )
 
 
@@ -595,18 +594,45 @@ def capture(  # noqa: PLR0913 — the tool's own parameters, and the clock and r
 # ---------------------------------------------------------------------------
 
 
-def _notices(drawn_on: Iterable[tuple[str, Instance]], release: str) -> list[str]:
-    """One notice per instance drawn on whose pin is not ``release``, in the order given.
+def notices(roster: Roster, names: Iterable[str], release: str) -> list[str]:
+    """One notice per named instance whose pin is not ``release``, in the order given.
+
+    A refusal carries these as much as a result does: an instance synced
+    past the server can fail a read only because its files moved on, and
+    the caller must not be sent to repair a file that is not broken.
+
+    Args:
+        roster: The served instances.
+        names: The instances a call draws on. A name the roster does not
+            serve draws on nothing, so it is skipped.
+        release: The release this server runs, as a pin names it.
+
+    Returns:
+        The notices; empty when every pin matches.
+    """
+    return [
+        notice
+        for name in names
+        if name in roster.instances
+        and (notice := _notice(name, roster.instances[name], release)) is not None
+    ]
+
+
+def _notice(name: str, instance: Instance, release: str) -> str | None:
+    """The notice for one instance, or ``None`` when it is pinned to ``release``.
 
     The pin is read at every call and never cached: a run's sync moves it
     whenever that instance's schedule comes round, while this server runs on.
-    No pin is a value of its own, and never matches a release.
+    No pin is a value of its own, and so is a pin that will not read: either
+    way the instance is flagged and still served, never the read refused.
     """
-    return [
-        steering.release_notice(name, pinned=pinned, release=release)
-        for name, instance in drawn_on
-        if (pinned := read_pin(instance.root)) != release
-    ]
+    try:
+        pinned = read_pin(instance.root)
+    except (OSError, UnicodeDecodeError):
+        return steering.unreadable_pin_notice(name, release=release)
+    return (
+        None if pinned == release else steering.release_notice(name, pinned=pinned, release=release)
+    )
 
 
 # ---------------------------------------------------------------------------

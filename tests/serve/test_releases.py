@@ -15,7 +15,7 @@ from dex_engine.serve.roster import build_roster
 from dex_engine.serve.server import build_server
 from dex_engine.version import engine_version
 
-from .conftest import BOOKS, COFFEE, RELEASE, TEMPLATE, V60, record
+from .conftest import BOOKS, COFFEE, RELEASE, TEMPLATE, V60, git, record, refusal
 
 FILMS = "dex-films"
 OTHER = "v0.1.0"
@@ -63,6 +63,13 @@ class TestTheNotice:
         notice = steering.release_notice(COFFEE, pinned=None, release=RELEASE)
         assert COFFEE in notice
         assert "no pinned release" in notice
+        assert RELEASE in notice
+        assert "next scheduled run syncs it" in notice
+
+    def test_an_unreadable_pin_says_its_release_cannot_be_read(self):
+        notice = steering.unreadable_pin_notice(COFFEE, release=RELEASE)
+        assert COFFEE in notice
+        assert "cannot be read" in notice
         assert RELEASE in notice
         assert "next scheduled run syncs it" in notice
 
@@ -133,3 +140,76 @@ class TestTheRunningRelease:
         write_pin(repos[0], f"v{engine_version()}", "6" * 40)
         server = build_server(build_roster(repos), template=TEMPLATE)
         assert record(server, "topics", {"instance": COFFEE})["notices"] == []
+
+
+def broken_map(root: Path) -> None:
+    """A map.json the server cannot read, as a release that reshaped it would leave it."""
+    (root / "state" / "map.json").write_text("{not json", encoding="utf-8")
+
+
+# The single-instance reads a moved-on file can make refuse, each against
+# dex-coffee with its map broken, and the words its refusal opens with.
+REFUSING = [
+    ("topics", {"instance": COFFEE}, "state/map.json does not parse"),
+    ("entities", {"instance": COFFEE}, "state/map.json does not parse"),
+    ("graph", {"instance": COFFEE}, "state/map.json does not parse"),
+    ("page", {"name": "moved-on", "instance": COFFEE}, "has no wiki page named 'moved-on'"),
+]
+
+
+class TestARefusal:
+    @pytest.mark.parametrize(
+        ("tool", "arguments", "said"), REFUSING, ids=[tool for tool, _, _ in REFUSING]
+    )
+    def test_on_another_release_carries_the_notice_after_the_refusal(
+        self, mixed, repos, tool, arguments, said
+    ):
+        broken_map(repos[0])
+        message = refusal(mixed, tool, arguments)
+        assert said in message
+        assert message.endswith(f"\n\n{other(COFFEE)}")
+
+    @pytest.mark.parametrize(
+        ("tool", "arguments", "said"), REFUSING, ids=[tool for tool, _, _ in REFUSING]
+    )
+    def test_on_the_servers_release_is_the_refusal_alone(self, mixed, repos, tool, arguments, said):
+        write_pin(repos[0], RELEASE, "7" * 40)
+        broken_map(repos[0])
+        message = refusal(mixed, tool, arguments)
+        assert said in message
+        assert "next scheduled run" not in message
+
+    def test_a_search_across_all_carries_every_notice(self, mixed):
+        message = refusal(mixed, "search", {"query": " "})
+        assert message.endswith(f"\n\n{other(COFFEE)}\n\n{unpinned(BOOKS)}")
+
+    def test_a_fetch_carries_the_notice_of_the_instance_its_id_names(self, mixed):
+        message = refusal(mixed, "fetch", {"id": f"{COFFEE}/2026-01-01-gone-000000"})
+        assert message.endswith(f"\n\n{other(COFFEE)}")
+
+    def test_an_instance_not_served_carries_no_notice(self, mixed):
+        assert "next scheduled run" not in refusal(mixed, "topics", {"instance": "dex-nope"})
+
+
+class TestAPinThatWillNotRead:
+    @pytest.fixture(params=["not utf-8", "a directory"])
+    def unreadable(self, request, repos):
+        pin = repos[0] / PIN_FILE
+        if request.param == "a directory":
+            pin.mkdir()
+        else:
+            pin.write_bytes(b"\xff\xfe v0.1.0\n")
+        return build_server(build_roster(repos), template=TEMPLATE, release=RELEASE)
+
+    def test_is_a_notice_of_its_own_never_a_failure(self, unreadable):
+        result = record(unreadable, "search", {"query": "the"})
+        assert result["notices"] == [
+            steering.unreadable_pin_notice(COFFEE, release=RELEASE),
+            unpinned(BOOKS),
+        ]
+
+    def test_a_capture_still_reports_its_commit(self, unreadable, repos):
+        result = record(unreadable, "capture", {"instance": COFFEE, "note": "a thought"})
+        assert result["committed"] is True
+        assert result["notices"] == [steering.unreadable_pin_notice(COFFEE, release=RELEASE)]
+        assert git(repos[0], "log", "-1", "--format=%s").strip() == f"capture: {result['path']}"

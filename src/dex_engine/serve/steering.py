@@ -33,6 +33,7 @@ __all__ = [
     "procedure",
     "release_notice",
     "search_next",
+    "unreadable_pin_notice",
 ]
 
 _DOCTRINE = """\
@@ -129,6 +130,10 @@ _RELEASE_NONE = (
     "{name} has no pinned release yet and this server runs {release}: its files "
     "may be shaped by another release until its next scheduled run syncs it."
 )
+_RELEASE_UNREADABLE = (
+    "{name}'s pinned release cannot be read and this server runs {release}: its "
+    "files may be shaped by another release until its next scheduled run syncs it."
+)
 
 
 def instructions(roster: Roster, template: Traversable) -> str:
@@ -192,6 +197,19 @@ def release_notice(name: str, *, pinned: str | None, release: str) -> str:
     if pinned is None:
         return _RELEASE_NONE.format(name=name, release=release)
     return _RELEASE_OTHER.format(name=name, pinned=pinned, release=release)
+
+
+def unreadable_pin_notice(name: str, *, release: str) -> str:
+    """The notice a result carries for an instance whose pin will not read.
+
+    Args:
+        name: The instance's name.
+        release: The release this server runs.
+
+    Returns:
+        The one line saying the instance's release is unknown, and when it catches up.
+    """
+    return _RELEASE_UNREADABLE.format(name=name, release=release)
 
 
 def procedure(template: Traversable) -> str:
