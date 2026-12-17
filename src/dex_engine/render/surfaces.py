@@ -1006,7 +1006,7 @@ _SWITCH_DONE = {
 }
 _MOVE_FAILED = (
     "the move to the shared dex server failed ({why}): Claude Code keeps its own dex server, "
-    "and the switch tries again in a day or on the next release."
+    "and a later sync tries the move again."
 )
 _SWITCH_FAILED = {
     "job-load-failed": _MOVE_FAILED,

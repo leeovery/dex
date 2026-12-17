@@ -16,6 +16,7 @@ repositories and the assertions read real history.
 import json
 import os
 import shutil
+import signal
 import subprocess
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
@@ -278,9 +279,11 @@ class FakeLaunchctl:
     loaded for ``lingers`` more ``print`` calls, as a running server takes a
     moment to exit; and ``bootstrap`` fails while the job is still loaded,
     and for the first ``refusals`` calls whatever the state, with ``refusal``.
+    A call whose verb is in ``unanswered`` changes nothing and ends as one
+    killed at its timeout does, with a negative status.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 — one keyword per behaviour a test sets
         self,
         log: Path,
         *,
@@ -288,18 +291,24 @@ class FakeLaunchctl:
         lingers: int = 0,
         refusals: int = 0,
         refusal: str = "Bootstrap failed: 5: Input/output error",
+        unanswered: Sequence[str] = (),
     ) -> None:
         self.log = log
         self.loaded = loaded
         self.lingers = lingers
         self.refusals = refusals
         self.refusal = refusal
+        self.unanswered = tuple(unanswered)
         self._exiting: int | None = None
 
     def __call__(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
         with self.log.open("a", encoding="utf-8") as out:
             out.write(" ".join(["launchctl", *args]) + "\n")
         verb = args[0]
+        if verb in self.unanswered:
+            return subprocess.CompletedProcess(
+                ["launchctl", *args], -signal.SIGKILL, "", "no answer in 30 seconds"
+            )
         if verb == "bootout":
             if not self.loaded:
                 return self._ended(args, "Boot-out failed: 3: No such process")

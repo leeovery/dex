@@ -10,7 +10,7 @@ import datetime
 import fcntl
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import IO, NoReturn
 
@@ -43,15 +43,22 @@ class FakeClaude:
     It refuses as the real one was seen to — an add onto a name already
     there, a remove of a name that is not — and also refuses any call that
     starts with one of ``refuse``, writing nothing, or with one of ``landed``,
-    after making its write anyway.
+    after making its write anyway, or with one of ``torn``, leaving the
+    config half written, as a session rewriting it at that moment can.
     """
 
     def __init__(
-        self, log: Path, *, refuse: Sequence[str] = (), landed: Sequence[str] = ()
+        self,
+        log: Path,
+        *,
+        refuse: Sequence[str] = (),
+        landed: Sequence[str] = (),
+        torn: Sequence[str] = (),
     ) -> None:
         self.log = log
         self.refuse = tuple(refuse)
         self.landed = tuple(landed)
+        self.torn = tuple(torn)
 
     def __call__(self, *args: str) -> str:
         call = " ".join(args)
@@ -59,6 +66,9 @@ class FakeClaude:
             out.write(f"mcp {call}\n")
         if call.startswith(self.refuse):
             raise ValueError(f"`claude mcp {call}` failed: refused")
+        if call.startswith(self.torn):
+            code_config_path().write_text('{"mcpServers": {"dex": {"ty', encoding="utf-8")
+            raise ValueError(f"`claude mcp {call}` failed: exit 1")
         self.write(args)
         if call.startswith(self.landed):
             raise ValueError(f"`claude mcp {call}` failed: exit 1")
@@ -178,6 +188,7 @@ def switch(  # noqa: PLR0913 — one keyword per seam a test swaps
     lock: Path | None = None,
     version: str = VERSION,
     now: datetime.datetime = NOW,
+    sleep: Callable[[float], None] | None = None,
 ) -> Switch | None:
     """The switch for ``root``, against a throwaway job under ``home``, through fakes."""
     return switch_code(
@@ -188,6 +199,7 @@ def switch(  # noqa: PLR0913 — one keyword per seam a test swaps
         claude=claude or FakeClaude(log),
         launchctl=launchctl or FakeLaunchctl(log),
         answer=answer or FakeAnswer(log),
+        sleep=sleep or [].append,
         home=home,
         label=JOB,
         port=JOB_PORT,
@@ -369,6 +381,23 @@ class TestAFailedSwitch:
         assert not launchd.plist_path(JOB, home).exists()
         assert servers()[SERVER] == before
 
+    def test_a_job_that_cannot_be_seen_to_go_keeps_its_plist(self, anchored, log, home):
+        before = stdio(anchored[0], *anchored)
+        file_entry(before)
+        launchctl = FakeLaunchctl(log)
+
+        class Unanswered(FakeAnswer):
+            def __call__(self, address: str, *, home: Path | None) -> None:
+                launchctl.unanswered = ("print",)
+                super().__call__(address, home=home)
+
+        answer = Unanswered(log, error="no answer")
+        outcome = switch(anchored[0], log, home, launchctl=launchctl, answer=answer)
+        assert outcome == Switch(SwitchResult.FAILED, SwitchFailure.NO_ANSWER)
+        assert calls(log)[-2:] == [BOOTOUT, PRINT]
+        assert launchd.plist_path(JOB, home).exists()
+        assert servers()[SERVER] == before
+
     def test_a_remove_the_cli_refuses(self, anchored, log, home):
         before = stdio(anchored[0], *anchored)
         file_entry(before)
@@ -464,6 +493,38 @@ class TestARefusedRewrite:
         assert SERVER not in servers()
         assert launchctl.loaded
         assert launchd.plist_path(JOB, home).exists()
+
+
+class TestATornConfig:
+    """Claude Code's config caught mid-write is read again, never taken for a lost entry."""
+
+    def test_one_that_never_reads_keeps_the_job_for_the_next_move(self, anchored, log, home):
+        file_entry(stdio(anchored[0], *anchored))
+        launchctl = FakeLaunchctl(log)
+        claude = FakeClaude(log, torn=["add -s user --transport http"])
+        slept: list[float] = []
+        outcome = switch(
+            anchored[0], log, home, claude=claude, launchctl=launchctl, sleep=slept.append
+        )
+        assert outcome == Switch(SwitchResult.FAILED, SwitchFailure.ENTRY_REWRITE_FAILED)
+        assert slept == [0.1, 0.1, 0.1, 0.1]
+        assert calls(log)[-2:] == [REMOVE, HTTP_ADD]
+        assert launchctl.loaded
+        assert launchd.plist_path(JOB, home).exists()
+
+    def test_one_that_reads_on_a_later_look_is_acted_on(self, anchored, log, home):
+        file_entry(stdio(anchored[0], *anchored))
+        claude = FakeClaude(log, torn=["add -s user --transport http"])
+        slept: list[float] = []
+
+        def written_meanwhile(seconds: float) -> None:
+            slept.append(seconds)
+            if len(slept) == 2:
+                file_entry({"type": "http", "url": JOB_URL})
+
+        outcome = switch(anchored[0], log, home, claude=claude, sleep=written_meanwhile)
+        assert outcome == SWITCHED
+        assert slept == [0.1, 0.1]
 
 
 class TestTheAnchor:
@@ -566,6 +627,13 @@ class TestOnceSwitched:
         outcome = switch(switched[0], log, home, launchctl=launchctl)
         assert outcome == Switch(SwitchResult.RELOADED)
         assert calls(log) == [PRINT, *load(home)]
+        assert launchctl.loaded
+
+    def test_a_job_launchctl_will_not_report_on_is_left_alone(self, switched, log, home):
+        # It may be serving sessions now; a reload would drop them.
+        launchctl = FakeLaunchctl(log, loaded=True, unanswered=["print"])
+        assert switch(switched[0], log, home, launchctl=launchctl) is None
+        assert calls(log) == [PRINT]
         assert launchctl.loaded
 
     def test_a_reload_launchd_refuses_leaves_the_job_in_place(self, switched, log, home):

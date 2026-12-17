@@ -70,6 +70,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -172,6 +173,11 @@ _CODE_CONFIG = ".claude.json"
 
 # Seconds one `claude mcp` call may take before it counts as having failed.
 _CLI_TIMEOUT = 30.0
+
+# How many times, and how far apart, Claude Code's config is read before one
+# that will not parse is taken as unreadable rather than as caught mid-write.
+_CONFIG_READS = 5
+_CONFIG_REREAD = 0.1
 
 # Held while a sync switches, so two instances syncing at once cannot both do it.
 _SWITCH_LOCK = Path("Library/Caches/dex/shared-server-switch.lock")
@@ -685,12 +691,13 @@ class _Machine:
     claude: Claude
     launchctl: launchd.Launchctl
     answer: AnswerCheck
+    sleep: Callable[[float], None]
     home: Path | None
     label: str
     port: int
 
 
-def switch_code(  # noqa: PLR0913 — the seams are the signature: version, clock, platform, CLI, launchd, answer, job, lock
+def switch_code(  # noqa: PLR0913 — the seams are the signature: version, clock, platform, CLI, launchd, answer, sleep, job, lock
     root: Path,
     *,
     engine_version: str,
@@ -699,6 +706,7 @@ def switch_code(  # noqa: PLR0913 — the seams are the signature: version, cloc
     claude: Claude = _claude,
     launchctl: launchd.Launchctl = launchd.run_launchctl,
     answer: AnswerCheck = launchd.await_answer,
+    sleep: Callable[[float], None] = time.sleep,
     home: Path | None = None,
     label: str = launchd.LABEL,
     port: int = launchd.PORT,
@@ -725,6 +733,7 @@ def switch_code(  # noqa: PLR0913 — the seams are the signature: version, cloc
         claude: Runs ``claude mcp``.
         launchctl: Runs ``launchctl``.
         answer: Waits for the shared server to answer.
+        sleep: Waits between looks at launchd, and at Claude Code's config.
         home: The home the job's plist, its log and the lock go under;
             ``None`` is the real one.
         label: The launchd job's label.
@@ -736,7 +745,13 @@ def switch_code(  # noqa: PLR0913 — the seams are the signature: version, cloc
         was already doing it.
     """
     machine = _Machine(
-        claude=claude, launchctl=launchctl, answer=answer, home=home, label=label, port=port
+        claude=claude,
+        launchctl=launchctl,
+        answer=answer,
+        sleep=sleep,
+        home=home,
+        label=label,
+        port=port,
     )
     lock = lock if lock is not None else _home(home) / _SWITCH_LOCK
     retry = _Retry(record=lock.with_suffix(".failed"), engine_version=engine_version, now=now)
@@ -908,6 +923,7 @@ def _move(connected: _Connected, machine: _Machine) -> Switch:
                 port=machine.port,
                 home=machine.home,
                 launchctl=machine.launchctl,
+                sleep=machine.sleep,
             ),
         ),
         (SwitchFailure.NO_ANSWER, lambda: machine.answer(address, home=machine.home)),
@@ -942,15 +958,21 @@ def _after_refusal(connected: _Connected, machine: _Machine) -> Switch:
     machine must never be left with no dex. Then: the shared server's entry
     standing means the move landed; any other entry means it did not, and
     the job goes; and no entry at all, the put-back refused too, keeps the
-    job loaded for a reconnect to find.
+    job loaded for a reconnect to find. A config that never reads says
+    nothing about the entry, so the job stays loaded, and the next move
+    finds it and completes.
     """
-    if _entry(code_config_path()) is None:
+    servers = _settled_servers(machine.sleep)
+    if servers is not None and SERVER not in servers:
         env = [flag for key, value in connected.env.items() for flag in ("-e", f"{key}={value}")]
         with contextlib.suppress(ValueError):
             machine.claude(
                 "add", "-s", "user", SERVER, *env, "--", connected.command, *connected.args
             )
-    entry = _entry(code_config_path())
+        servers = _settled_servers(machine.sleep)
+    if servers is None:
+        return Switch(SwitchResult.FAILED, SwitchFailure.ENTRY_REWRITE_FAILED)
+    entry = servers.get(SERVER)
     if _is_shared(entry, machine.port):
         return Switch(SwitchResult.SWITCHED)
     if entry is None:
@@ -958,14 +980,34 @@ def _after_refusal(connected: _Connected, machine: _Machine) -> Switch:
     return _abandon(SwitchFailure.ENTRY_REWRITE_FAILED, machine)
 
 
+def _settled_servers(sleep: Callable[[float], None]) -> dict[str, object] | None:
+    """Claude Code's servers, read again while its config will not parse; ``None`` if it never does.
+
+    Every running session rewrites that file, so one read can land mid-write.
+    """
+    config = code_config_path()
+    for _ in range(_CONFIG_READS - 1):
+        servers = _servers(config)
+        if servers is not None:
+            return servers
+        sleep(_CONFIG_REREAD)
+    return _servers(config)
+
+
 def _abandon(reason: SwitchFailure, machine: _Machine) -> Switch:
     """Take the half-made job away again, and say why the switch stopped.
 
-    A job that will not go is left for the next sync's install to replace:
-    the reason that stopped this one is the failure worth filing.
+    A job that will not go, or cannot be seen to, keeps its plist and is
+    left for the next sync's install to replace: the reason that stopped
+    this one is the failure worth filing.
     """
-    with contextlib.suppress(OSError):
-        launchd.uninstall(label=machine.label, home=machine.home, launchctl=machine.launchctl)
+    with contextlib.suppress(OSError, ValueError):
+        launchd.uninstall(
+            label=machine.label,
+            home=machine.home,
+            launchctl=machine.launchctl,
+            sleep=machine.sleep,
+        )
     return Switch(SwitchResult.FAILED, reason)
 
 
@@ -980,10 +1022,17 @@ def _keep(machine: _Machine) -> Switch | None:
         return Switch(SwitchResult.FAILED, SwitchFailure.JOB_MISSING)
     if not _shim(job.anchor).is_file():
         return Switch(SwitchResult.FAILED, SwitchFailure.ANCHOR_MISSING)
-    if launchd.loaded(label=machine.label, launchctl=machine.launchctl):
+    # Loaded, or launchctl would not say: either way the server may be
+    # answering sessions now, and a reload would drop them.
+    if launchd.loaded(label=machine.label, launchctl=machine.launchctl) is not False:
         return None
     try:
-        launchd.load(label=machine.label, home=machine.home, launchctl=machine.launchctl)
+        launchd.load(
+            label=machine.label,
+            home=machine.home,
+            launchctl=machine.launchctl,
+            sleep=machine.sleep,
+        )
     except (OSError, ValueError):
         return Switch(SwitchResult.FAILED, SwitchFailure.RELOAD_FAILED)
     return Switch(SwitchResult.RELOADED)

@@ -1040,8 +1040,7 @@ class TestSyncReport:
     def test_a_failed_move_leaves_claude_code_on_its_own_server(self, reason):
         assert self.failed_line(reason) == (
             f"**Shared server** — the move to the shared dex server failed (`{reason}`): Claude "
-            "Code keeps its own dex server, and the switch tries again in a day or on the next "
-            "release."
+            "Code keeps its own dex server, and a later sync tries the move again."
         )
 
     @pytest.mark.parametrize(

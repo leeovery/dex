@@ -26,6 +26,7 @@ import itertools
 import json
 import os
 import plistlib
+import signal
 import subprocess
 import time
 import urllib.error
@@ -94,8 +95,10 @@ Launchctl = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 def run_launchctl(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
     """The real :data:`Launchctl`: ``/bin/launchctl``, its output captured.
 
-    A call that runs past :data:`LAUNCHCTL_TIMEOUT` ends as a failed one, so
-    a hung launchctl cannot hang the unattended sync that called it.
+    A call that runs past :data:`LAUNCHCTL_TIMEOUT` is killed, and ends as
+    a killed process does, with a negative status: a failure to whatever
+    checks for success, and no answer to :func:`loaded`. A hung launchctl
+    cannot hang the unattended sync that called it.
     """
     argv = ["/bin/launchctl", *args]
     try:
@@ -105,7 +108,7 @@ def run_launchctl(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
         )
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(
-            argv, 1, "", f"no answer in {LAUNCHCTL_TIMEOUT:g} seconds"
+            argv, -signal.SIGKILL, "", f"no answer in {LAUNCHCTL_TIMEOUT:g} seconds"
         )
 
 
@@ -193,7 +196,9 @@ def install(  # noqa: PLR0913 — the seams are the signature: label, port, home
         OSError: The plist or the log's folder could not be written.
     """
     job = render(anchor, roots, path=path, label=label, port=port, home=home)
-    if saved(label, home) == job and loaded(label=label, launchctl=launchctl):
+    # A job launchctl would not report on is left as loaded too: the answer
+    # check that follows an install says whether it serves.
+    if saved(label, home) == job and loaded(label=label, launchctl=launchctl) is not False:
         return
     plist = plist_path(label, home)
     plist.parent.mkdir(parents=True, exist_ok=True)
@@ -241,7 +246,15 @@ def uninstall(
     launchctl: Launchctl = run_launchctl,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
-    """Unload the job if it is loaded, and delete its plist if there is one."""
+    """Unload the job if it is loaded, and delete its plist if there is one.
+
+    The plist goes only once launchd has let the job go: deleting it from
+    under a job launchd still holds leaves a job nothing can name again.
+
+    Raises:
+        ValueError: launchd still held the job when the wait ran out, or
+            launchctl would not say whether it did; the plist is left.
+    """
     _unload(label, launchctl, sleep)
     # A file where a folder on the path should be is a plist that is not
     # there, which is the state wanted.
@@ -264,9 +277,17 @@ def load(
     _load(plist_path(label, home), label, launchctl, sleep)
 
 
-def loaded(*, label: str = LABEL, launchctl: Launchctl = run_launchctl) -> bool:
-    """Is the job loaded into this user's GUI domain?"""
-    return launchctl(["print", _service(label)]).returncode == 0
+def loaded(*, label: str = LABEL, launchctl: Launchctl = run_launchctl) -> bool | None:
+    """Is the job loaded into this user's GUI domain? ``None`` when launchctl would not say.
+
+    A ``print`` killed before it finished said nothing either way, and
+    reading that as "not loaded" would boot out a server answering sessions
+    now, or delete the plist of a job launchd still holds.
+    """
+    status = launchctl(["print", _service(label)]).returncode
+    if status < 0:
+        return None
+    return status == 0
 
 
 def read_job(*, label: str = LABEL, home: Path | None = None) -> Served | None:
@@ -343,30 +364,37 @@ def _load(plist: Path, label: str, launchctl: Launchctl, sleep: Callable[[float]
     """Unload whatever runs under ``label``, then load ``plist`` in its place.
 
     Raises:
-        ValueError: The old job outlived the wait, or launchd refused the new one.
+        ValueError: The old job outlived the wait or could not be seen to go,
+            or launchd refused the new one.
     """
-    if not _unload(label, launchctl, sleep):
-        raise ValueError(f"launchd still held {label} {_UNLOAD_WAIT:g} seconds after unloading it")
+    _unload(label, launchctl, sleep)
     done = launchctl(["bootstrap", _domain(), str(plist)])
     if done.returncode != 0:
         detail = (done.stderr or done.stdout).strip() or f"exit {done.returncode}"
         raise ValueError(f"launchd would not load {plist}: {detail}")
 
 
-def _unload(label: str, launchctl: Launchctl, sleep: Callable[[float], None]) -> bool:
-    """Boot the job out and wait until launchd lets it go; whether it did in time.
+def _unload(label: str, launchctl: Launchctl, sleep: Callable[[float], None]) -> None:
+    """Boot the job out and wait until launchd lets it go.
 
     ``bootout`` returns once it has signalled the server, not once the server
     has exited, and launchd refuses to load the label again until it has: a
     running server takes about a second to stop. Its own failure is ignored,
     since a job that was never loaded is the usual case on a first install.
+
+    Raises:
+        ValueError: launchd still held the job when the wait ran out, or a
+            look at it went unanswered, which alone outlasts the whole wait.
     """
     launchctl(["bootout", _service(label)])
     for _ in range(_UNLOAD_POLLS):
-        if not loaded(label=label, launchctl=launchctl):
-            return True
+        state = loaded(label=label, launchctl=launchctl)
+        if state is None:
+            raise ValueError(f"launchctl would not say whether {label} was still loaded")
+        if not state:
+            return
         sleep(_UNLOAD_POLL)
-    return False
+    raise ValueError(f"launchd still held {label} {_UNLOAD_WAIT:g} seconds after unloading it")
 
 
 def _program(anchor: Path, roots: Sequence[Path]) -> list[str]:

@@ -450,18 +450,23 @@ shared server, unattended, once that entry's anchor is pinned to the release
 the sync runs: the job runs the anchor's shim, so an instance that reaches a
 release before its anchor leaves the move to the anchor's own sync. The move
 goes in connect's order: the job from the entry's own anchor and instances,
-the answer, and only then the rewrite. A rewrite the CLI refuses is judged by
-the entry it left, not by what the CLI said: the shared server's entry
-standing is a move made; any other keeps the stdio entry, put back as it was
-read when the remove went through, and the job goes; none at all keeps the
-job loaded for a reconnect. A lock in the user's caches keeps two instances
-syncing at once from both moving it, and every `claude mcp` and `launchctl`
-call gives up after 30 seconds, so neither can hang an unattended sync. A failure leaves the working
-entry in place and is filed as an engine issue carrying only the engine
-version and a reason code, and is remembered beside the lock: syncs on the
-same release leave the move alone for a day, so a server that never answers
-does not cost every sync its minute's wait, while a newer release tries at
-once. Once moved, each sync loads the job again if it is not loaded, and
+the answer, and only then the rewrite. A lock in the user's caches keeps two
+instances syncing at once from both moving it. What a failure leaves depends
+on where it stopped. A job that will not load or answer is taken away, and the
+stdio entry was never touched. A rewrite the CLI refuses is judged by the
+entry it left, not by what the CLI said: the shared server's entry standing is
+a move made; the stdio entry standing, put back as it was read if the remove
+went through, keeps Claude Code on its own server, and the job goes; no dex
+entry at all keeps the job loaded and is reported as lost, for
+`bin/dex connect` to restore; and a config that will not read keeps the job
+too, for the next move to find. Each failure is filed as an engine issue carrying only
+the engine version and a reason code, and a failed move is remembered beside
+the lock: syncs on the same release leave it alone for a day, so a server that
+never answers does not cost every sync its minute's wait, while a newer
+release tries at once, once the anchor runs it. Every `claude mcp` and
+`launchctl` call gives up after 30 seconds, so neither can hang an unattended
+sync, and a look at the job that gets no answer leaves the job as it is. Once
+moved, each sync loads the job again if launchd reports it not loaded, and
 files an issue if its plist or anchor is gone. Setup: `docs/connect.md`.
 
 Instance layout: `CLAUDE.md` (the same in every instance, synced and
