@@ -41,11 +41,15 @@ the engine stays unaware of which ones exist.
   - `serve/` — the MCP server (`dex-serve`): `roster.py` (which instances
     one process serves, and the `<instance>/<item-id>` namespace),
     `library.py` (the reads: search, fetch, page, and the map reads
-    topics/entities/graph off `state/map.json`), `steering.py` (the
+    topics/entities/graph off `state/map.json`, each answer or refusal
+    noting any instance it drew on whose pin names another release), `steering.py` (the
     words: instructions, footers, the dex-query prompt read from the
     bundled skill), `server.py` (the tool and resource wiring), `cli.py`
     (the server speaks stdio to the client that started it or, launched
     by launchd, streamable HTTP on loopback to every Claude Code session),
+    `http.py` (that launchd mode: stateless HTTP on the loopback socket
+    launchd holds, exiting once nothing has been open for 15 minutes or
+    once the anchor's pin moves),
     `launchd.py` (the one place that knows the launchd job behind that
     shared server: its plist, loading and unloading it, putting back the
     job a failed install replaced, the answer check, and reading back what
@@ -104,6 +108,8 @@ the engine stays unaware of which ones exist.
     digest drawn
     from what it replaced through `enrich item digest`, the one verb it
     permits, carrying forward every fact still true.
+  - `pin.py` — the ONE `.dex-engine-pin` read/write point, shared by sync
+    and the server's launchd mode, which watches its anchor's pin.
   - `numbered_log.py` — the ONE `{number, engine, date}` log reader and
     appender, behind `state/migrations.jsonl` and `state/directives.jsonl`.
   - `corpus.py` — the ONE corpus-item frontmatter read/write point.
