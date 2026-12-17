@@ -514,3 +514,17 @@ The design record is kept with Ledger, in `.ledger/`.
 
 - `ledger agent` prints how to keep it; the session-start hook prints the same at each start and after each compaction.
 - Only `ledger add` writes the record. Never edit `.ledger/record.jsonl`.
+
+## Tasks in Tick
+
+This repo keeps a task list with Tick, in `.tick/`. Before reading or changing it, run `tick agent`.
+
+## Worktrees
+
+- A worktree needs `uv sync` before its gates run; it builds its own `.venv`
+  from uv's shared cache. Nothing else needs copying or linking.
+- One full suite and one mutation audit at a time across the machine:
+  implementers run only the tests of what they changed.
+- Tests never load a real launchd job or write the real Claude Code config.
+  A hands-on rehearsal uses a throwaway launchd label, its own loopback port
+  and a scratch `CLAUDE_CONFIG_DIR`, and removes the job after.
