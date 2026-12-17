@@ -301,7 +301,11 @@ cwd = instance root). The pin is one line in `.dex-engine-pin`, `<tag>
 <commit>`, bumped by sync and read beside the shim rather than from the
 working directory (chat clients spawn `serve` from anywhere). The shim
 launches by the commit, which uv treats as immutable — no release lookup per
-launch — and falls back to the tag for a pin an older sync wrote:
+launch — and falls back to the tag for a pin an older sync wrote. One launch
+is exec'd rather than spawned: launchd hands a job its socket only in the
+process it started, and uvx runs its command as a child, so for `serve
+--launchd` the shim asks uvx where that release's environment is and becomes
+its `dex-serve`:
 
 | command | does |
 |---|---|
@@ -431,18 +435,24 @@ than replacing). On macOS it is the shared server's URL,
 `http://127.0.0.1:47811/mcp`: a launchd job (`serve/launchd.py`, label
 `com.github.leeovery.dex.serve`) holds the port and starts the anchor's
 `bin/dex serve --launchd` on the first connection, with the installing
-shell's PATH, so the machine runs one server for every session rather than
-one each. The entry is written only once that server has answered an MCP
-`initialize`; a job that will not load or answer is replaced by the one the
-machine had before (none, on a first connect) and Claude Code is not
-written. Unloading waits for a running server to exit, since launchd will not
+shell's PATH less what one run alone put there (uvx's environment under uv's
+cache, Claude Code's session folders under its config folder), so the machine
+runs one server for every session rather than one each, and a re-run from
+another session writes the same job. The entry is written only once that
+server has answered an MCP `initialize`; a job that will not load or answer
+is replaced by the one the machine had before (none, on a first connect) and
+Claude Code is not written. Unloading waits for a running server to exit,
+since launchd will not
 load the label again until it has, and a re-run that would write the same job
 leaves the running server alone. Elsewhere Claude Code's entry is the stdio
 command, carrying no PATH, since a session already has a real one. A client that is not
 installed is skipped, never guessed at, and a run that reached none of them
-fails rather than reporting success. Sync reads the same configs — and, for
-the shared server, the job's plist, which holds what it serves and what it
-launches — read-only, silent wherever a client cannot be, and puts each gap
+fails rather than reporting success. Each client is written on its own: one
+that fails is named with its reason and the run exits non-zero, while the
+others' lines still print, since what they wrote stands. Sync reads the same
+configs — and, for the shared server, the job's plist, which holds what it
+serves and what it launches — read-only, silent wherever a client cannot
+be, and puts each gap
 on its report separately, so a session offers the connection rather than the
 owner having to know it exists. On a Mac whose Claude Code still runs the
 stdio launcher and serves the instance syncing, sync also moves it onto the

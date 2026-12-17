@@ -425,8 +425,28 @@ def _path() -> str:
     """The installing shell's PATH, for a server that launchd or a GUI app spawns.
 
     Either one hands its child launchd's bare PATH, where uvx does not exist.
+    The entries one run alone puts there are left out and the rest kept in
+    their order: uvx's environment of the release running this, under uv's
+    cache, and the folders Claude Code makes for the session it runs in,
+    under its config folder. Kept, they would make every run's job differ
+    from the last, and a re-run from another session would restart a server
+    that is answering sessions now.
     """
-    return os.environ.get("PATH", os.defpath)
+    per_run = _per_run_folders()
+    entries = os.environ.get("PATH", os.defpath).split(os.pathsep)
+    return os.pathsep.join(
+        entry
+        for entry in entries
+        if not any(Path(entry).is_relative_to(folder) for folder in per_run)
+    )
+
+
+def _per_run_folders() -> tuple[Path, Path]:
+    """The uv cache and Claude Code's config folder, each found as its own program finds it."""
+    cache_home = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    uv_cache = Path(os.environ.get("UV_CACHE_DIR") or cache_home / "uv")
+    claude = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    return uv_cache, claude
 
 
 def _claude(*args: str, check: bool = True) -> str:
@@ -1166,28 +1186,41 @@ def _write(client: str, *, anchor: Path, roots: Sequence[Path], config: Path | N
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Parse, validate the roster and the anchor, write each client, print the summary."""
+    """Parse, validate the roster and the anchor, write each client, print the summary.
+
+    Each client is written on its own: one that fails is named on stderr
+    with its reason and the run exits non-zero, while what the others wrote
+    stands and their lines still print, since each says what to do next.
+    """
     args = build_parser().parse_args(argv)
     # Named clients are written or explained; unnamed means whatever is here.
     asked = tuple(dict.fromkeys(args.clients)) if args.clients else CLIENTS
-    written: list[str] = []
-    skipped: list[str] = []
     try:
         anchor = _anchor_root(args.anchor or args.instances[0])
         roots = _instance_roots(args.instances)
-        for client in asked:
-            missing = absence(client, config=args.config)
-            if missing is not None:
-                skipped.append(f"{client}: skipped — {missing}")
-                continue
-            written.append(_write(client, anchor=anchor, roots=roots, config=args.config))
     except (OSError, ValueError) as e:
         sys.exit(f"dex-connect: {e}")
-    if not written:
+    written: list[str] = []
+    skipped: list[str] = []
+    failed: list[str] = []
+    for client in asked:
+        missing = absence(client, config=args.config)
+        if missing is not None:
+            skipped.append(f"{client}: skipped — {missing}")
+            continue
+        try:
+            written.append(_write(client, anchor=anchor, roots=roots, config=args.config))
+        except (OSError, ValueError) as e:
+            failed.append(f"dex-connect: {client}: failed — {e}")
+    if not written and not failed:
         # A run that reached no client wrote nothing, and a zero exit on
         # nothing is how an owner ends up believing they are connected.
         sys.exit("dex-connect: nothing was written — " + "; ".join(skipped))
-    sys.stdout.write("\n".join(written + skipped) + "\n")
+    sys.stdout.write("".join(f"{line}\n" for line in written + skipped))
+    if failed:
+        # Where both streams land in one place, the lines come before the failures.
+        sys.stdout.flush()
+        sys.exit("\n".join(failed))
 
 
 if __name__ == "__main__":

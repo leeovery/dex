@@ -108,9 +108,12 @@ server alone. On any other system, Claude Code gets its own server per session,
 as the desktop app does.
 
 It prints one line per client: what it wrote, or why it skipped. Read those
-lines. If it refuses outright — an unreadable config, a path that is not an
-instance — read the message out and fix the cause; it writes nothing on a
-refusal, so there is no half-connected state.
+lines. If it refuses outright — a path that is not an instance — read the
+message out and fix the cause; it writes nothing on a refusal, so there is
+no half-connected state. If one client could not be written — an unreadable
+config, a shared server that would not start — it says so in a line naming
+that client and exits with an error, and the other clients' lines still
+print, because what they wrote stands. Fix the cause and run it again.
 
 A Mac whose Claude Code was connected before the shared server existed moves to
 it by itself, with nothing to run: once the anchor has synced to the release

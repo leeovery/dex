@@ -12,7 +12,10 @@ the engine stays unaware of which ones exist.
   `dex-exclude`, `dex-inbox`, `dex-sync`, `dex-directive`, `dex-render`,
   `dex-new`, `dex-issue`, `dex-serve`, `dex-connect`) and run in instances
   through the `bin/dex` shim (`uvx --python 3.14 --from` this repo at the
-  pinned tag):
+  pinned tag; `serve --launchd` alone execs the `dex-serve` of the
+  environment uvx resolves for that release, because launchd hands a job
+  its socket only in the process it started and uvx runs its command as a
+  child):
   - `pipeline/` — the ledger-driven core: `types.py` (enums, dataclasses,
     Instance/Config), `ledger.py` (the one serialization boundary),
     `detect.py`, `registry.py` (explicit ordered driver list), `run.py`

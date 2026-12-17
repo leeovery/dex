@@ -95,6 +95,34 @@ no longer true.
   server, so an entry written for it needs no `env.PATH` — freezing an
   install-day snapshot in would be a downgrade.
 
+## launchd socket-activated jobs (verified 2026-12-17)
+
+- A job whose plist declares `Sockets` gets its listening socket only by
+  checking in with `launch_activate_socket` from the process launchd
+  started. That process holds no socket descriptor until it checks in, and
+  a check-in from any other process, a child it spawned included, fails
+  with `ESRCH` ("No such process"). So a launcher that spawns its command
+  instead of exec'ing it cannot hand the socket on, and the child inherits
+  none. uvx (0.13) and `uv run` both spawn: a server launched through
+  either never answers, and launchd relaunches it on every connection.
+  Resolve the environment instead (`uvx … python -c` printing the
+  directory of `sys.executable`) and `exec` its entry point.
+- `launchctl bootout gui/<uid>/<label>` returns once it has signalled the
+  job, not once the job has exited (an idle dex server took about 0.3 s
+  more). A `bootstrap` of the same label before then fails with
+  `Bootstrap failed: 5: Input/output error`. Poll `launchctl print` until
+  it exits 113 before loading the label again.
+- Claude Code (2.1.351) holds a `subscriptions/listen` POST open for a
+  session's whole life over streamable HTTP, and reopens it within about
+  2 s when the server goes, which relaunches a socket-activated server. An
+  idle timer that counts only arriving requests restarts the server every
+  spell while any session is open.
+- uvicorn's graceful shutdown waits on open requests for as long as they
+  stay open, unless `timeout_graceful_shutdown` is set: with one request
+  open, SIGTERM took 9.6 s to exit without it (the rest of the request)
+  and 1.2 s with it at 1. launchd starts no replacement while the old
+  process lives.
+
 ## Cowork (verified 2026-08-19)
 
 - Cowork scheduled tasks are cloud unless a local folder is declared at
