@@ -12,7 +12,9 @@ each carries its one steering sentence and stops. The longer prose — the
 connect-time instructions, the next-move footers — is ``steering``'s.
 """
 
+import contextlib
 import datetime
+import threading
 from collections.abc import Callable
 from importlib.resources.abc import Traversable
 from typing import TypeVar
@@ -42,7 +44,9 @@ _MAPS = (
 )
 
 
-def build_server(roster: Roster, *, template: Traversable | None = None) -> MCPServer:
+def build_server(
+    roster: Roster, *, template: Traversable | None = None, release: str | None = None
+) -> MCPServer:
     """Build the MCP server that serves ``roster``.
 
     Args:
@@ -51,22 +55,32 @@ def build_server(roster: Roster, *, template: Traversable | None = None) -> MCPS
             bundled ``instance/`` tree, which is where the dex-query
             procedure the prompt serves lives, and the seed lens whose
             placeholder lines the instructions never read as a lens.
+        release: The release this server runs, as a pin names it, which
+            every result checks the instances it draws on against; ``None``
+            is the installed engine's own.
 
     Returns:
         The server, tools, resources and prompt attached, not yet listening.
     """
     tpl = template if template is not None else bundled_template()
-    server = MCPServer(
-        "dex", version=engine_version(), instructions=steering.instructions(roster, tpl)
-    )
-    _add_tools(server, roster)
+    version = engine_version()
+    server = MCPServer("dex", version=version, instructions=steering.instructions(roster, tpl))
+    _add_tools(server, roster, release if release is not None else f"v{version}")
     _add_resources(server, roster)
     _add_prompt(server, tpl)
     return server
 
 
-def _add_tools(server: MCPServer, roster: Roster) -> None:
-    """Attach the six reads and the one write, each closing over the roster."""
+def _add_tools(server: MCPServer, roster: Roster, release: str) -> None:
+    """Attach the six reads and the one write, each closing over the roster.
+
+    The SDK runs each tool in a worker thread, and one server can take every
+    session on the machine, so two captures can arrive at once. Each instance
+    has its own lock, held across the capture's git work — the one thing it
+    guards is the instance's index — so captures into one instance run one at
+    a time while captures into different instances still run side by side.
+    """
+    capturing = {name: threading.Lock() for name in roster.instances}
 
     @server.tool()
     def search(query: str, instance: str | None = None) -> library.Search:
@@ -84,7 +98,7 @@ def _add_tools(server: MCPServer, roster: Roster) -> None:
             type ``item`` open with ``fetch(id)``; rows of type ``page``
             open with ``page(name, instance)``.
         """
-        return _stated(lambda: library.search(roster, query, instance=instance))
+        return _stated(lambda: library.search(roster, query, instance=instance, release=release))
 
     @server.tool()
     def fetch(id: str, full: bool = False) -> library.Item:  # noqa: A002, FBT001, FBT002 — the wire contract's own names
@@ -100,7 +114,7 @@ def _add_tools(server: MCPServer, roster: Roster) -> None:
         Returns:
             The item.
         """
-        return _stated(lambda: library.fetch(roster, id, full=full))
+        return _stated(lambda: library.fetch(roster, id, full=full, release=release))
 
     @server.tool()
     def page(name: str, instance: str) -> library.Page:
@@ -117,7 +131,7 @@ def _add_tools(server: MCPServer, roster: Roster) -> None:
             The page's body, and the wikilinks in it, each resolvable by
             another ``page`` call.
         """
-        return _stated(lambda: library.page(roster, name, instance))
+        return _stated(lambda: library.page(roster, name, instance, release=release))
 
     @server.tool()
     def topics(instance: str) -> library.Topics:
@@ -133,7 +147,7 @@ def _add_tools(server: MCPServer, roster: Roster) -> None:
             Every topic: its description, how many items it files, whether
             a wiki page maps it, and its newest member's share date.
         """
-        return _stated(lambda: library.topics(roster, instance))
+        return _stated(lambda: library.topics(roster, instance, release=release))
 
     @server.tool()
     def entities(instance: str) -> library.Entities:
@@ -148,7 +162,7 @@ def _add_tools(server: MCPServer, roster: Roster) -> None:
             Every entity: its kind, its aliases, how many items it reaches,
             and whether a wiki page maps it.
         """
-        return _stated(lambda: library.entities(roster, instance))
+        return _stated(lambda: library.entities(roster, instance, release=release))
 
     @server.tool()
     def graph(
@@ -178,7 +192,9 @@ def _add_tools(server: MCPServer, roster: Roster) -> None:
             how to widen.
         """
         return _stated(
-            lambda: library.graph(roster, instance, around=around, min_weight=min_weight, full=full)
+            lambda: library.graph(
+                roster, instance, around=around, min_weight=min_weight, full=full, release=release
+            )
         )
 
     @server.tool()
@@ -202,9 +218,14 @@ def _add_tools(server: MCPServer, roster: Roster) -> None:
         Returns:
             The capture file's path, and whether the commit followed it.
         """
-        return _stated(
-            lambda: library.capture(roster, instance=instance, url=url, note=note, now=_now())
-        )
+        # An instance this server does not serve takes no lock: the
+        # library refuses it by name.
+        with capturing.get(instance) or contextlib.nullcontext():
+            return _stated(
+                lambda: library.capture(
+                    roster, instance=instance, url=url, note=note, now=_now(), release=release
+                )
+            )
 
 
 def _now() -> datetime.datetime:

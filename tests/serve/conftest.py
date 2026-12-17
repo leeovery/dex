@@ -31,6 +31,9 @@ from dex_engine.serve.roster import Roster, build_roster
 from dex_engine.serve.server import build_server
 
 COFFEE = "dex-coffee"
+# The release the fixture server runs. No fixture instance is pinned to it,
+# so every result carries notices unless a test pins one.
+RELEASE = "v9.9.9"
 BOOKS = "dex-books"
 # The tree's own instance/ — the same files the wheel bundles at
 # `dex_engine/instance`, which a source checkout has nowhere else.
@@ -226,7 +229,7 @@ def roster(roots: list[Path]) -> Roster:
 
 @pytest.fixture
 def server(roster: Roster) -> MCPServer:
-    return build_server(roster, template=TEMPLATE)
+    return build_server(roster, template=TEMPLATE, release=RELEASE)
 
 
 def drive(server: MCPServer, work: Callable[[Client], Awaitable[Any]]) -> Any:

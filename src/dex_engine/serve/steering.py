@@ -4,7 +4,8 @@ A chat model is a less patient caller than a session holding Grep and Read —
 two or three calls where a session makes ten — and the counter is prose, not
 machinery. Three of MCP's four steering slots are that prose, and they are
 owned here: the instructions handed over at connect time, and the one-line
-next move a search or a page result travels back with. Each slot says its own
+next move a search or a page result travels back with. So are the notices a
+result carries for an instance pinned to another release than the server's. Each slot says its own
 thing exactly once. The instructions carry the doctrine; a footer carries only
 what to do next. A footer that restated the doctrine on every result would tax
 the context until the model skimmed both.
@@ -30,6 +31,7 @@ __all__ = [
     "graph_next",
     "instructions",
     "procedure",
+    "release_notice",
     "search_next",
 ]
 
@@ -119,6 +121,16 @@ _GRAPH_TRIMMED = (
 )
 
 
+_RELEASE_OTHER = (
+    "{name} is pinned to release {pinned} and this server runs {release}: its "
+    "files may be shaped by the other release until its next scheduled run syncs it."
+)
+_RELEASE_NONE = (
+    "{name} has no pinned release yet and this server runs {release}: its files "
+    "may be shaped by another release until its next scheduled run syncs it."
+)
+
+
 def instructions(roster: Roster, template: Traversable) -> str:
     """The connect-time instructions for a server holding ``roster``.
 
@@ -164,6 +176,22 @@ def graph_next(*, shown: int, total: int) -> str:
     if shown < total:
         return _GRAPH_TRIMMED.format(shown=shown, total=total)
     return _GRAPH_NEXT
+
+
+def release_notice(name: str, *, pinned: str | None, release: str) -> str:
+    """The notice a result carries for an instance on another release than this server's.
+
+    Args:
+        name: The instance's name.
+        pinned: The release its pin names, or ``None`` when it has no pin.
+        release: The release this server runs.
+
+    Returns:
+        The one line naming both releases and when the instance catches up.
+    """
+    if pinned is None:
+        return _RELEASE_NONE.format(name=name, release=release)
+    return _RELEASE_OTHER.format(name=name, pinned=pinned, release=release)
 
 
 def procedure(template: Traversable) -> str:

@@ -23,8 +23,12 @@ Files that will not read or parse are skipped rather than reported: search
 answers about the instance as it stands, and lint is what tells the owner a
 file is broken.
 
-A read travels back with the one-line next move for it. The words are
-``steering``'s; what is decided here is only which of them a result gets.
+A read travels back with the one-line next move for it, and with a notice
+for each instance it draws on that is pinned to another release than the
+one this server runs — instances sync on their own schedules, so a served
+one can be ahead of or behind the server, and is flagged, never refused. The
+words are ``steering``'s; what is decided here is only which of them a
+result gets.
 
 The one write is a capture, and it is the file every other capture client
 writes: one markdown file in ``inbox/``, committed where it landed and
@@ -37,13 +41,14 @@ import datetime
 import json
 import re
 import subprocess
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, TypeVar
 
 from dex_engine import corpus, frontmatter
+from dex_engine.pin import read_pin
 from dex_engine.pipeline import enrichment
 from dex_engine.pipeline.capture import write_capture
 from dex_engine.pipeline.types import Instance
@@ -118,7 +123,9 @@ class HitType(StrEnum):
 # this tree: the SDK builds a tool's output schema by asking the class for
 # each field's default, a slot descriptor answers that question, and the
 # schema then fails to build — leaving the tool returning text with no
-# structured content at all.
+# structured content at all. Every one a tool returns carries `notices`:
+# one line per instance it draws on whose pinned release is not the one
+# this server runs, empty when every pin matches.
 @dataclass(frozen=True, kw_only=True)
 class Hit:
     """One search row: where the match was, and enough to decide whether to open it."""
@@ -139,6 +146,7 @@ class Search:
     hits: list[Hit]
     total: int
     next: str
+    notices: list[str]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -164,6 +172,7 @@ class Item:
     signal: str | None
     digest: str | None
     enrichment: list[Enrichment] | None
+    notices: list[str]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -177,6 +186,7 @@ class Page:
     text: str
     wikilinks: list[str]
     next: str
+    notices: list[str]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -197,6 +207,7 @@ class Topics:
     topics: list[Topic]
     instance: str
     next: str
+    notices: list[str]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -217,6 +228,7 @@ class Entities:
     entities: list[Entity]
     instance: str
     next: str
+    notices: list[str]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -237,6 +249,7 @@ class Graph:
     total: int
     instance: str
     next: str
+    notices: list[str]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -252,15 +265,17 @@ class Capture:
     instance: str
     committed: bool
     detail: str
+    notices: list[str]
 
 
-def search(roster: Roster, query: str, *, instance: str | None = None) -> Search:
+def search(roster: Roster, query: str, *, instance: str | None = None, release: str) -> Search:
     """Scan the served instances for ``query`` and return every hit.
 
     Args:
         roster: The served instances.
         query: Plain text, matched case-insensitively and literally.
         instance: Restrict to one instance; ``None`` fans out across all.
+        release: The release this server runs, as a pin names it (``v<version>``).
 
     Returns:
         Hits grouped by instance in roster order, newest first within each and
@@ -276,16 +291,22 @@ def search(roster: Roster, query: str, *, instance: str | None = None) -> Search
     pattern = re.compile(re.escape(query), re.IGNORECASE)
     hits: list[Hit] = []
     total = 0
-    for name, served in roster.select(instance):
+    selected = roster.select(instance)
+    for name, served in selected:
         found = _newest_first(
             [*_item_hits(name, served, pattern), *_page_hits(name, served, pattern)]
         )
         total += len(found)
         hits.extend(found[:_HITS_PER_INSTANCE])
-    return Search(hits=hits, total=total, next=steering.search_next(shown=len(hits), total=total))
+    return Search(
+        hits=hits,
+        total=total,
+        next=steering.search_next(shown=len(hits), total=total),
+        notices=_notices(selected, release),
+    )
 
 
-def fetch(roster: Roster, item_id: str, *, full: bool) -> Item:
+def fetch(roster: Roster, item_id: str, *, full: bool, release: str) -> Item:
     """Read one item: its digest, the owner's note, and its provenance.
 
     Args:
@@ -295,6 +316,7 @@ def fetch(roster: Roster, item_id: str, *, full: bool) -> Item:
             Stated at every call rather than defaulted here: the tool
             signature is where the caller's default belongs, and two
             defaults for one flag is one too many.
+        release: The release this server runs, as a pin names it (``v<version>``).
 
     Returns:
         The item.
@@ -331,16 +353,18 @@ def fetch(roster: Roster, item_id: str, *, full: bool) -> Item:
         signal=_signal(digest),
         digest=frontmatter.body(digest).strip() or None,
         enrichment=_enrichment(instance, bare) if full else None,
+        notices=_notices([(name, instance)], release),
     )
 
 
-def page(roster: Roster, name: str, instance: str) -> Page:
+def page(roster: Roster, name: str, instance: str, *, release: str) -> Page:
     """Read one wiki page by the name its wikilinks use.
 
     Args:
         roster: The served instances.
         name: The page name, with or without the ``.md`` suffix.
         instance: Which instance's wiki to read.
+        release: The release this server runs, as a pin names it (``v<version>``).
 
     Returns:
         The page's body — its frontmatter is ``generated:`` bookkeeping, not
@@ -370,15 +394,17 @@ def page(roster: Roster, name: str, instance: str) -> Page:
         text=content,
         wikilinks=_wikilinks(content),
         next=steering.PAGE_NEXT,
+        notices=_notices([(instance, served)], release),
     )
 
 
-def topics(roster: Roster, instance: str) -> Topics:
+def topics(roster: Roster, instance: str, *, release: str) -> Topics:
     """Every topic one instance files under, as its compiled map states them.
 
     Args:
         roster: The served instances.
         instance: Which instance's map to read.
+        release: The release this server runs, as a pin names it (``v<version>``).
 
     Returns:
         The topics in the map's own order — counts on the wire, member id
@@ -389,7 +415,8 @@ def topics(roster: Roster, instance: str) -> Topics:
             not been compiled yet.
         ValueError: The map is there but will not parse.
     """
-    payload = _compiled(instance, roster.locate(instance))
+    served = roster.locate(instance)
+    payload = _compiled(instance, served)
     return Topics(
         topics=_shaped(
             instance,
@@ -406,15 +433,17 @@ def topics(roster: Roster, instance: str) -> Topics:
         ),
         instance=instance,
         next=steering.TOPICS_NEXT,
+        notices=_notices([(instance, served)], release),
     )
 
 
-def entities(roster: Roster, instance: str) -> Entities:
+def entities(roster: Roster, instance: str, *, release: str) -> Entities:
     """Every entity one instance tracks, as its compiled map states them.
 
     Args:
         roster: The served instances.
         instance: Which instance's map to read.
+        release: The release this server runs, as a pin names it (``v<version>``).
 
     Returns:
         The entities in the map's own order — counts on the wire, member id
@@ -425,7 +454,8 @@ def entities(roster: Roster, instance: str) -> Entities:
             not been compiled yet.
         ValueError: The map is there but will not parse.
     """
-    payload = _compiled(instance, roster.locate(instance))
+    served = roster.locate(instance)
+    payload = _compiled(instance, served)
     return Entities(
         entities=_shaped(
             instance,
@@ -442,16 +472,18 @@ def entities(roster: Roster, instance: str) -> Entities:
         ),
         instance=instance,
         next=steering.ENTITIES_NEXT,
+        notices=_notices([(instance, served)], release),
     )
 
 
-def graph(
+def graph(  # noqa: PLR0913 — the tool's own parameters, and the release it checks pins against
     roster: Roster,
     instance: str,
     *,
     around: str | None = None,
     min_weight: int | None = None,
     full: bool,
+    release: str,
 ) -> Graph:
     """How one instance's topics and entities relate, as its compiled map states it.
 
@@ -466,6 +498,7 @@ def graph(
         full: Serve every edge in the map, uncapped. Stated at every call
             rather than defaulted here — the tool signature is where the
             caller's default belongs.
+        release: The release this server runs, as a pin names it (``v<version>``).
 
     Returns:
         The served edges in the map's own order — ``wikilink`` directed,
@@ -486,7 +519,8 @@ def graph(
             "around and full contradict — around is one name's neighborhood, "
             "full is every edge in the map; ask for one or the other"
         )
-    payload = _compiled(instance, roster.locate(instance))
+    located = roster.locate(instance)
+    payload = _compiled(instance, located)
     edges = _shaped(
         instance,
         lambda: [
@@ -515,11 +549,12 @@ def graph(
         total=len(edges),
         instance=instance,
         next=steering.graph_next(shown=len(served), total=len(edges)),
+        notices=_notices([(instance, located)], release),
     )
 
 
-def capture(
-    roster: Roster, *, instance: str, url: str, note: str, now: datetime.datetime
+def capture(  # noqa: PLR0913 — the tool's own parameters, and the clock and release seams
+    roster: Roster, *, instance: str, url: str, note: str, now: datetime.datetime, release: str
 ) -> Capture:
     """Write one capture into an instance's inbox and commit it there.
 
@@ -529,6 +564,7 @@ def capture(
         url: The URL being captured, or ``""`` for a note-only capture.
         note: Why it was worth saving, or ``""`` for a bare link.
         now: The capture moment, stamped into the filename.
+        release: The release this server runs, as a pin names it (``v<version>``).
 
     Returns:
         The capture, saying whether the commit followed the file.
@@ -550,7 +586,27 @@ def capture(
         instance=instance,
         committed=failure is None,
         detail="" if failure is None else f"written, but not committed: {failure}",
+        notices=_notices([(instance, served)], release),
     )
+
+
+# ---------------------------------------------------------------------------
+# Releases
+# ---------------------------------------------------------------------------
+
+
+def _notices(drawn_on: Iterable[tuple[str, Instance]], release: str) -> list[str]:
+    """One notice per instance drawn on whose pin is not ``release``, in the order given.
+
+    The pin is read at every call and never cached: a run's sync moves it
+    whenever that instance's schedule comes round, while this server runs on.
+    No pin is a value of its own, and never matches a release.
+    """
+    return [
+        steering.release_notice(name, pinned=pinned, release=release)
+        for name, instance in drawn_on
+        if (pinned := read_pin(instance.root)) != release
+    ]
 
 
 # ---------------------------------------------------------------------------
