@@ -994,9 +994,9 @@ _CONNECT_OFFERS = {
     ),
 }
 
-# What the switch to the shared dex server did, addressed to the session
-# reading the report: a failure is already on its way to the engine, so there
-# is nothing to ask the owner.
+# What the switch to the shared dex server did, and nothing it did not: the
+# filer's own notes say what became of the issue, since the owner's gate, an
+# unreadable config or a failed filing can each mean none was filed.
 _SWITCH_DONE = {
     "switched": (
         "Claude Code now uses the shared dex server: new sessions reach it, and open ones "
@@ -1004,10 +1004,35 @@ _SWITCH_DONE = {
     ),
     "reloaded": "the shared dex server's launchd job was not loaded, so sync loaded it again.",
 }
-_SWITCH_FAILED = (
-    "the shared dex server switch failed ({why}); it is reported to the engine as an issue, "
-    "a later sync tries again by itself, and nothing is needed from the owner."
+_MOVE_FAILED = (
+    "the move to the shared dex server failed ({why}): Claude Code keeps its own dex server, "
+    "and the switch tries again in a day or on the next release."
 )
+_SWITCH_FAILED = {
+    "job-load-failed": _MOVE_FAILED,
+    "no-answer": _MOVE_FAILED,
+    "entry-rewrite-failed": _MOVE_FAILED,
+    "entry-lost": (
+        "Claude Code has no dex entry ({why}): the move to the shared dex server took the old "
+        "one away and could not file one, and `bin/dex connect` restores it."
+    ),
+    "job-missing": (
+        "Claude Code's shared dex server has lost its launchd job ({why}), and `bin/dex connect` "
+        "reinstalls it."
+    ),
+    "anchor-missing": (
+        "Claude Code's shared dex server has lost its anchor ({why}): the bin/dex its launchd "
+        "job runs is gone, and `bin/dex connect` reinstalls it."
+    ),
+    "reload-failed": (
+        "the shared dex server's launchd job was not loaded, and launchd would not load it "
+        "({why}); the next sync tries again."
+    ),
+    "crashed": (
+        "the switch to the shared dex server stopped on an unexpected error ({why}); a later "
+        "sync tries again."
+    ),
+}
 
 # A run loads its instructions before it syncs, so the first run after a
 # release holds the previous release's, and this report is the one text from
@@ -1056,7 +1081,8 @@ def _render_sync_report(payload: Mapping[str, object]) -> str:
                                       #   nothing: "switched" | "reloaded" |
                                       #   "failed"
              "reason": str,           # failed only, and then required: the
-                                      #   reason code its filed issue carries
+                                      #   reason code its filed issue carries,
+                                      #   which picks what the line says
              "error": str},           # optional, failed only: the exception's
                                       #   class name when the switch crashed
           "connect": [               # optional: one per client with a gap
@@ -1188,9 +1214,15 @@ def _sync_switch(surface: str, payload: Mapping[str, object]) -> list[str]:
             _fail(surface, f"switch reason and error belong to a failed switch, not a {result} one")
         said = _SWITCH_DONE[result]
     elif result == "failed":
-        reason = kernel.code(_str_at(surface, row, "reason", where))
+        reason = _str_at(surface, row, "reason", where)
+        if reason not in _SWITCH_FAILED:
+            _fail(
+                surface,
+                f"switch reason must be one of {', '.join(sorted(_SWITCH_FAILED))}, got {reason!r}",
+            )
         error = _str_at(surface, row, "error", where) if "error" in row else None
-        said = _SWITCH_FAILED.format(why=reason if error is None else f"{reason}, {error}")
+        why = kernel.code(reason) if error is None else f"{kernel.code(reason)}, {error}"
+        said = _SWITCH_FAILED[reason].format(why=why)
     else:
         _fail(surface, f"switch result must be one of failed, reloaded, switched, got {result!r}")
     return ["", f"{kernel.bold('Shared server')} — {said}"]

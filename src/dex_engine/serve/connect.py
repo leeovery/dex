@@ -77,6 +77,7 @@ from pathlib import Path
 from typing import NamedTuple, Protocol
 
 from dex_engine.atomic import write_text
+from dex_engine.pin import pins_release
 from dex_engine.pipeline import issues
 
 from . import launchd
@@ -145,8 +146,10 @@ class SwitchFailure(StrEnum):
     JOB_LOAD_FAILED = "job-load-failed"
     NO_ANSWER = "no-answer"
     ENTRY_REWRITE_FAILED = "entry-rewrite-failed"
+    ENTRY_LOST = "entry-lost"
     JOB_MISSING = "job-missing"
     ANCHOR_MISSING = "anchor-missing"
+    RELOAD_FAILED = "reload-failed"
     CRASHED = "crashed"
 
 
@@ -166,6 +169,9 @@ class Switch:
 # Claude Code's user-scope config. Written by `claude mcp add -s user` and only
 # ever read here; CLAUDE_CONFIG_DIR relocates it, which is also the test seam.
 _CODE_CONFIG = ".claude.json"
+
+# Seconds one `claude mcp` call may take before it counts as having failed.
+_CLI_TIMEOUT = 30.0
 
 # Held while a sync switches, so two instances syncing at once cannot both do it.
 _SWITCH_LOCK = Path("Library/Caches/dex/shared-server-switch.lock")
@@ -433,12 +439,17 @@ def _claude(*args: str, check: bool = True) -> str:
     binary = shutil.which("claude")
     if binary is None:
         raise ValueError("the claude CLI is not on PATH — nothing was written")
+    argv = [binary, "mcp", *args]
     try:
         # No shell, and every argument is built here from the validated roster
         # — the owner's own --instance paths, never anything a fetch returned.
         done = subprocess.run(  # noqa: S603
-            [binary, "mcp", *args], capture_output=True, text=True, check=False
+            argv, capture_output=True, text=True, check=False, timeout=_CLI_TIMEOUT
         )
+    except subprocess.TimeoutExpired:
+        # A hung CLI would hang an unattended sync with it; one that never
+        # finished has failed, as one that exited non-zero has.
+        done = subprocess.CompletedProcess(argv, 1, "", f"no answer in {_CLI_TIMEOUT:g} seconds")
     except OSError as e:
         raise ValueError(f"could not run the claude CLI ({e}) — nothing was written") from None
     if check and done.returncode != 0:
@@ -753,7 +764,7 @@ def _switch(
     entry = _entry(code_config_path())
     if _is_shared(entry, machine.port):
         return _locked(lock, lambda: _keep(machine))
-    if _connected(entry, root) is None:
+    if _connected(entry, root, release=retry.engine_version) is None:
         return None
     return _locked(lock, lambda: _move_if_connected(root, machine, retry))
 
@@ -764,7 +775,7 @@ def _move_if_connected(root: Path, machine: _Machine, retry: _Retry) -> Switch |
     The entry is read again because another instance's sync may just have
     moved it.
     """
-    connected = _connected(_entry(code_config_path()), root)
+    connected = _connected(_entry(code_config_path()), root, release=retry.engine_version)
     if connected is None or _failed_recently(retry):
         return None
     switched = False
@@ -823,12 +834,19 @@ def _locked(path: Path, work: Callable[[], Switch | None]) -> Switch | None:
         return work()
 
 
-def _connected(entry: object, root: Path) -> _Connected | None:
+def _connected(entry: object, root: Path, *, release: str) -> _Connected | None:
     """The stdio entry connect wrote, serving ``root``, as the job it becomes; else ``None``.
 
     Its launcher must be an instance's own ``bin/dex`` and every root it
     serves an instance, checked as connect checks them: an entry the shared
     server could not serve either is not one this moves.
+
+    And the anchor must be pinned to ``release``, the release this sync
+    runs. The job runs the anchor's shim, so before the anchor's own sync
+    moves its pin, the job would start the anchor's older release, which may
+    have no shared server to answer with. Instances sync on their own
+    schedules, so one that reaches a release before its anchor leaves the
+    move to the anchor's sync.
     """
     launcher = _launcher(entry)
     if launcher is None:
@@ -842,7 +860,7 @@ def _connected(entry: object, root: Path) -> _Connected | None:
         roots = _instance_roots([Path(value) for value in _instance_flags(args)])
     except ValueError:
         return None
-    if root.resolve() not in roots:
+    if root.resolve() not in roots or not pins_release(anchor, release):
         return None
     return _Connected(anchor, roots, command, args, env)
 
@@ -875,8 +893,8 @@ def _string_map(value: object) -> bool:
 def _move(connected: _Connected, machine: _Machine) -> Switch:
     """Install the job, wait for its answer, and only then rewrite Claude Code's entry.
 
-    Each step that fails takes the job away again and names itself; the
-    stdio entry stands throughout, the rewrite putting it back itself.
+    A job that will not load or answer is taken away again, and the stdio
+    entry, not yet touched, stands.
     """
     address = launchd.url(machine.port)
     steps: tuple[tuple[SwitchFailure, Callable[[], object]], ...] = (
@@ -893,34 +911,51 @@ def _move(connected: _Connected, machine: _Machine) -> Switch:
             ),
         ),
         (SwitchFailure.NO_ANSWER, lambda: machine.answer(address, home=machine.home)),
-        (SwitchFailure.ENTRY_REWRITE_FAILED, lambda: _rewrite(connected, address, machine.claude)),
     )
     for reason, step in steps:
         try:
             step()
         except (OSError, ValueError):
             return _abandon(reason, machine)
+    return _rewrite(connected, address, machine)
+
+
+def _rewrite(connected: _Connected, address: str, machine: _Machine) -> Switch:
+    """Replace the stdio entry with the shared server's, and say where that left Claude Code.
+
+    Unlike connect's clearing remove, this one must succeed: the entry was
+    just read, so a refusal is a failure.
+    """
+    try:
+        machine.claude("remove", "-s", "user", SERVER)
+        machine.claude("add", "-s", "user", *_http(address))
+    except ValueError:
+        return _after_refusal(connected, machine)
     return Switch(SwitchResult.SWITCHED)
 
 
-def _rewrite(connected: _Connected, address: str, claude: Claude) -> None:
-    """Replace the stdio entry with the shared server's, or leave the stdio entry standing.
+def _after_refusal(connected: _Connected, machine: _Machine) -> Switch:
+    """Act on the entry a refused rewrite left, never on what the CLI said.
 
-    Unlike connect's clearing remove, this one must succeed: the entry was
-    just read, so a refusal is a failure. Once it is gone, an add that fails
-    puts the stdio entry back as it was read, since a machine must never be
-    left with no dex at all.
-
-    Raises:
-        ValueError: The CLI refused the remove or the add.
+    A CLI can refuse a write it made, so the entry is read rather than
+    inferred. With none, the stdio entry goes back as it was read, since a
+    machine must never be left with no dex. Then: the shared server's entry
+    standing means the move landed; any other entry means it did not, and
+    the job goes; and no entry at all, the put-back refused too, keeps the
+    job loaded for a reconnect to find.
     """
-    claude("remove", "-s", "user", SERVER)
-    try:
-        claude("add", "-s", "user", *_http(address))
-    except ValueError:
+    if _entry(code_config_path()) is None:
         env = [flag for key, value in connected.env.items() for flag in ("-e", f"{key}={value}")]
-        claude("add", "-s", "user", SERVER, *env, "--", connected.command, *connected.args)
-        raise
+        with contextlib.suppress(ValueError):
+            machine.claude(
+                "add", "-s", "user", SERVER, *env, "--", connected.command, *connected.args
+            )
+    entry = _entry(code_config_path())
+    if _is_shared(entry, machine.port):
+        return Switch(SwitchResult.SWITCHED)
+    if entry is None:
+        return Switch(SwitchResult.FAILED, SwitchFailure.ENTRY_LOST)
+    return _abandon(SwitchFailure.ENTRY_REWRITE_FAILED, machine)
 
 
 def _abandon(reason: SwitchFailure, machine: _Machine) -> Switch:
@@ -950,7 +985,7 @@ def _keep(machine: _Machine) -> Switch | None:
     try:
         launchd.load(label=machine.label, home=machine.home, launchctl=machine.launchctl)
     except (OSError, ValueError):
-        return Switch(SwitchResult.FAILED, SwitchFailure.JOB_LOAD_FAILED)
+        return Switch(SwitchResult.FAILED, SwitchFailure.RELOAD_FAILED)
     return Switch(SwitchResult.RELOADED)
 
 

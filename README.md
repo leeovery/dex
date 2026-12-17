@@ -446,10 +446,17 @@ launches — read-only, silent wherever a client cannot be, and puts each gap
 on its report separately, so a session offers the connection rather than the
 owner having to know it exists. On a Mac whose Claude Code still runs the
 stdio launcher and serves the instance syncing, sync also moves it onto the
-shared server, unattended, in connect's order: the job from that entry's own
-anchor and instances, the answer, and only then the rewrite, which puts the
-stdio entry back if its add fails. A lock in the user's caches keeps two
-instances syncing at once from both moving it. A failure leaves the working
+shared server, unattended, once that entry's anchor is pinned to the release
+the sync runs: the job runs the anchor's shim, so an instance that reaches a
+release before its anchor leaves the move to the anchor's own sync. The move
+goes in connect's order: the job from the entry's own anchor and instances,
+the answer, and only then the rewrite. A rewrite the CLI refuses is judged by
+the entry it left, not by what the CLI said: the shared server's entry
+standing is a move made; any other keeps the stdio entry, put back as it was
+read when the remove went through, and the job goes; none at all keeps the
+job loaded for a reconnect. A lock in the user's caches keeps two instances
+syncing at once from both moving it, and every `claude mcp` and `launchctl`
+call gives up after 30 seconds, so neither can hang an unattended sync. A failure leaves the working
 entry in place and is filed as an engine issue carrying only the engine
 version and a reason code, and is remembered beside the lock: syncs on the
 same release leave the move alone for a day, so a server that never answers

@@ -14,9 +14,10 @@ Flow::
        while git history does not hold what it would replace; the README,
        lens.md and every other instance-owned file are never touched)
     5. on a Mac whose Claude Code someone connected, move it onto the shared
-       dex server, or keep its job loaded once moved (never fatal; a failure
-       is filed as an engine issue, and a failed move waits a day before the
-       same release tries it again)
+       dex server once its anchor is pinned to this release, or keep its job
+       loaded once moved (never fatal; a failure is filed as an engine
+       issue, and a failed move waits a day before the same release tries
+       it again)
     6. render the sync report (one surface): the pending directives for the
        run to perform after its pull, the lens check's note when lens.md
        still holds the seed's placeholder lines or will not read as text,

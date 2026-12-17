@@ -5,6 +5,7 @@ import re
 import pytest
 
 from dex_engine.render.surfaces import SURFACES, PayloadError, render
+from dex_engine.serve.connect import SwitchFailure
 
 # Shaped like real instance data, where ids run long and URLs run longer
 # still. Both are identity, and no surface may shorten either.
@@ -1027,19 +1028,55 @@ class TestSyncReport:
             "loaded it again.\n"
         )
 
-    def test_a_failure_names_its_reason_its_filing_and_the_retry(self):
-        out = self.switched(result="failed", reason="no-answer")
-        line = out.rstrip("\n").rpartition("\n")[2]
-        assert line.startswith(
-            "**Shared server** — the shared dex server switch failed (`no-answer`)"
+    @staticmethod
+    def failed_line(reason: str, error: str | None = None) -> str:
+        row = {"result": "failed", "reason": reason}
+        if error is not None:
+            row["error"] = error
+        out = render("sync-report", {"migrations": [], "machinery_changes": 0, "switch": row})
+        return out.rstrip("\n").rpartition("\n")[2]
+
+    @pytest.mark.parametrize("reason", ["job-load-failed", "no-answer", "entry-rewrite-failed"])
+    def test_a_failed_move_leaves_claude_code_on_its_own_server(self, reason):
+        assert self.failed_line(reason) == (
+            f"**Shared server** — the move to the shared dex server failed (`{reason}`): Claude "
+            "Code keeps its own dex server, and the switch tries again in a day or on the next "
+            "release."
         )
-        assert "it is reported to the engine as an issue" in line
-        assert "a later sync tries again by itself" in line
-        assert "nothing is needed from the owner" in line
+
+    @pytest.mark.parametrize(
+        ("reason", "lost"),
+        [("job-missing", "its launchd job"), ("anchor-missing", "its anchor")],
+    )
+    def test_a_moved_machine_that_lost_its_job_is_told_to_reconnect(self, reason, lost):
+        line = self.failed_line(reason)
+        assert line.startswith(
+            f"**Shared server** — Claude Code's shared dex server has lost {lost} (`{reason}`)"
+        )
+        assert line.endswith("`bin/dex connect` reinstalls it.")
+
+    def test_a_lost_entry_is_told_to_reconnect(self):
+        line = self.failed_line("entry-lost")
+        assert line.startswith("**Shared server** — Claude Code has no dex entry (`entry-lost`)")
+        assert line.endswith("`bin/dex connect` restores it.")
+
+    def test_a_refused_reload_waits_for_the_next_sync(self):
+        line = self.failed_line("reload-failed")
+        assert "launchd would not load it (`reload-failed`)" in line
+        assert line.endswith("the next sync tries again.")
 
     def test_a_crash_names_the_exception_s_class(self):
-        out = self.switched(result="failed", reason="crashed", error="KeyError")
-        assert "switch failed (`crashed`, KeyError)" in out
+        line = self.failed_line("crashed", "KeyError")
+        assert "stopped on an unexpected error (`crashed`, KeyError)" in line
+
+    @pytest.mark.parametrize("reason", [str(reason) for reason in SwitchFailure])
+    def test_no_failure_line_claims_a_filing(self, reason):
+        # The filer's own notes say what was filed; with the owner's gate
+        # off, or a filing that failed, nothing was.
+        line = self.failed_line(reason)
+        assert "issue" not in line
+        assert "filed" not in line
+        assert "report" not in line
 
     def test_nothing_done_is_no_line(self):
         out = render("sync-report", {"pin": "v0.3.0", "migrations": [], "machinery_changes": 0})
@@ -1063,6 +1100,11 @@ class TestSyncReport:
         [
             pytest.param({"result": "half"}, "switch result must be one of", id="unknown result"),
             pytest.param({"result": "failed"}, r"switch\.reason is required", id="no reason"),
+            pytest.param(
+                {"result": "failed", "reason": "half-moved"},
+                "switch reason must be one of",
+                id="an unknown reason",
+            ),
             pytest.param(
                 {"result": "switched", "reason": "no-answer"},
                 "switch reason and error belong to a failed switch",

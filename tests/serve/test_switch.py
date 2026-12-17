@@ -42,12 +42,16 @@ class FakeClaude:
 
     It refuses as the real one was seen to — an add onto a name already
     there, a remove of a name that is not — and also refuses any call that
-    starts with one of ``refuse``.
+    starts with one of ``refuse``, writing nothing, or with one of ``landed``,
+    after making its write anyway.
     """
 
-    def __init__(self, log: Path, *, refuse: Sequence[str] = ()) -> None:
+    def __init__(
+        self, log: Path, *, refuse: Sequence[str] = (), landed: Sequence[str] = ()
+    ) -> None:
         self.log = log
         self.refuse = tuple(refuse)
+        self.landed = tuple(landed)
 
     def __call__(self, *args: str) -> str:
         call = " ".join(args)
@@ -55,6 +59,14 @@ class FakeClaude:
             out.write(f"mcp {call}\n")
         if call.startswith(self.refuse):
             raise ValueError(f"`claude mcp {call}` failed: refused")
+        self.write(args)
+        if call.startswith(self.landed):
+            raise ValueError(f"`claude mcp {call}` failed: exit 1")
+        return ""
+
+    @staticmethod
+    def write(args: Sequence[str]) -> None:
+        """Make the call's change to the config, refusing as the real CLI does."""
         config = code_config_path()
         data = json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
         servers = data.setdefault("mcpServers", {})
@@ -69,7 +81,6 @@ class FakeClaude:
                 raise ValueError(f"MCP server {name} already exists in user config")
             servers[name] = entry
         config.write_text(json.dumps(data), encoding="utf-8")
-        return ""
 
 
 def _added(rest: list[str]) -> tuple[str, dict]:
@@ -110,12 +121,18 @@ def home(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def anchored(roots: list[Path]) -> list[Path]:
-    """The two instances, each carrying the shim a client runs."""
+    """The two instances, each carrying the shim a client runs, both synced to this release."""
     for root in roots:
         shim = root / "bin" / "dex"
         shim.parent.mkdir(parents=True, exist_ok=True)
         shim.write_text("#!/bin/sh\n", encoding="utf-8")
+        pin(root, f"v{VERSION}")
     return roots
+
+
+def pin(root: Path, tag: str) -> None:
+    """Pin ``root`` to ``tag``, as its own sync would."""
+    (root / ".dex-engine-pin").write_text(f"{tag} {'a' * 40}\n", encoding="utf-8")
 
 
 def shim(root: Path) -> str:
@@ -400,6 +417,99 @@ class TestAFailedSwitch:
         assert servers()[SERVER] == before
 
 
+class TestARefusedRewrite:
+    """What a refused rewrite left is read back and acted on, whatever the CLI said."""
+
+    def test_an_add_that_landed_but_was_refused_is_a_switch(self, anchored, log, home):
+        file_entry(stdio(anchored[0], *anchored))
+        # An earlier failure on another release, which a switch clears.
+        failure_record(home).write_text(json.dumps({"engine": "0.8.0", "at": NOW.isoformat()}))
+        launchctl = FakeLaunchctl(log)
+        claude = FakeClaude(log, landed=["add -s user --transport http"])
+        outcome = switch(anchored[0], log, home, claude=claude, launchctl=launchctl)
+        assert outcome == SWITCHED
+        assert calls(log)[-2:] == [REMOVE, HTTP_ADD]
+        assert servers()[SERVER] == {"type": "http", "url": JOB_URL}
+        assert launchctl.loaded
+        assert launchd.plist_path(JOB, home).exists()
+        assert not failure_record(home).exists()
+
+    def test_a_remove_that_landed_but_was_refused_puts_the_entry_back(self, anchored, log, home):
+        before = stdio(anchored[0], *anchored)
+        file_entry(before)
+        launchctl = FakeLaunchctl(log)
+        claude = FakeClaude(log, landed=["remove"])
+        outcome = switch(anchored[0], log, home, claude=claude, launchctl=launchctl)
+        assert outcome == Switch(SwitchResult.FAILED, SwitchFailure.ENTRY_REWRITE_FAILED)
+        assert servers()[SERVER] == before
+        assert not launchctl.loaded
+        assert not launchd.plist_path(JOB, home).exists()
+
+    def test_a_put_back_refused_too_keeps_the_job_and_says_the_entry_is_lost(
+        self, anchored, log, home
+    ):
+        file_entry(stdio(anchored[0], *anchored))
+        launchctl = FakeLaunchctl(log)
+        claude = FakeClaude(log, refuse=["add -s user"])
+        outcome = switch(anchored[0], log, home, claude=claude, launchctl=launchctl)
+        assert outcome == Switch(SwitchResult.FAILED, SwitchFailure.ENTRY_LOST)
+        assert calls(log)[-3:] == [
+            REMOVE,
+            HTTP_ADD,
+            (
+                f"mcp add -s user {SERVER} -- {shim(anchored[0])} serve "
+                f"--instance {anchored[0]} --instance {anchored[1]}"
+            ),
+        ]
+        assert SERVER not in servers()
+        assert launchctl.loaded
+        assert launchd.plist_path(JOB, home).exists()
+
+
+class TestTheAnchor:
+    """The job runs the anchor's shim, so the move waits until the anchor runs this release."""
+
+    def test_an_instance_syncing_ahead_of_its_anchor_does_nothing(self, anchored, log, home):
+        before = stdio(anchored[0], *anchored)
+        file_entry(before)
+        pin(anchored[0], "v0.8.0")
+        assert switch(anchored[1], log, home) is None
+        assert calls(log) == []
+        assert servers()[SERVER] == before
+        assert not failure_record(home).exists()
+        assert not launchd.plist_path(JOB, home).exists()
+
+    def test_the_anchor_s_own_sync_then_moves_it(self, anchored, log, home):
+        file_entry(stdio(anchored[0], *anchored))
+        pin(anchored[0], "v0.8.0")
+        switch(anchored[1], log, home)
+        pin(anchored[0], f"v{VERSION}")
+        assert switch(anchored[0], log, home) == SWITCHED
+
+    def test_an_instance_syncing_after_its_anchor_moves_it(self, anchored, log, home):
+        # Its own pin is no matter: it is not what the job runs.
+        file_entry(stdio(anchored[0], *anchored))
+        pin(anchored[1], "v0.8.0")
+        assert switch(anchored[1], log, home) == SWITCHED
+
+    def test_a_tag_without_its_v_names_the_release(self, anchored, log, home):
+        file_entry(stdio(anchored[0], *anchored))
+        pin(anchored[0], VERSION)
+        assert switch(anchored[1], log, home) == SWITCHED
+
+    def test_an_anchor_with_no_pin_does_nothing(self, anchored, log, home):
+        file_entry(stdio(anchored[0], *anchored))
+        (anchored[0] / ".dex-engine-pin").unlink()
+        assert switch(anchored[1], log, home) is None
+        assert calls(log) == []
+
+    def test_an_anchor_whose_pin_will_not_read_does_nothing(self, anchored, log, home):
+        file_entry(stdio(anchored[0], *anchored))
+        (anchored[0] / ".dex-engine-pin").write_bytes(b"v0.9.0 \xff\xfe\n")
+        assert switch(anchored[1], log, home) is None
+        assert calls(log) == []
+
+
 class TestTheLock:
     def test_another_sync_holding_it_means_nothing_this_time(self, anchored, log, home, tmp_path):
         before = stdio(anchored[0], *anchored)
@@ -461,7 +571,7 @@ class TestOnceSwitched:
     def test_a_reload_launchd_refuses_leaves_the_job_in_place(self, switched, log, home):
         plist = launchd.plist_path(JOB, home).read_bytes()
         outcome = switch(switched[0], log, home, launchctl=FakeLaunchctl(log, refusals=1))
-        assert outcome == Switch(SwitchResult.FAILED, SwitchFailure.JOB_LOAD_FAILED)
+        assert outcome == Switch(SwitchResult.FAILED, SwitchFailure.RELOAD_FAILED)
         assert launchd.plist_path(JOB, home).read_bytes() == plist
         assert servers()[SERVER] == {"type": "http", "url": JOB_URL}
 
@@ -555,11 +665,13 @@ class TestTheBackoff:
 
     def test_another_release_tries_at_once(self, anchored, log, home):
         self.fail_once(anchored, log, home)
+        pin(anchored[0], "v0.9.1")
         later = NOW + datetime.timedelta(minutes=1)
         assert switch(anchored[0], log, home, version="0.9.1", now=later) == SWITCHED
 
     def test_a_success_clears_the_record(self, anchored, log, home):
         self.fail_once(anchored, log, home)
+        pin(anchored[0], "v0.9.1")
         switch(anchored[0], log, home, version="0.9.1")
         assert not failure_record(home).exists()
 

@@ -43,6 +43,7 @@ from dex_engine.version import engine_version
 __all__ = [
     "ANSWER_WAIT",
     "LABEL",
+    "LAUNCHCTL_TIMEOUT",
     "PORT",
     "Launchctl",
     "Served",
@@ -67,6 +68,9 @@ LABEL = "com.github.leeovery.dex.serve"
 # handed it while launchd is not holding it.
 PORT = 47811
 
+# Seconds one launchctl call may take before it counts as having failed.
+LAUNCHCTL_TIMEOUT = 30.0
+
 # The first connection makes launchd start the server, and uvx may still be
 # building the anchor's release environment behind it.
 ANSWER_WAIT = 60.0
@@ -88,11 +92,21 @@ Launchctl = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
 
 def run_launchctl(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    """The real :data:`Launchctl`: ``/bin/launchctl``, its output captured."""
-    # No shell, and every argument is a label, a domain or a path built here.
-    return subprocess.run(  # noqa: S603
-        ["/bin/launchctl", *args], capture_output=True, text=True, check=False
-    )
+    """The real :data:`Launchctl`: ``/bin/launchctl``, its output captured.
+
+    A call that runs past :data:`LAUNCHCTL_TIMEOUT` ends as a failed one, so
+    a hung launchctl cannot hang the unattended sync that called it.
+    """
+    argv = ["/bin/launchctl", *args]
+    try:
+        # No shell, and every argument is a label, a domain or a path built here.
+        return subprocess.run(  # noqa: S603
+            argv, capture_output=True, text=True, check=False, timeout=LAUNCHCTL_TIMEOUT
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            argv, 1, "", f"no answer in {LAUNCHCTL_TIMEOUT:g} seconds"
+        )
 
 
 class Served(NamedTuple):

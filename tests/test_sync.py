@@ -1213,7 +1213,7 @@ class TestSharedServerSwitch:
             ),
             pytest.param(
                 Switch(SwitchResult.FAILED, SwitchFailure.NO_ANSWER),
-                "**Shared server** — the shared dex server switch failed (`no-answer`)",
+                "**Shared server** — the move to the shared dex server failed (`no-answer`)",
                 id="failed",
             ),
         ],
@@ -1336,7 +1336,7 @@ class TestSharedServerSwitch:
         channel, _ = make_channel("")
         report, _ = run(inst, channel, template, migrate=no_migrations, switch=switch, gh=gh)
         assert report is not None
-        assert "the shared dex server switch failed (`crashed`, RuntimeError)" in report
+        assert "stopped on an unexpected error (`crashed`, RuntimeError)" in report
         (create,) = gh.of("create")
         body = create[create.index("--body") + 1]
         assert body.splitlines()[-3:] == [
@@ -1352,9 +1352,10 @@ class TestSharedServerSwitch:
 
 
 def connected(inst: Instance, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make ``inst`` an instance whose own launcher Claude Code runs, on a Mac with Claude Code."""
+    """Make ``inst`` the anchor Claude Code runs, on this release, on a Mac with Claude Code."""
     (inst.root / "corpus").mkdir()
     (inst.root / "state").mkdir()
+    write_pin(inst.root, f"v{RUNNING}", commit_for(f"v{RUNNING}"))
     shim = inst.root / "bin" / "dex"
     shim.parent.mkdir()
     shim.write_text("#!/bin/sh\n")

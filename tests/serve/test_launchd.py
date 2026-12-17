@@ -9,6 +9,7 @@ import json
 import os
 import plistlib
 import socket
+import subprocess
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -297,6 +298,31 @@ class TestUninstall:
     def test_nothing_installed_is_already_uninstalled(self, tmp_path, log):
         launchd.uninstall(label=JOB, home=tmp_path, launchctl=FakeLaunchctl(log))
         assert calls(log) == [f"launchctl bootout {SERVICE}", f"launchctl print {SERVICE}"]
+
+
+class TestRunLaunchctl:
+    """Never run for real here: ``subprocess.run`` is replaced, so launchd is never asked."""
+
+    def test_every_call_is_bounded(self, monkeypatch):
+        asked: dict[str, object] = {}
+
+        def finished(argv, **kwargs):
+            asked.update(kwargs, argv=argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        monkeypatch.setattr(subprocess, "run", finished)
+        assert launchd.run_launchctl(["print", "gui/0/com.example.x"]).returncode == 0
+        assert asked["argv"] == ["/bin/launchctl", "print", "gui/0/com.example.x"]
+        assert asked["timeout"] == launchd.LAUNCHCTL_TIMEOUT == 30
+
+    def test_a_call_that_never_finishes_has_failed(self, monkeypatch):
+        def hung(argv, **kwargs):
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+        monkeypatch.setattr(subprocess, "run", hung)
+        done = launchd.run_launchctl(["bootstrap", "gui/0", "x.plist"])
+        assert done.returncode != 0
+        assert done.stderr == "no answer in 30 seconds"
 
 
 class TestLoaded:
