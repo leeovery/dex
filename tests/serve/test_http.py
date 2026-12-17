@@ -10,6 +10,7 @@ body never comes, which the server reads as open until the client goes.
 import asyncio
 import http.client
 import json
+import os
 import re
 import select
 import signal
@@ -18,7 +19,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator, MutableMapping
+from collections.abc import Callable, Iterator, MutableMapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,6 +42,8 @@ IDLE = 1.0
 PIN_INTERVAL = 0.1
 # Long enough that idleness never ends a test that is about something else.
 LONG_IDLE = 60.0
+# The instant a test's pin is dated to, and the clock reads from.
+WRITTEN = 1_800_000_000.0
 # The bound on any wait for something that should already have happened.
 SETTLE = 5.0
 HEADERS = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
@@ -56,8 +59,8 @@ INITIALIZE = {
 }
 
 
-def set_pin(root: Path, line: str | bytes | None) -> None:
-    """Write the anchor's pin as given, or take it away.
+def set_pin(root: Path, line: str | bytes | None, *, written: float | None = None) -> None:
+    """Write the anchor's pin as given, or take it away; ``written`` dates it.
 
     Written whole, as sync writes it: a watch reading between a truncation
     and the write would see no pin, and exit for that instead.
@@ -65,8 +68,10 @@ def set_pin(root: Path, line: str | bytes | None) -> None:
     path = root / PIN_FILE
     if line is None:
         path.unlink(missing_ok=True)
-    else:
-        atomic.write_bytes(path, line if isinstance(line, bytes) else line.encode())
+        return
+    atomic.write_bytes(path, line if isinstance(line, bytes) else line.encode())
+    if written is not None:
+        os.utime(path, (written, written))
 
 
 @dataclass
@@ -106,7 +111,13 @@ def post(port: int, body: Any, **headers: str) -> tuple[int, bytes]:
 
 
 @contextmanager
-def running(server: MCPServer, anchor: Path, *, idle: float = IDLE) -> Iterator[Live]:
+def running(
+    server: MCPServer,
+    anchor: Path,
+    *,
+    idle: float = IDLE,
+    now: Callable[[], float] = time.time,
+) -> Iterator[Live]:
     """Serve in a thread; yield once the server has read the anchor's pin."""
     sock = socket.create_server(("127.0.0.1", 0))
     log = Log()
@@ -119,6 +130,7 @@ def running(server: MCPServer, anchor: Path, *, idle: float = IDLE) -> Iterator[
             "idle": idle,
             "pin_interval": PIN_INTERVAL,
             "log": log,
+            "now": now,
         },
         daemon=True,
     )
@@ -129,6 +141,7 @@ def running(server: MCPServer, anchor: Path, *, idle: float = IDLE) -> Iterator[
         yield live
     finally:
         thread.join(SETTLE)
+        sock.close()
 
 
 @contextmanager
@@ -249,12 +262,46 @@ class TestPinWatch:
             set_pin(anchor, "v99.0.0 def\n")
         assert up
 
-    def test_a_pin_naming_another_release_at_start_exits_at_once(self, server, anchor):
-        set_pin(anchor, "v0.0.1 abc\n")
-        with running(server, anchor, idle=LONG_IDLE) as live:
+    @pytest.mark.parametrize(
+        "age", [pytest.param(1.0, id="just now"), pytest.param(60.0, id="a minute ago")]
+    )
+    def test_a_pin_naming_another_release_written_as_it_launched_exits_at_once(
+        self, server, anchor, age
+    ):
+        set_pin(anchor, "v0.0.1 abc\n", written=WRITTEN)
+        with running(server, anchor, idle=LONG_IDLE, now=lambda: WRITTEN + age) as live:
             assert live.exited_within(SETTLE)
-        assert live.log.lines[-1] == (
+        assert live.log.lines[1:] == [
             f"exiting: the anchor's pin names v0.0.1 abc, and this process runs {VERSION}"
+        ]
+
+    @pytest.mark.parametrize(
+        "age",
+        [pytest.param(61.0, id="just over a minute ago"), pytest.param(86400.0, id="a day ago")],
+    )
+    def test_an_older_pin_naming_another_release_is_said_and_served(self, server, anchor, age):
+        set_pin(anchor, "v0.0.1 abc\n", written=WRITTEN)
+        with running(server, anchor, idle=LONG_IDLE, now=lambda: WRITTEN + age) as live:
+            up = not live.exited_within(PIN_INTERVAL * 5)
+            said = live.log.lines[1:]
+            set_pin(anchor, "v99.0.0 def\n")
+        assert up
+        assert said == [
+            (
+                f"the anchor's pin names v0.0.1 abc, and this process runs {VERSION}: "
+                "a release whose version is not its tag, served as it is"
+            )
+        ]
+
+    def test_the_release_a_racing_pin_names_serves_when_relaunched(self, anchor):
+        set_pin(anchor, "v0.0.1 abc\n", written=WRITTEN)
+        relaunched = MCPServer("dex", version="0.0.1")
+        with running(relaunched, anchor, idle=LONG_IDLE, now=lambda: WRITTEN + 1) as live:
+            up = not live.exited_within(PIN_INTERVAL * 5)
+            set_pin(anchor, "v99.0.0 def\n")
+        assert up
+        assert (
+            live.log.lines[-1] == "exiting: the anchor's pin moved from v0.0.1 abc to v99.0.0 def"
         )
 
     @pytest.mark.parametrize(

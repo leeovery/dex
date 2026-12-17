@@ -2,10 +2,9 @@
 
 launchd keeps the job's port and starts the process on the first connection
 to it. The process serves MCP's streamable HTTP there, stateless, until
-nothing has been open for a spell, or the anchor instance's pin moves or
-names a release other than the one running, then exits; launchd starts it
-again on the next connection, at whatever release the anchor's pin names by
-then.
+nothing has been open for a spell or the anchor instance's pin moves, then
+exits; launchd starts it again on the next connection, at whatever release
+the anchor's pin names by then.
 
 Idle means nothing open, not nothing arriving: a Claude Code session holds a
 ``subscriptions/listen`` request open for as long as it lives, and reopens it
@@ -35,7 +34,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from dex_engine.pin import pin_fields
+from dex_engine.pin import PIN_FILE, pin_fields
 
 __all__ = ["IDLE", "PIN_INTERVAL", "Activity", "launchd_socket", "serve"]
 
@@ -45,6 +44,9 @@ PIN_INTERVAL = 60.0
 # default waits on them for as long as they stay open, and launchd starts no
 # replacement while the old process lives.
 _GRACE = 1
+# How recently a pin naming another release must have been written for the
+# process to read it as a sync that ran while it launched.
+_RACE = 60.0
 # The name the job's plist gives its socket.
 _LISTENERS = b"Listeners"
 # uvicorn's own line when an exit's grace runs out with requests still open.
@@ -110,7 +112,7 @@ def _stderr(line: str) -> None:
     sys.stderr.flush()
 
 
-def serve(  # noqa: PLR0913 — the socket and the log are seams, the spans are what tests shorten
+def serve(  # noqa: PLR0913 — the socket, the clock and the log are seams, the spans are what tests shorten
     server: MCPServer,
     sock: socket.socket,
     *,
@@ -119,8 +121,9 @@ def serve(  # noqa: PLR0913 — the socket and the log are seams, the spans are 
     idle: float = IDLE,
     pin_interval: float = PIN_INTERVAL,
     log: Callable[[str], None] = _stderr,
+    now: Callable[[], float] = time.time,
 ) -> None:
-    """Serve ``server`` on ``sock`` until it falls idle or the anchor's pin ends it.
+    """Serve ``server`` on ``sock`` until it falls idle or the anchor's pin moves.
 
     Args:
         server: The built server, tools attached. Its version is the release
@@ -133,6 +136,7 @@ def serve(  # noqa: PLR0913 — the socket and the log are seams, the spans are 
             process exits.
         pin_interval: Seconds between reads of the anchor's pin.
         log: Where the start line and the exit line go.
+        now: The wall clock, in epoch seconds, that the pin's age is read against.
     """
     host, port = sock.getsockname()[:2]
     activity = Activity(_app(server, port))
@@ -148,10 +152,9 @@ def serve(  # noqa: PLR0913 — the socket and the log are seams, the spans are 
     )
     pinned = _read_pin(anchor)
     log(f"dex-serve {server.version} on {host}:{port}, serving {', '.join(served)}")
-    watches = [
-        _until_idle(activity, idle),
-        _until_the_pin_ends_it(anchor, pinned, server.version, pin_interval),
-    ]
+    if _pinned_as_it_launched(anchor, pinned, server.version, now=now, log=log):
+        return
+    watches = [_until_idle(activity, idle), _until_the_pin_moves(anchor, pinned, pin_interval)]
     with _quiet_logs():
         asyncio.run(_serve_until_stopped(http, sock, watches))
 
@@ -246,27 +249,41 @@ def _read_pin(anchor: Path) -> _Pin:
         return _Unreadable(str(e))
 
 
-async def _until_the_pin_ends_it(anchor: Path, pinned: _Pin, running: str, interval: float) -> str:
-    """Return once the pin has changed, or names a release other than ``running``.
+def _pinned_as_it_launched(
+    anchor: Path,
+    pinned: _Pin,
+    running: str,
+    *,
+    now: Callable[[], float],
+    log: Callable[[str], None],
+) -> bool:
+    """Whether a sync moved the pin as this process launched, which then exits at once.
 
-    The second, checked from the start, catches a sync that moved the pin
-    after the shim read it to launch this process and before this process
-    read it here: the pin then never moves again, yet names another release.
+    The shim launched this process by the pin it read. A sync that wrote a
+    new pin after that read and before this one leaves the process on the
+    old release, and the pin never moves again to say so: a pin naming
+    another release, written moments ago. One naming another release and
+    written earlier is no race but a release whose version is not its tag,
+    which exiting for would restart the server for ever, so it is said once
+    and served.
     """
+    tag = pinned[0] if isinstance(pinned, tuple) and pinned else None
+    if tag is None or tag.removeprefix("v") == running:
+        return False
+    other = f"the anchor's pin names {_shown(pinned)}, and this process runs {running}"
+    if now() - (anchor / PIN_FILE).stat().st_mtime <= _RACE:
+        log(f"exiting: {other}")
+        return True
+    log(f"{other}: a release whose version is not its tag, served as it is")
+    return False
+
+
+async def _until_the_pin_moves(anchor: Path, pinned: _Pin, interval: float) -> str:
     current = pinned
-    while (reason := _pin_ending(pinned, current, running)) is None:
+    while current == pinned:
         await asyncio.sleep(interval)
         current = await asyncio.to_thread(_read_pin, anchor)
-    return reason
-
-
-def _pin_ending(pinned: _Pin, current: _Pin, running: str) -> str | None:
-    if current != pinned:
-        return f"the anchor's pin moved from {_shown(pinned)} to {_shown(current)}"
-    tag = current[0] if isinstance(current, tuple) and current else None
-    if tag is not None and tag.removeprefix("v") != running:
-        return f"the anchor's pin names {_shown(current)}, and this process runs {running}"
-    return None
+    return f"the anchor's pin moved from {_shown(pinned)} to {_shown(current)}"
 
 
 def _shown(pin: _Pin) -> str:
