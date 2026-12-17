@@ -1006,7 +1006,7 @@ _SWITCH_DONE = {
 }
 _SWITCH_FAILED = (
     "the shared dex server switch failed ({why}); it is reported to the engine as an issue, "
-    "the next sync tries again, and nothing is needed from the owner."
+    "a later sync tries again by itself, and nothing is needed from the owner."
 )
 
 # A run loads its instructions before it syncs, so the first run after a

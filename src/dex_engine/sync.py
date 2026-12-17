@@ -15,7 +15,8 @@ Flow::
        lens.md and every other instance-owned file are never touched)
     5. on a Mac whose Claude Code someone connected, move it onto the shared
        dex server, or keep its job loaded once moved (never fatal; a failure
-       is filed as an engine issue)
+       is filed as an engine issue, and a failed move waits a day before the
+       same release tries it again)
     6. render the sync report (one surface): the pending directives for the
        run to perform after its pull, the lens check's note when lens.md
        still holds the seed's placeholder lines or will not read as text,
@@ -54,6 +55,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from importlib.resources.abc import Traversable
 from pathlib import Path
+from typing import Protocol
 
 from dex_engine import directives, migrations
 from dex_engine.directives import Directive
@@ -108,6 +110,16 @@ class ReleaseChannel:
     repo_url: str = REPO_URL
     ls_remote: Callable[[str], str]
     execute: Callable[[list[str]], None]
+
+
+class Switcher(Protocol):
+    """Moves this machine's Claude Code onto the shared dex server; never raises."""
+
+    def __call__(
+        self, root: Path, *, engine_version: str, now: Callable[[], datetime.datetime]
+    ) -> Switch | None:
+        """Switch for the instance at ``root``, as the running engine, by sync's clock."""
+        ...
 
 
 def _git_ls_remote(repo_url: str) -> str:
@@ -612,7 +624,7 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
     migrate: Callable[[Path], list[AppliedMigration]] | None = None,
     shipped: Sequence[Directive] | None = None,
     uncommitted: Callable[[Path], str | None] = _git_uncommitted,
-    switch: Callable[[Path], Switch | None] = switch_code,
+    switch: Switcher = switch_code,
     gh: issues.GhRunner = issues.gh_runner,
 ) -> str | None:
     """Run the sync flow (pin check → migrations → template → switch → report) at ``instance.root``.
@@ -637,7 +649,8 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
         uncommitted: The git seam behind CLAUDE.md's guard (see
             :func:`sync`); the default asks git.
         switch: Moves this machine's Claude Code onto the shared dex
-            server; never raises.
+            server; never raises. Handed ``running_version`` and ``now``,
+            which a failed move is remembered by.
         gh: The ``gh`` seam a failed switch is filed through.
 
     Returns:
@@ -681,7 +694,7 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
         notes.append(refresh.held)
     if refresh.changed or pin_fields(root) != pin_line:
         notes.append("review + commit the refreshed files and the pin")
-    switched = switch(root)
+    switched = switch(root, engine_version=running_version, now=now)
     if switched is not None and switched.reason is not None:
         failure = switch_issue(
             switched.reason, error=switched.error, engine_version=running_version

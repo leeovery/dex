@@ -1034,7 +1034,7 @@ class TestSyncReport:
             "**Shared server** — the shared dex server switch failed (`no-answer`)"
         )
         assert "it is reported to the engine as an issue" in line
-        assert "the next sync tries again" in line
+        assert "a later sync tries again by itself" in line
         assert "nothing is needed from the owner" in line
 
     def test_a_crash_names_the_exception_s_class(self):

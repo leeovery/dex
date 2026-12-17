@@ -54,10 +54,14 @@ that entry's own anchor and instances, waits for the answer, and only then
 rewrites the entry, so the machine keeps a dex that works whatever fails. It
 never raises: what it did comes back for the sync report and, when it failed,
 for the engine's issue filer, because nobody reads a scheduled sync's report.
+A failed move is remembered for a day, so a server that never answers costs
+one sync its minute's wait rather than every sync of every instance; a newer
+engine release, which may carry the fix, tries at once.
 """
 
 import argparse
 import contextlib
+import datetime
 import fcntl
 import hashlib
 import itertools
@@ -165,6 +169,9 @@ _CODE_CONFIG = ".claude.json"
 
 # Held while a sync switches, so two instances syncing at once cannot both do it.
 _SWITCH_LOCK = Path("Library/Caches/dex/shared-server-switch.lock")
+
+# How long a failed move waits before the same engine release tries it again.
+_SWITCH_RETRY = datetime.timedelta(hours=24)
 
 # The fixed words a switch failure's fingerprint is drawn from, beside its reason.
 _SWITCH_ISSUE = "shared-server-switch"
@@ -652,6 +659,15 @@ class _Connected(NamedTuple):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class _Retry:
+    """Where a failed move is remembered, beside the lock, and what it is read against."""
+
+    record: Path
+    engine_version: str
+    now: Callable[[], datetime.datetime]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _Machine:
     """What one switch acts through: Claude Code's CLI, launchd, the answer, the job's home."""
 
@@ -663,9 +679,11 @@ class _Machine:
     port: int
 
 
-def switch_code(  # noqa: PLR0913 — the seams are the signature: platform, CLI, launchd, answer, job, lock
+def switch_code(  # noqa: PLR0913 — the seams are the signature: version, clock, platform, CLI, launchd, answer, job, lock
     root: Path,
     *,
+    engine_version: str,
+    now: Callable[[], datetime.datetime],
     platform: str | None = None,
     claude: Claude = _claude,
     launchctl: launchd.Launchctl = launchd.run_launchctl,
@@ -683,8 +701,15 @@ def switch_code(  # noqa: PLR0913 — the seams are the signature: platform, CLI
     moves; or, once moved, the shared server's URL, whose job it keeps
     loaded. Anything else is someone else's, and left alone unremarked.
 
+    A move that fails, crashes included, is not tried again for a day on the
+    same engine release, and says nothing while it waits: its issue was
+    filed when it failed.
+
     Args:
         root: The instance syncing.
+        engine_version: The running engine's version, which a failed move
+            is remembered against.
+        now: The UTC clock a failed move is timed by.
         platform: The ``sys.platform`` to act as; ``None`` reads the real one.
         claude: Runs ``claude mcp``.
         launchctl: Runs ``launchctl``.
@@ -702,12 +727,15 @@ def switch_code(  # noqa: PLR0913 — the seams are the signature: platform, CLI
     machine = _Machine(
         claude=claude, launchctl=launchctl, answer=answer, home=home, label=label, port=port
     )
+    lock = lock if lock is not None else _home(home) / _SWITCH_LOCK
+    retry = _Retry(record=lock.with_suffix(".failed"), engine_version=engine_version, now=now)
     try:
         return _switch(
             root,
             platform=sys.platform if platform is None else platform,
             machine=machine,
-            lock=lock if lock is not None else _home(home) / _SWITCH_LOCK,
+            lock=lock,
+            retry=retry,
         )
     except Exception as e:  # noqa: BLE001 — the switch's broad catch, beside the pipeline's in run.py
         # A sync that raised here would leave its instance on the old release
@@ -716,7 +744,9 @@ def switch_code(  # noqa: PLR0913 — the seams are the signature: platform, CLI
         return Switch(SwitchResult.FAILED, SwitchFailure.CRASHED, type(e).__name__)
 
 
-def _switch(root: Path, *, platform: str, machine: _Machine, lock: Path) -> Switch | None:
+def _switch(
+    root: Path, *, platform: str, machine: _Machine, lock: Path, retry: _Retry
+) -> Switch | None:
     """Pick the switch's work from Claude Code's entry, and do it under the lock."""
     if platform != "darwin" or absence("code") is not None:
         return None
@@ -725,13 +755,57 @@ def _switch(root: Path, *, platform: str, machine: _Machine, lock: Path) -> Swit
         return _locked(lock, lambda: _keep(machine))
     if _connected(entry, root) is None:
         return None
-    return _locked(lock, lambda: _move_if_connected(root, machine))
+    return _locked(lock, lambda: _move_if_connected(root, machine, retry))
 
 
-def _move_if_connected(root: Path, machine: _Machine) -> Switch | None:
-    """Move the entry as it reads now: another instance's sync may just have moved it."""
+def _move_if_connected(root: Path, machine: _Machine, retry: _Retry) -> Switch | None:
+    """Move the entry as it reads now, unless a move on this release failed within the day.
+
+    The entry is read again because another instance's sync may just have
+    moved it.
+    """
     connected = _connected(_entry(code_config_path()), root)
-    return None if connected is None else _move(connected, machine)
+    if connected is None or _failed_recently(retry):
+        return None
+    switched = False
+    try:
+        outcome = _move(connected, machine)
+        switched = outcome.result is SwitchResult.SWITCHED
+    finally:
+        # A crash is remembered as a failure too: it would only happen again.
+        _remember(retry, switched=switched)
+    return outcome
+
+
+def _failed_recently(retry: _Retry) -> bool:
+    """Did a move on this engine release fail less than a day ago?
+
+    A record from another release is no reason to wait, since a newer one
+    may carry the fix, and neither is one dated in the future, which only a
+    clock set back could write.
+    """
+    try:
+        raw = json.loads(retry.record.read_text(encoding="utf-8"))
+        engine = raw["engine"]
+        age = retry.now() - datetime.datetime.fromisoformat(raw["at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        # No record, or one this cannot read: either way, nothing to wait out.
+        return False
+    return engine == retry.engine_version and datetime.timedelta(0) <= age < _SWITCH_RETRY
+
+
+def _remember(retry: _Retry, *, switched: bool) -> None:
+    """Record a failed move, or forget the last one once a move has worked.
+
+    A record that cannot be written costs only the next sync's attempt, so
+    its failure is not the switch's.
+    """
+    with contextlib.suppress(OSError):
+        if switched:
+            retry.record.unlink(missing_ok=True)
+        else:
+            stamp = {"engine": retry.engine_version, "at": retry.now().isoformat()}
+            write_text(retry.record, json.dumps(stamp) + "\n")
 
 
 def _home(home: Path | None) -> Path:

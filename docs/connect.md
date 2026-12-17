@@ -116,8 +116,9 @@ A Mac whose Claude Code was connected before the shared server existed moves to
 it by itself, with nothing to run: the next `bin/dex sync` in any instance it
 serves installs the job for the same instances and anchor, waits for the
 answer, and only then points Claude Code at it. If any of that fails, Claude
-Code keeps the entry it had, the failure is filed as an engine issue, and the
-next sync tries again.
+Code keeps the entry it had and the failure is filed as an engine issue; syncs
+on the same engine release leave it alone for a day, so a server that will not
+answer does not hold up every sync, and a newer release tries at once.
 
 ---
 

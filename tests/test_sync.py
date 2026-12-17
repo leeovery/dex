@@ -7,7 +7,7 @@ import json
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import NoReturn
 
@@ -1167,6 +1167,20 @@ def no_migrations(_root: Path) -> list[AppliedMigration]:
     return []
 
 
+class Outcome:
+    """A switch that does nothing but report ``outcome``, and keeps what sync handed it."""
+
+    def __init__(self, outcome: Switch | None) -> None:
+        self.outcome = outcome
+        self.handed: list[tuple[Path, str, datetime.datetime]] = []
+
+    def __call__(
+        self, root: Path, *, engine_version: str, now: Callable[[], datetime.datetime]
+    ) -> Switch | None:
+        self.handed.append((root, engine_version, now()))
+        return self.outcome
+
+
 class TestSharedServerSwitch:
     """Sync moves a connected Mac onto the shared server, and says what that did."""
 
@@ -1178,7 +1192,7 @@ class TestSharedServerSwitch:
             channel,
             template,
             migrate=no_migrations,
-            switch=lambda _root: outcome,
+            switch=Outcome(outcome),
             gh=gh or FakeGh(),
         )
         assert report is not None
@@ -1206,6 +1220,13 @@ class TestSharedServerSwitch:
     )
     def test_what_the_switch_did_is_on_the_report(self, inst, template, outcome, line):
         assert line in self.sync_with(inst, template, outcome)
+
+    def test_the_switch_runs_as_the_running_engine_by_sync_s_clock(self, inst, template):
+        # A failed move is remembered against the release and the time.
+        switch = Outcome(None)
+        channel, _ = make_channel("")
+        run(inst, channel, template, migrate=no_migrations, switch=switch, gh=FakeGh())
+        assert switch.handed == [(inst.root, RUNNING, NOW)]
 
     def test_nothing_done_is_no_line_and_nothing_filed(self, inst, template):
         gh = FakeGh()
@@ -1274,7 +1295,10 @@ class TestSharedServerSwitch:
         monkeypatch.setenv("PATH", str(empty))
         monkeypatch.setattr(sys, "platform", "darwin")
 
-        def switched(root: Path) -> Switch:
+        def switched(
+            root: Path, *, engine_version: str, now: Callable[[], datetime.datetime]
+        ) -> Switch:
+            assert (engine_version, now()) == (RUNNING, NOW)
             (tmp_path / ".claude.json").write_text(
                 json.dumps({"mcpServers": {"dex": {"type": "http", "url": launchd.url()}}})
             )

@@ -255,7 +255,8 @@ the engine stays unaware of which ones exist.
   Mint cuts releases, sync bumps pins, runs migrations, lists the
   directives the run then performs, and on a Mac whose Claude Code someone
   connected moves it onto the shared dex server by itself, filing any
-  failure as an engine issue and leaving the working entry in place). A run
+  failure as an engine issue, leaving the working entry in place and
+  waiting a day before the same release tries again). A run
   loads its instructions before it syncs, so a sync that writes or removes
   CLAUDE.md, the contract or a skill closes its report with a line ending
   the run in progress, and the next run carries on under the new

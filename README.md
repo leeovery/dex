@@ -448,12 +448,14 @@ owner having to know it exists. On a Mac whose Claude Code still runs the
 stdio launcher and serves the instance syncing, sync also moves it onto the
 shared server, unattended, in connect's order: the job from that entry's own
 anchor and instances, the answer, and only then the rewrite, which puts the
-stdio entry back if its add fails. A failure leaves the working entry in
-place and is filed as an engine issue carrying only the engine version and a
-reason code; once moved, each sync loads the job again if it is not loaded,
-and files an issue if its plist or anchor is gone. A lock in the user's
-caches keeps two instances syncing at once from both switching. Setup:
-`docs/connect.md`.
+stdio entry back if its add fails. A lock in the user's caches keeps two
+instances syncing at once from both moving it. A failure leaves the working
+entry in place and is filed as an engine issue carrying only the engine
+version and a reason code, and is remembered beside the lock: syncs on the
+same release leave the move alone for a day, so a server that never answers
+does not cost every sync its minute's wait, while a newer release tries at
+once. Once moved, each sync loads the job again if it is not loaded, and
+files an issue if its plist or anchor is gone. Setup: `docs/connect.md`.
 
 Instance layout: `CLAUDE.md` (the same in every instance, synced and
 engine-owned, left alone while git history does not hold it; imports the

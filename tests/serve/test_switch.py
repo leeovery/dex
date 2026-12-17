@@ -144,6 +144,11 @@ def calls(log: Path) -> list[str]:
     return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
 
 
+# The release and the moment every switch here runs as, unless a test says otherwise.
+VERSION = "0.9.0"
+NOW = datetime.datetime(2026, 12, 17, 17, 0, tzinfo=datetime.UTC)
+
+
 def switch(  # noqa: PLR0913 — one keyword per seam a test swaps
     root: Path,
     log: Path,
@@ -151,13 +156,17 @@ def switch(  # noqa: PLR0913 — one keyword per seam a test swaps
     *,
     platform: str = "darwin",
     claude: FakeClaude | None = None,
-    launchctl: FakeLaunchctl | None = None,
+    launchctl: launchd.Launchctl | None = None,
     answer: FakeAnswer | None = None,
     lock: Path | None = None,
+    version: str = VERSION,
+    now: datetime.datetime = NOW,
 ) -> Switch | None:
     """The switch for ``root``, against a throwaway job under ``home``, through fakes."""
     return switch_code(
         root,
+        engine_version=version,
+        now=lambda: now,
         platform=platform,
         claude=claude or FakeClaude(log),
         launchctl=launchctl or FakeLaunchctl(log),
@@ -167,6 +176,11 @@ def switch(  # noqa: PLR0913 — one keyword per seam a test swaps
         port=JOB_PORT,
         lock=lock or home.parent / "switch.lock",
     )
+
+
+def failure_record(home: Path) -> Path:
+    """Where a failed move is remembered: beside the lock :func:`switch` takes."""
+    return home.parent / "switch.failed"
 
 
 HTTP_ADD = f"mcp add -s user --transport http {SERVER} {JOB_URL}"
@@ -284,19 +298,23 @@ class TestTheSwitch:
         file_entry(entry)
         assert switch(anchored[0], log, home) == SWITCHED
 
-    def test_the_lock_lives_in_the_user_s_caches(self, anchored, log, home):
+    def test_the_lock_and_the_failure_record_live_in_the_user_s_caches(self, anchored, log, home):
         file_entry(stdio(anchored[0], *anchored))
+        caches = home / "Library" / "Caches" / "dex"
         switch_code(
             anchored[0],
+            engine_version=VERSION,
+            now=lambda: NOW,
             platform="darwin",
             claude=FakeClaude(log),
             launchctl=FakeLaunchctl(log),
-            answer=FakeAnswer(log),
+            answer=FakeAnswer(log, error="no answer"),
             home=home,
             label=JOB,
             port=JOB_PORT,
         )
-        assert (home / "Library" / "Caches" / "dex" / "shared-server-switch.lock").is_file()
+        assert (caches / "shared-server-switch.lock").is_file()
+        assert (caches / "shared-server-switch.failed").is_file()
 
 
 class TestAFailedSwitch:
@@ -492,32 +510,101 @@ class Exploding:
 class TestNeverRaises:
     def test_anything_raised_becomes_a_crash_named_by_its_class(self, anchored, log, home):
         file_entry(stdio(anchored[0], *anchored))
-        outcome = switch_code(
-            anchored[0],
-            platform="darwin",
-            claude=FakeClaude(log),
-            launchctl=Exploding(RuntimeError("launchd fell over at /Users/someone/x")),
-            answer=FakeAnswer(log),
-            home=home,
-            label=JOB,
-            port=JOB_PORT,
-            lock=home.parent / "switch.lock",
-        )
+        launchctl = Exploding(RuntimeError("launchd fell over at /Users/someone/x"))
+        outcome = switch(anchored[0], log, home, launchctl=launchctl)
         assert outcome == Switch(SwitchResult.FAILED, SwitchFailure.CRASHED, "RuntimeError")
 
     def test_a_crash_once_switched_is_caught_too(self, switched, log, home):
-        outcome = switch_code(
-            switched[0],
-            platform="darwin",
-            claude=FakeClaude(log),
-            launchctl=Exploding(KeyError("print")),
-            answer=FakeAnswer(log),
-            home=home,
-            label=JOB,
-            port=JOB_PORT,
-            lock=home.parent / "switch.lock",
-        )
+        outcome = switch(switched[0], log, home, launchctl=Exploding(KeyError("print")))
         assert outcome == Switch(SwitchResult.FAILED, SwitchFailure.CRASHED, "KeyError")
+
+
+class TestTheBackoff:
+    """A failed move waits a day on the same release; the once-switched checks never wait."""
+
+    @staticmethod
+    def fail_once(anchored: list[Path], log: Path, home: Path) -> None:
+        file_entry(stdio(anchored[0], *anchored))
+        outcome = switch(anchored[0], log, home, answer=FakeAnswer(log, error="no answer"))
+        assert outcome == Switch(SwitchResult.FAILED, SwitchFailure.NO_ANSWER)
+        log.unlink()
+
+    def test_a_failure_is_recorded_with_its_release_and_time(self, anchored, log, home):
+        self.fail_once(anchored, log, home)
+        record = json.loads(failure_record(home).read_text(encoding="utf-8"))
+        assert record == {"engine": VERSION, "at": NOW.isoformat()}
+
+    def test_a_crash_is_recorded_too(self, anchored, log, home):
+        file_entry(stdio(anchored[0], *anchored))
+        switch(anchored[0], log, home, launchctl=Exploding(RuntimeError("boom")))
+        assert failure_record(home).is_file()
+
+    def test_within_the_day_the_same_release_tries_nothing_and_says_nothing(
+        self, anchored, log, home
+    ):
+        self.fail_once(anchored, log, home)
+        later = NOW + datetime.timedelta(hours=23, minutes=59)
+        assert switch(anchored[0], log, home, now=later) is None
+        assert calls(log) == []
+        assert servers()[SERVER] == stdio(anchored[0], *anchored)
+
+    def test_a_day_later_it_tries_again(self, anchored, log, home):
+        self.fail_once(anchored, log, home)
+        later = NOW + datetime.timedelta(hours=24)
+        assert switch(anchored[0], log, home, now=later) == SWITCHED
+
+    def test_another_release_tries_at_once(self, anchored, log, home):
+        self.fail_once(anchored, log, home)
+        later = NOW + datetime.timedelta(minutes=1)
+        assert switch(anchored[0], log, home, version="0.9.1", now=later) == SWITCHED
+
+    def test_a_success_clears_the_record(self, anchored, log, home):
+        self.fail_once(anchored, log, home)
+        switch(anchored[0], log, home, version="0.9.1")
+        assert not failure_record(home).exists()
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            pytest.param("not json", id="not JSON"),
+            pytest.param("[]", id="not an object"),
+            pytest.param('{"engine": "0.9.0"}', id="no time"),
+            pytest.param('{"at": "2026-12-17T17:00:00+00:00"}', id="no release"),
+            pytest.param('{"engine": "0.9.0", "at": "yesterday"}', id="a time that is not one"),
+            pytest.param('{"engine": "0.9.0", "at": "2026-12-17T17:00:00"}', id="no timezone"),
+        ],
+    )
+    def test_an_unreadable_record_is_no_record(self, anchored, log, home, content):
+        file_entry(stdio(anchored[0], *anchored))
+        failure_record(home).write_text(content, encoding="utf-8")
+        assert switch(anchored[0], log, home) == SWITCHED
+
+    def test_a_record_from_the_future_is_no_reason_to_wait(self, anchored, log, home):
+        # Only a clock set back writes one, and it would hold the move off
+        # for as long again as the clock jumped.
+        file_entry(stdio(anchored[0], *anchored))
+        ahead = (NOW + datetime.timedelta(hours=1)).isoformat()
+        failure_record(home).write_text(json.dumps({"engine": VERSION, "at": ahead}))
+        assert switch(anchored[0], log, home) == SWITCHED
+
+    def test_a_record_that_cannot_be_written_leaves_the_failure_as_it_was(
+        self, anchored, log, home
+    ):
+        file_entry(stdio(anchored[0], *anchored))
+        failure_record(home).mkdir(parents=True)
+        outcome = switch(anchored[0], log, home, answer=FakeAnswer(log, error="no answer"))
+        assert outcome == Switch(SwitchResult.FAILED, SwitchFailure.NO_ANSWER)
+
+    def test_the_once_switched_checks_never_wait(self, switched, log, home):
+        failure_record(home).write_text(json.dumps({"engine": VERSION, "at": NOW.isoformat()}))
+        outcome = switch(switched[0], log, home)
+        assert outcome == Switch(SwitchResult.RELOADED)
+
+    def test_a_once_switched_failure_is_not_recorded(self, switched, log, home):
+        launchd.plist_path(JOB, home).unlink()
+        outcome = switch(switched[0], log, home)
+        assert outcome == Switch(SwitchResult.FAILED, SwitchFailure.JOB_MISSING)
+        assert not failure_record(home).exists()
 
 
 def fingerprint(reason: str) -> str:
