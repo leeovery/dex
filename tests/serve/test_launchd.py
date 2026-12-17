@@ -9,6 +9,7 @@ import json
 import os
 import plistlib
 import socket
+import subprocess
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -257,6 +258,28 @@ class TestRestore:
         assert not launchctl.loaded
 
 
+class TestLoad:
+    def test_it_loads_the_plist_as_it_stands(self, tmp_path, log):
+        install(tmp_path, FakeLaunchctl(log))
+        before = plist(tmp_path).read_bytes()
+        launchctl = FakeLaunchctl(log)
+        launchd.load(label=JOB, home=tmp_path, launchctl=launchctl, sleep=[].append)
+        assert calls(log)[-3:] == [
+            f"launchctl bootout {SERVICE}",
+            f"launchctl print {SERVICE}",
+            f"launchctl bootstrap gui/{UID} {plist(tmp_path)}",
+        ]
+        assert plist(tmp_path).read_bytes() == before
+        assert launchctl.loaded
+
+    def test_a_refused_load_says_what_launchd_said(self, tmp_path, log):
+        install(tmp_path, FakeLaunchctl(log))
+        with pytest.raises(ValueError, match="Input/output error"):
+            launchd.load(
+                label=JOB, home=tmp_path, launchctl=FakeLaunchctl(log, refusals=1), sleep=[].append
+            )
+
+
 class TestUninstall:
     def test_it_unloads_and_deletes_the_plist(self, tmp_path, log):
         launchctl = FakeLaunchctl(log)
@@ -275,6 +298,67 @@ class TestUninstall:
     def test_nothing_installed_is_already_uninstalled(self, tmp_path, log):
         launchd.uninstall(label=JOB, home=tmp_path, launchctl=FakeLaunchctl(log))
         assert calls(log) == [f"launchctl bootout {SERVICE}", f"launchctl print {SERVICE}"]
+
+
+class TestRunLaunchctl:
+    """Never run for real here: ``subprocess.run`` is replaced, so launchd is never asked."""
+
+    def test_every_call_is_bounded(self, monkeypatch):
+        asked: dict[str, object] = {}
+
+        def finished(argv, **kwargs):
+            asked.update(kwargs, argv=argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        monkeypatch.setattr(subprocess, "run", finished)
+        assert launchd.run_launchctl(["print", "gui/0/com.example.x"]).returncode == 0
+        assert asked["argv"] == ["/bin/launchctl", "print", "gui/0/com.example.x"]
+        assert asked["timeout"] == launchd.LAUNCHCTL_TIMEOUT == 30
+
+    def test_a_call_that_never_finishes_has_failed(self, monkeypatch):
+        def hung(argv, **kwargs):
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+        monkeypatch.setattr(subprocess, "run", hung)
+        done = launchd.run_launchctl(["bootstrap", "gui/0", "x.plist"])
+        # Killed, as subprocess leaves a process it timed out: a failure to
+        # whatever checks for success, and no answer to whatever asks.
+        assert done.returncode < 0
+        assert done.stderr == "no answer in 30 seconds"
+
+
+class TestUnanswered:
+    """A look at the job that launchctl never finished is no answer, never "not loaded"."""
+
+    def test_it_is_no_answer(self, log):
+        launchctl = FakeLaunchctl(log, loaded=True, unanswered=["print"])
+        assert launchd.loaded(label=JOB, launchctl=launchctl) is None
+
+    def test_an_uninstall_keeps_the_plist_of_a_job_it_cannot_see_go(self, tmp_path, log):
+        launchctl = FakeLaunchctl(log)
+        install(tmp_path, launchctl)
+        launchctl.unanswered = ("print",)
+        with pytest.raises(ValueError, match="would not say whether"):
+            launchd.uninstall(label=JOB, home=tmp_path, launchctl=launchctl, sleep=[].append)
+        assert plist(tmp_path).exists()
+
+    def test_a_reinstall_of_the_same_job_leaves_it_running(self, tmp_path, log):
+        launchctl = FakeLaunchctl(log)
+        install(tmp_path, launchctl)
+        launchctl.unanswered = ("print",)
+        before = calls(log)
+        install(tmp_path, launchctl)
+        assert calls(log)[len(before) :] == [f"launchctl print {SERVICE}"]
+        assert launchctl.loaded
+
+    def test_a_changed_job_is_not_loaded_over_one_that_may_still_run(self, tmp_path, log):
+        launchctl = FakeLaunchctl(log)
+        install(tmp_path, launchctl)
+        launchctl.unanswered = ("print",)
+        anchor, _ = instances(tmp_path)
+        with pytest.raises(ValueError, match="would not say whether"):
+            install(tmp_path, launchctl, roots=[anchor])
+        assert not any("bootstrap" in line for line in calls(log)[3:])
 
 
 class TestLoaded:

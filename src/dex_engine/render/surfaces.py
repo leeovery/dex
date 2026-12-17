@@ -994,6 +994,46 @@ _CONNECT_OFFERS = {
     ),
 }
 
+# What the switch to the shared dex server did, and nothing it did not: the
+# filer's own notes say what became of the issue, since the owner's gate, an
+# unreadable config or a failed filing can each mean none was filed.
+_SWITCH_DONE = {
+    "switched": (
+        "Claude Code now uses the shared dex server: new sessions reach it, and open ones "
+        "keep their own until they end."
+    ),
+    "reloaded": "the shared dex server's launchd job was not loaded, so sync loaded it again.",
+}
+_MOVE_FAILED = (
+    "the move to the shared dex server failed ({why}): Claude Code keeps its own dex server, "
+    "and a later sync tries the move again."
+)
+_SWITCH_FAILED = {
+    "job-load-failed": _MOVE_FAILED,
+    "no-answer": _MOVE_FAILED,
+    "entry-rewrite-failed": _MOVE_FAILED,
+    "entry-lost": (
+        "Claude Code has no dex entry ({why}): the move to the shared dex server took the old "
+        "one away and could not file one, and `bin/dex connect` restores it."
+    ),
+    "job-missing": (
+        "Claude Code's shared dex server has lost its launchd job ({why}), and `bin/dex connect` "
+        "reinstalls it."
+    ),
+    "anchor-missing": (
+        "Claude Code's shared dex server has lost its anchor ({why}): the bin/dex its launchd "
+        "job runs is gone, and `bin/dex connect` reinstalls it."
+    ),
+    "reload-failed": (
+        "the shared dex server's launchd job was not loaded, and launchd would not load it "
+        "({why}); the next sync tries again."
+    ),
+    "crashed": (
+        "the switch to the shared dex server stopped on an unexpected error ({why}); a later "
+        "sync tries again."
+    ),
+}
+
 # A run loads its instructions before it syncs, so the first run after a
 # release holds the previous release's, and this report is the one text from
 # the new release it reads: the stop is said here and nowhere else.
@@ -1036,6 +1076,15 @@ def _render_sync_report(payload: Mapping[str, object]) -> str:
           "lens": str,                # optional: the lens check's note, when
                                       #   lens.md holds placeholder lines or will
                                       #   not read (informational, never a failure)
+          "switch": {                 # optional: what the switch to the shared
+             "result": str,           #   dex server did, absent when it did
+                                      #   nothing: "switched" | "reloaded" |
+                                      #   "failed"
+             "reason": str,           # failed only, and then required: the
+                                      #   reason code its filed issue carries,
+                                      #   which picks what the line says
+             "error": str},           # optional, failed only: the exception's
+                                      #   class name when the switch crashed
           "connect": [               # optional: one per client with a gap
              {"client": str,         # "desktop" | "code"
               "gap": str}            # "unconnected" | "unlisted" | "broken"
@@ -1059,6 +1108,7 @@ def _render_sync_report(payload: Mapping[str, object]) -> str:
                 "directives",
                 "instructions_changed",
                 "lens",
+                "switch",
                 "connect",
                 "notes",
             }
@@ -1077,6 +1127,7 @@ def _render_sync_report(payload: Mapping[str, object]) -> str:
     directives = _sync_directives(surface, payload)
     machinery_changes = _int_at(surface, payload, "machinery_changes")
     lens = _sync_lens(surface, payload)
+    switch = _sync_switch(surface, payload)
     connect = _sync_connect(surface, payload)
     notes = _str_list_at(surface, payload, "notes")
     run_ends = _sync_run_ends(surface, payload)
@@ -1117,6 +1168,7 @@ def _render_sync_report(payload: Mapping[str, object]) -> str:
     blocks += directives
     blocks += ["", f"{kernel.bold('Machinery changes')} — {machinery_changes}"]
     blocks += lens
+    blocks += switch
     if connect:
         blocks += ["", *connect]
     blocks += _note_section("Notes", notes)
@@ -1139,6 +1191,41 @@ def _sync_lens(surface: str, payload: Mapping[str, object]) -> list[str]:
     if "lens" not in payload:
         return []
     return ["", _lens_note(_str_at(surface, payload, "lens"))]
+
+
+def _sync_switch(surface: str, payload: Mapping[str, object]) -> list[str]:
+    """What the switch to the shared dex server did, as a line; none when it did nothing."""
+    if "switch" not in payload:
+        return []
+    row = payload["switch"]
+    if not isinstance(row, Mapping):
+        _fail(surface, f"switch must be an object, got {type(row).__name__}")
+    where = "switch."
+    _check_keys(
+        surface,
+        row,
+        required=frozenset({"result"}),
+        optional=frozenset({"reason", "error"}),
+        where=where,
+    )
+    result = _str_at(surface, row, "result", where)
+    if result in _SWITCH_DONE:
+        if len(row) > 1:
+            _fail(surface, f"switch reason and error belong to a failed switch, not a {result} one")
+        said = _SWITCH_DONE[result]
+    elif result == "failed":
+        reason = _str_at(surface, row, "reason", where)
+        if reason not in _SWITCH_FAILED:
+            _fail(
+                surface,
+                f"switch reason must be one of {', '.join(sorted(_SWITCH_FAILED))}, got {reason!r}",
+            )
+        error = _str_at(surface, row, "error", where) if "error" in row else None
+        why = kernel.code(reason) if error is None else f"{kernel.code(reason)}, {error}"
+        said = _SWITCH_FAILED[reason].format(why=why)
+    else:
+        _fail(surface, f"switch result must be one of failed, reloaded, switched, got {result!r}")
+    return ["", f"{kernel.bold('Shared server')} — {said}"]
 
 
 def _sync_directives(surface: str, payload: Mapping[str, object]) -> list[str]:

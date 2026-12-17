@@ -11,7 +11,15 @@ from pathlib import Path
 
 from dex_engine import atomic
 
-__all__ = ["PIN_FILE", "pin_fields", "pin_written", "read_pin", "read_pin_commit", "write_pin"]
+__all__ = [
+    "PIN_FILE",
+    "pin_fields",
+    "pin_written",
+    "pins_release",
+    "read_pin",
+    "read_pin_commit",
+    "write_pin",
+]
 
 PIN_FILE = ".dex-engine-pin"
 
@@ -39,6 +47,18 @@ def read_pin_commit(root: Path) -> str | None:
     """The commit the pin records for its tag, or ``None`` when it carries none."""
     fields = pin_fields(root)
     return fields[1] if len(fields) > 1 else None
+
+
+def pins_release(root: Path, version: str) -> bool:
+    """Does the pin at ``root`` name the release ``version``, its tag read with or without its v?
+
+    No pin names no release, and neither does one that will not read.
+    """
+    try:
+        tag = read_pin(root)
+    except (OSError, UnicodeDecodeError):
+        return False
+    return tag is not None and tag.removeprefix("v") == version.removeprefix("v")
 
 
 def pin_written(root: Path) -> float | None:

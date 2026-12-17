@@ -14,7 +14,9 @@ repositories and the assertions read real history.
 """
 
 import json
+import os
 import shutil
+import signal
 import subprocess
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
@@ -27,6 +29,7 @@ from mcp.server.mcpserver import MCPServer
 
 from dex_engine.instance_map import write_map
 from dex_engine.pipeline.types import Instance
+from dex_engine.serve import launchd
 from dex_engine.serve.roster import Roster, build_roster
 from dex_engine.serve.server import build_server
 
@@ -276,9 +279,11 @@ class FakeLaunchctl:
     loaded for ``lingers`` more ``print`` calls, as a running server takes a
     moment to exit; and ``bootstrap`` fails while the job is still loaded,
     and for the first ``refusals`` calls whatever the state, with ``refusal``.
+    A call whose verb is in ``unanswered`` changes nothing and ends as one
+    killed at its timeout does, with a negative status.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 — one keyword per behaviour a test sets
         self,
         log: Path,
         *,
@@ -286,18 +291,24 @@ class FakeLaunchctl:
         lingers: int = 0,
         refusals: int = 0,
         refusal: str = "Bootstrap failed: 5: Input/output error",
+        unanswered: Sequence[str] = (),
     ) -> None:
         self.log = log
         self.loaded = loaded
         self.lingers = lingers
         self.refusals = refusals
         self.refusal = refusal
+        self.unanswered = tuple(unanswered)
         self._exiting: int | None = None
 
     def __call__(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
         with self.log.open("a", encoding="utf-8") as out:
             out.write(" ".join(["launchctl", *args]) + "\n")
         verb = args[0]
+        if verb in self.unanswered:
+            return subprocess.CompletedProcess(
+                ["launchctl", *args], -signal.SIGKILL, "", "no answer in 30 seconds"
+            )
         if verb == "bootout":
             if not self.loaded:
                 return self._ended(args, "Boot-out failed: 3: No such process")
@@ -329,3 +340,34 @@ class FakeLaunchctl:
     def _ended(args: Sequence[str], stderr: str | None) -> subprocess.CompletedProcess[str]:
         code = 0 if stderr is None else 1
         return subprocess.CompletedProcess(["launchctl", *args], code, "", stderr or "")
+
+
+class FakeAnswer:
+    """An answer check that logs the address it was asked about, and fails if told to."""
+
+    def __init__(self, log: Path, error: str | None = None) -> None:
+        self.log = log
+        self.error = error
+
+    def __call__(self, address: str, *, home: Path | None) -> None:
+        self.home = home
+        with self.log.open("a", encoding="utf-8") as out:
+            out.write(f"answer {address}\n")
+        if self.error is not None:
+            raise ValueError(self.error)
+
+
+# A throwaway job, so nothing here could name the real one even by mistake.
+JOB = "com.example.dex-test"
+JOB_PORT = 47999
+JOB_URL = launchd.url(JOB_PORT)
+UID = os.getuid()
+
+
+BOOTOUT = f"launchctl bootout gui/{UID}/{JOB}"
+PRINT = f"launchctl print gui/{UID}/{JOB}"
+
+
+def load(home: Path) -> list[str]:
+    """What loading the throwaway job asks launchctl, once nothing holds the label."""
+    return [BOOTOUT, PRINT, f"launchctl bootstrap gui/{UID} {launchd.plist_path(JOB, home)}"]

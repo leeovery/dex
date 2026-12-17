@@ -112,6 +112,15 @@ lines. If it refuses outright — an unreadable config, a path that is not an
 instance — read the message out and fix the cause; it writes nothing on a
 refusal, so there is no half-connected state.
 
+A Mac whose Claude Code was connected before the shared server existed moves to
+it by itself, with nothing to run: once the anchor has synced to the release
+that brings the shared server, its sync, or any later sync of an instance it
+serves, installs the job for the same instances and anchor, waits for the
+answer, and only then points Claude Code at it. If any of that fails, Claude
+Code keeps the entry it had and the failure is filed as an engine issue; syncs
+on the same engine release leave it alone for a day, so a server that will not
+answer does not hold up every sync, and a newer release tries at once.
+
 ---
 
 ## Step 5: Make it live, and try it
