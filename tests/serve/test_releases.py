@@ -183,6 +183,15 @@ class TestARefusal:
         message = refusal(mixed, "search", {"query": " "})
         assert message.endswith(f"\n\n{other(COFFEE)}\n\n{unpinned(BOOKS)}")
 
+    def test_a_search_of_one_instance_carries_only_its_notice(self, mixed):
+        message = refusal(mixed, "search", {"query": " ", "instance": BOOKS})
+        assert message.endswith(f"\n\n{unpinned(BOOKS)}")
+        assert other(COFFEE) not in message
+
+    def test_a_capture_carries_the_notice_of_the_instance_it_names(self, mixed):
+        message = refusal(mixed, "capture", {"instance": COFFEE})
+        assert message.endswith(f"\n\n{other(COFFEE)}")
+
     def test_a_fetch_carries_the_notice_of_the_instance_its_id_names(self, mixed):
         message = refusal(mixed, "fetch", {"id": f"{COFFEE}/2026-01-01-gone-000000"})
         assert message.endswith(f"\n\n{other(COFFEE)}")
