@@ -8,13 +8,16 @@ faking.
 import datetime
 import re
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
 from dex_engine.pipeline.capture import parse_capture
 from dex_engine.serve import library
 
-from .conftest import BOOKS, COFFEE, git, record, refusal
+from .conftest import BOOKS, COFFEE, RELEASE, git, record, refusal
 
 STAMPED = re.compile(r"inbox/\d{8}-\d{6}-[0-9a-f]{4}\.md")
 NOW = datetime.datetime(2026, 8, 20, 10, 15, 30, tzinfo=datetime.UTC)
@@ -25,6 +28,37 @@ def hook(root, script: str) -> None:
     path = root / ".git" / "hooks" / "pre-commit"
     path.write_text(f"#!/bin/sh\n{script}\nexit 1\n")
     path.chmod(0o755)
+
+
+def hold(root, gate: Path) -> None:
+    """Install a pre-commit hook that holds the commit, index locked, until ``gate`` opens.
+
+    git takes the index lock before it runs the hook, so a capture parked
+    here is one that holds the instance's index. The hook says it is in by
+    touching ``<gate>.held``, and refuses the commit if the gate stays shut
+    for ten seconds, so a test that never opens it fails rather than hangs.
+    """
+    path = root / ".git" / "hooks" / "pre-commit"
+    path.write_text(
+        f"""#!/bin/sh
+touch '{gate}.held'
+i=0
+while [ ! -f '{gate}' ]; do
+    [ "$i" -ge 200 ] && exit 1
+    sleep 0.05
+    i=$((i + 1))
+done
+"""
+    )
+    path.chmod(0o755)
+
+
+def held(gate: Path) -> None:
+    """Wait until a commit is parked at ``gate``'s hook."""
+    deadline = time.monotonic() + 10
+    while not Path(f"{gate}.held").exists():
+        assert time.monotonic() < deadline, "no commit reached the hook"
+        time.sleep(0.01)
 
 
 def captured(root, result) -> str:
@@ -82,8 +116,12 @@ class TestTheFile:
     def test_two_captures_in_one_second_each_keep_their_own_note(self, roster, repos):
         # Through the library, where the clock is injectable: the server
         # reads the real one, and a burst is exactly the collision case.
-        first = library.capture(roster, instance=COFFEE, url="", note="first", now=NOW)
-        second = library.capture(roster, instance=COFFEE, url="", note="second", now=NOW)
+        first = library.capture(
+            roster, instance=COFFEE, url="", note="first", now=NOW, release=RELEASE
+        )
+        second = library.capture(
+            roster, instance=COFFEE, url="", note="second", now=NOW, release=RELEASE
+        )
         assert first.path != second.path
         assert first.path.startswith("inbox/20260820-101530-")
         assert second.path.startswith("inbox/20260820-101530-")
@@ -151,7 +189,9 @@ class TestTheCommit:
             raise boom
 
         monkeypatch.setattr(subprocess, "run", explode)
-        result = library.capture(roster, instance=COFFEE, url="", note="a thought", now=NOW)
+        result = library.capture(
+            roster, instance=COFFEE, url="", note="a thought", now=NOW, release=RELEASE
+        )
         assert result.committed is False
         assert result.detail == f"written, but not committed: {said}"
         assert (repos[0] / result.path).read_text(encoding="utf-8") == "a thought\n"
@@ -167,3 +207,45 @@ class TestTheInstanceBoundary:
         result = record(server, "capture", {"instance": BOOKS, "note": "a books thought"})
         assert not result["path"].startswith("/")
         assert (repos[1] / result["path"]).is_file()
+
+
+class TestCapturesAtOnce:
+    """One server takes captures from every session, each tool call in its own thread."""
+
+    def test_two_into_one_instance_take_turns_and_both_commit(self, server, repos, tmp_path):
+        gate = tmp_path / "gate"
+        hold(repos[0], gate)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(record, server, "capture", {"instance": COFFEE, "note": "first"})
+            held(gate)
+            second = pool.submit(record, server, "capture", {"instance": COFFEE, "note": "second"})
+            # Running beside the first, the second would hit its index.lock
+            # and come back uncommitted at once; taking turns, it waits.
+            with pytest.raises(TimeoutError):
+                second.result(timeout=0.5)
+            gate.touch()
+            results = [first.result(timeout=10), second.result(timeout=10)]
+        assert [(result["committed"], result["detail"]) for result in results] == [
+            (True, ""),
+            (True, ""),
+        ]
+        assert git(repos[0], "log", "-2", "--format=%s").splitlines() == [
+            f"capture: {results[1]['path']}",
+            f"capture: {results[0]['path']}",
+        ]
+
+    def test_two_into_different_instances_do_not_wait_on_each_other(self, server, repos, tmp_path):
+        gate = tmp_path / "gate"
+        hold(repos[0], gate)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            parked = pool.submit(record, server, "capture", {"instance": COFFEE, "note": "parked"})
+            held(gate)
+            try:
+                beside = pool.submit(
+                    record, server, "capture", {"instance": BOOKS, "note": "beside"}
+                ).result(timeout=5)
+            finally:
+                gate.touch()
+            assert parked.result(timeout=10)["committed"] is True
+        assert beside["committed"] is True
+        assert git(repos[1], "log", "-1", "--format=%s").strip() == f"capture: {beside['path']}"

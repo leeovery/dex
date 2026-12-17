@@ -12,8 +12,10 @@ each carries its one steering sentence and stops. The longer prose — the
 connect-time instructions, the next-move footers — is ``steering``'s.
 """
 
+import contextlib
 import datetime
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterable
 from importlib.resources.abc import Traversable
 from typing import TypeVar
 
@@ -25,7 +27,7 @@ from dex_engine.template import bundled_template
 from dex_engine.version import engine_version
 
 from . import library, steering
-from .roster import Roster
+from .roster import NotFoundError, Roster
 
 __all__ = ["build_server"]
 
@@ -42,7 +44,9 @@ _MAPS = (
 )
 
 
-def build_server(roster: Roster, *, template: Traversable | None = None) -> MCPServer:
+def build_server(
+    roster: Roster, *, template: Traversable | None = None, release: str | None = None
+) -> MCPServer:
     """Build the MCP server that serves ``roster``.
 
     Args:
@@ -51,22 +55,46 @@ def build_server(roster: Roster, *, template: Traversable | None = None) -> MCPS
             bundled ``instance/`` tree, which is where the dex-query
             procedure the prompt serves lives, and the seed lens whose
             placeholder lines the instructions never read as a lens.
+        release: The release this server runs, as a pin names it, which
+            every result checks the instances it draws on against; ``None``
+            is the installed engine's own.
 
     Returns:
         The server, tools, resources and prompt attached, not yet listening.
     """
     tpl = template if template is not None else bundled_template()
-    server = MCPServer(
-        "dex", version=engine_version(), instructions=steering.instructions(roster, tpl)
-    )
-    _add_tools(server, roster)
+    version = engine_version()
+    server = MCPServer("dex", version=version, instructions=steering.instructions(roster, tpl))
+    _add_tools(server, roster, release if release is not None else f"v{version}")
     _add_resources(server, roster)
     _add_prompt(server, tpl)
     return server
 
 
-def _add_tools(server: MCPServer, roster: Roster) -> None:
-    """Attach the six reads and the one write, each closing over the roster."""
+def _add_tools(server: MCPServer, roster: Roster, release: str) -> None:
+    """Attach the six reads and the one write, each closing over the roster.
+
+    The SDK runs each tool in a worker thread, and one server can take every
+    session on the machine, so two captures can arrive at once. Each instance
+    has its own lock, held across the capture's git work — the one thing it
+    guards is the instance's index — so captures into one instance run one at
+    a time while captures into different instances still run side by side.
+    """
+    capturing = {name: threading.Lock() for name in roster.instances}
+
+    def stated(read: Callable[[], _Read], drawn_on: Iterable[str]) -> _Read:
+        """Run one read, restating its refusal as the error the caller can read.
+
+        The refusal carries the same release notices a result would: an
+        instance synced past this server can fail a read only because its
+        files moved on, and the caller must not be sent to mend a file that
+        is not broken.
+        """
+        try:
+            return read()
+        except ValueError as e:
+            said = [str(e), *library.notices(roster, drawn_on, release)]
+            raise ToolError("\n\n".join(said)) from e
 
     @server.tool()
     def search(query: str, instance: str | None = None) -> library.Search:
@@ -84,7 +112,10 @@ def _add_tools(server: MCPServer, roster: Roster) -> None:
             type ``item`` open with ``fetch(id)``; rows of type ``page``
             open with ``page(name, instance)``.
         """
-        return _stated(lambda: library.search(roster, query, instance=instance))
+        return stated(
+            lambda: library.search(roster, query, instance=instance, release=release),
+            [instance] if instance is not None else roster.instances,
+        )
 
     @server.tool()
     def fetch(id: str, full: bool = False) -> library.Item:  # noqa: A002, FBT001, FBT002 — the wire contract's own names
@@ -100,7 +131,10 @@ def _add_tools(server: MCPServer, roster: Roster) -> None:
         Returns:
             The item.
         """
-        return _stated(lambda: library.fetch(roster, id, full=full))
+        return stated(
+            lambda: library.fetch(roster, id, full=full, release=release),
+            _owner(roster, id),
+        )
 
     @server.tool()
     def page(name: str, instance: str) -> library.Page:
@@ -117,7 +151,10 @@ def _add_tools(server: MCPServer, roster: Roster) -> None:
             The page's body, and the wikilinks in it, each resolvable by
             another ``page`` call.
         """
-        return _stated(lambda: library.page(roster, name, instance))
+        return stated(
+            lambda: library.page(roster, name, instance, release=release),
+            [instance],
+        )
 
     @server.tool()
     def topics(instance: str) -> library.Topics:
@@ -133,7 +170,10 @@ def _add_tools(server: MCPServer, roster: Roster) -> None:
             Every topic: its description, how many items it files, whether
             a wiki page maps it, and its newest member's share date.
         """
-        return _stated(lambda: library.topics(roster, instance))
+        return stated(
+            lambda: library.topics(roster, instance, release=release),
+            [instance],
+        )
 
     @server.tool()
     def entities(instance: str) -> library.Entities:
@@ -148,7 +188,10 @@ def _add_tools(server: MCPServer, roster: Roster) -> None:
             Every entity: its kind, its aliases, how many items it reaches,
             and whether a wiki page maps it.
         """
-        return _stated(lambda: library.entities(roster, instance))
+        return stated(
+            lambda: library.entities(roster, instance, release=release),
+            [instance],
+        )
 
     @server.tool()
     def graph(
@@ -177,8 +220,11 @@ def _add_tools(server: MCPServer, roster: Roster) -> None:
             the map is large; `total` counts the whole map, and `next` says
             how to widen.
         """
-        return _stated(
-            lambda: library.graph(roster, instance, around=around, min_weight=min_weight, full=full)
+        return stated(
+            lambda: library.graph(
+                roster, instance, around=around, min_weight=min_weight, full=full, release=release
+            ),
+            [instance],
         )
 
     @server.tool()
@@ -202,9 +248,24 @@ def _add_tools(server: MCPServer, roster: Roster) -> None:
         Returns:
             The capture file's path, and whether the commit followed it.
         """
-        return _stated(
-            lambda: library.capture(roster, instance=instance, url=url, note=note, now=_now())
-        )
+        # An instance this server does not serve takes no lock: the
+        # library refuses it by name.
+        with capturing.get(instance) or contextlib.nullcontext():
+            return stated(
+                lambda: library.capture(
+                    roster, instance=instance, url=url, note=note, now=_now(), release=release
+                ),
+                [instance],
+            )
+
+
+def _owner(roster: Roster, item_id: str) -> list[str]:
+    """The served instance an item id names, or nothing when the id names none."""
+    try:
+        name, _, _ = roster.resolve(item_id)
+    except NotFoundError:
+        return []
+    return [name]
 
 
 def _now() -> datetime.datetime:
@@ -251,11 +312,3 @@ def _add_resources(server: MCPServer, roster: Roster) -> None:
                     path=path,
                 )
             )
-
-
-def _stated(read: Callable[[], _Read]) -> _Read:
-    """Run one read, restating its refusal as the error the caller can read."""
-    try:
-        return read()
-    except ValueError as e:
-        raise ToolError(str(e)) from e
