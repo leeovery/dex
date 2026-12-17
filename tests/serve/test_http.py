@@ -191,7 +191,7 @@ class TestIdle:
 
     def test_a_request_starts_the_idle_over(self, server, anchor):
         with running(server, anchor) as live:
-            time.sleep(IDLE / 2)
+            time.sleep(IDLE * 0.3)
             asked = time.monotonic()
             post(live.port, INITIALIZE)
             assert live.exited_within(IDLE + SETTLE)
