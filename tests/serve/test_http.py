@@ -10,6 +10,7 @@ body never comes, which the server reads as open until the client goes.
 import asyncio
 import http.client
 import json
+import logging
 import os
 import re
 import select
@@ -30,7 +31,13 @@ from mcp.server.mcpserver import MCPServer
 
 from dex_engine import atomic
 from dex_engine.pin import PIN_FILE
-from dex_engine.serve.http import Activity, _pinned_as_it_launched, serve
+from dex_engine.serve.http import (
+    Activity,
+    _ExitCancellations,
+    _pinned_as_it_launched,
+    _until_idle,
+    serve,
+)
 from dex_engine.version import engine_version
 
 from .conftest import BOOKS, COFFEE, TEMPLATE
@@ -191,6 +198,18 @@ class TestServing:
             status, _ = post(live.port, INITIALIZE, Host=f"127.0.0.1:{live.port + 1}")
         assert status == 421
 
+    def test_a_request_outside_any_session_answers(self, server, anchor):
+        with running(server, anchor) as live:
+            status, body = post(live.port, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        assert status == 200
+        assert json.loads(body)["result"]["tools"]
+
+    @pytest.mark.parametrize("name", ["127.0.0.1", "localhost"])
+    def test_its_own_loopback_origin_is_answered(self, server, anchor, name):
+        with running(server, anchor) as live:
+            status, _ = post(live.port, INITIALIZE, Origin=f"http://{name}:{live.port}")
+        assert status == 200
+
     def test_a_foreign_origin_is_refused(self, server, anchor):
         with running(server, anchor) as live:
             status, _ = post(live.port, INITIALIZE, Origin="http://attacker.example")
@@ -211,6 +230,17 @@ class TestIdle:
             assert live.exited_within(IDLE + SETTLE)
         assert time.monotonic() - began >= IDLE
         assert live.log.lines[-1] == f"exiting: idle, nothing open for {IDLE:g}s"
+
+    def test_serving_leaves_the_process_logging_as_it_found_it(self, server, anchor):
+        root, uvicorn_log = logging.getLogger(), logging.getLogger("uvicorn.error")
+        level, filters = root.level, list(uvicorn_log.filters)
+        root.setLevel(logging.INFO)
+        try:
+            with running(server, anchor) as live:
+                assert live.exited_within(IDLE + SETTLE)
+            assert (root.level, uvicorn_log.filters) == (logging.INFO, filters)
+        finally:
+            root.setLevel(level)
 
     def test_a_request_starts_the_idle_over(self, server, anchor):
         with running(server, anchor) as live:
@@ -345,6 +375,7 @@ class TestPinWatch:
         assert live.log.lines[-1].startswith(
             f"exiting: the anchor's pin moved from v{VERSION} abc to an unreadable pin ("
         )
+        assert "can't decode byte 0xff" in live.log.lines[-1]
 
     def test_an_unreadable_pin_at_start_is_a_value_of_its_own(self, server, anchor):
         set_pin(anchor, b"\xff\xfe v1\n")
@@ -547,3 +578,46 @@ class TestActivity:
         asyncio.run(activity({"type": "lifespan"}, nothing_received, nothing_sent))
         assert seen == [3.0]
         assert activity.quiet_for() == 3.0
+
+
+class TestIdleWait:
+    def test_it_sleeps_to_the_moment_it_falls_idle(self, monkeypatch):
+        clock = Clock(0.0)
+
+        async def app(*_: Any) -> None:
+            return None
+
+        activity = Activity(app, clock)
+        clock.now = 0.4
+        slept: list[float] = []
+
+        async def sleep(seconds: float) -> None:
+            slept.append(seconds)
+            clock.now += seconds
+
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        said = asyncio.run(_until_idle(activity, 1.0))
+        assert slept == [pytest.approx(0.6)]
+        assert said == "idle, nothing open for 1s"
+
+
+def log_record(message: str, error: BaseException | None = None) -> logging.LogRecord:
+    exc_info = (type(error), error, None) if error is not None else None
+    return logging.LogRecord("uvicorn.error", logging.ERROR, __file__, 1, message, None, exc_info)
+
+
+class TestExitCancellations:
+    def test_a_cancelled_request_s_traceback_is_dropped(self):
+        record = log_record("Exception in ASGI application", asyncio.CancelledError())
+        assert not _ExitCancellations().filter(record)
+
+    def test_uvicorn_s_count_of_cancelled_requests_is_dropped(self):
+        record = log_record("Cancel %s running task(s), timeout graceful shutdown exceeded")
+        assert not _ExitCancellations().filter(record)
+
+    def test_any_other_fault_s_traceback_is_kept(self):
+        record = log_record("Exception in ASGI application", RuntimeError("boom"))
+        assert _ExitCancellations().filter(record)
+
+    def test_a_line_with_no_traceback_is_kept(self):
+        assert _ExitCancellations().filter(log_record("Application startup failed. Exiting."))
