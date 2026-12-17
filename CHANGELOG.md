@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-17
+
+One shared dex server on macOS means every Claude Code session reaches your dex through a single background process instead of starting its own.
+
+💥 Breaking
+- `dex-connect` now exits non-zero when any client fails to write, naming the failed client while the other clients' lines still print — scripts that relied on a zero exit despite a failure must handle the error.
+
+✨ Added
+- On macOS, `dex-connect` installs one shared dex server for Claude Code that launchd starts on first connection at `127.0.0.1:47811` — it files Claude Code's entry only once the server answers, and a failed connect restores the job the machine had.
+- Sync moves a Mac already connected to Claude Code onto the shared server by itself, once the anchor instance is on the running release — a failed move leaves Claude Code on its own server and is retried after a day or on the next release.
+- The shared server stops after 15 minutes with nothing open and restarts on the anchor's release when its pin moves, so syncs reach it without a manual restart.
+- Every tool result and refusal carries a notice for each instance it draws on that is pinned to a different release than the server runs, including pins that are missing or unreadable.
+- The sync report gains a "Shared server" line saying what the move did or why it failed, and failures are filed as engine issues.
+- Sync flags a shared-server job whose plist or anchor has gone, and reloads the job if launchd reports it unloaded.
+
+🔧 Changed
+- Captures into the same instance now take turns, so two sessions never race on its git index.
+- Re-running `dex-connect` from another session leaves a running shared server alone and unloads wait for the old job to exit.
+- `claude mcp` and `launchctl` calls give up after 30 seconds, so an unattended sync can't hang.
+- `dex-connect`'s PATH no longer includes folders specific to one run, so repeated runs write the same job.
+
+🐛 Fixed
+- The sync gap check now understands the shared server's entry, reporting a missing job, unserved instance or missing anchor instead of misreading it.
+
 ## [0.2.14] - 2026-11-28
 
 🐛 Fixed
