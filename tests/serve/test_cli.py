@@ -87,3 +87,42 @@ class TestMain:
         main(["--instance", str(roots[0]), "--instance", str(roots[1])])
         assert list(served["roster"].instances) == [COFFEE, BOOKS]
         assert served["transport"] == "stdio"
+
+    def test_the_launchd_mode_hands_the_built_server_to_http(self, roots, monkeypatch):
+        listening = object()
+        built = object()
+        served = {}
+        monkeypatch.setattr("dex_engine.serve.cli.build_server", lambda _roster: built)
+        monkeypatch.setattr("dex_engine.serve.http.launchd_socket", lambda: listening)
+        monkeypatch.setattr(
+            "dex_engine.serve.http.serve",
+            lambda server, sock, **rest: served.update(server=server, sock=sock, **rest),
+        )
+        main(
+            [
+                "--launchd",
+                "--anchor",
+                f"{roots[0]}/../{BOOKS}",
+                "--instance",
+                str(roots[0]),
+                "--instance",
+                str(roots[1]),
+            ]
+        )
+        assert served == {
+            "server": built,
+            "sock": listening,
+            "anchor": roots[1].resolve(),
+            "served": [COFFEE, BOOKS],
+        }
+
+    def test_no_socket_from_launchd_exits_before_serving(self, roots, monkeypatch):
+        def refused():
+            raise OSError(3, "launch_activate_socket(Listeners): No such process")
+
+        monkeypatch.setattr("dex_engine.serve.http.launchd_socket", refused)
+        with pytest.raises(SystemExit) as excinfo:
+            main(["--launchd", "--anchor", str(roots[0]), "--instance", str(roots[0])])
+        assert str(excinfo.value) == (
+            "dex-serve: [Errno 3] launch_activate_socket(Listeners): No such process"
+        )
