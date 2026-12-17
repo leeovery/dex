@@ -27,7 +27,7 @@ from dex_engine.template import bundled_template
 from dex_engine.version import engine_version
 
 from . import library, steering
-from .roster import Roster
+from .roster import NotFoundError, Roster
 
 __all__ = ["build_server"]
 
@@ -133,7 +133,7 @@ def _add_tools(server: MCPServer, roster: Roster, release: str) -> None:
         """
         return stated(
             lambda: library.fetch(roster, id, full=full, release=release),
-            [id.partition("/")[0]],
+            _owner(roster, id),
         )
 
     @server.tool()
@@ -257,6 +257,15 @@ def _add_tools(server: MCPServer, roster: Roster, release: str) -> None:
                 ),
                 [instance],
             )
+
+
+def _owner(roster: Roster, item_id: str) -> list[str]:
+    """The served instance an item id names, or nothing when the id names none."""
+    try:
+        name, _, _ = roster.resolve(item_id)
+    except NotFoundError:
+        return []
+    return [name]
 
 
 def _now() -> datetime.datetime:

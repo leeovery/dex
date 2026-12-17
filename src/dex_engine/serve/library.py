@@ -597,10 +597,6 @@ def capture(  # noqa: PLR0913 — the tool's own parameters, and the clock and r
 def notices(roster: Roster, names: Iterable[str], release: str) -> list[str]:
     """One notice per named instance whose pin is not ``release``, in the order given.
 
-    A refusal carries these as much as a result does: an instance synced
-    past the server can fail a read only because its files moved on, and
-    the caller must not be sent to repair a file that is not broken.
-
     Args:
         roster: The served instances.
         names: The instances a call draws on. A name the roster does not

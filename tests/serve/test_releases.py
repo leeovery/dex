@@ -188,7 +188,15 @@ class TestARefusal:
         assert message.endswith(f"\n\n{other(COFFEE)}")
 
     def test_an_instance_not_served_carries_no_notice(self, mixed):
-        assert "next scheduled run" not in refusal(mixed, "topics", {"instance": "dex-nope"})
+        message = refusal(mixed, "topics", {"instance": "dex-nope"})
+        assert "no instance named 'dex-nope'" in message
+        assert f"{COFFEE}, {BOOKS}, {FILMS}" in message
+        assert "next scheduled run" not in message
+
+    def test_a_malformed_id_carries_no_notice(self, mixed):
+        message = refusal(mixed, "fetch", {"id": f"{COFFEE}/a/b"})
+        assert "is not a dex item id" in message
+        assert "next scheduled run" not in message
 
 
 class TestAPinThatWillNotRead:
