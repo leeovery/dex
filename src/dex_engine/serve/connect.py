@@ -55,8 +55,9 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
+from typing import Protocol
 
 from dex_engine.atomic import write_text
 
@@ -89,9 +90,14 @@ CLIENTS = ("desktop", "code")
 # never reads and nothing says so.
 _MACOS_CONFIG = "Library/Application Support/Claude/claude_desktop_config.json"
 
-# Waits for the shared server to answer at this URL, raising ValueError if it
-# does not.
-AnswerCheck = Callable[[str], None]
+
+class AnswerCheck(Protocol):
+    """Waits for the shared server to answer at ``address``, raising ValueError if it does not."""
+
+    def __call__(self, address: str, *, home: Path | None) -> None:
+        """Wait; ``home`` holds the job, and so the server's log."""
+        ...
+
 
 # Claude Code's user-scope config. Written by `claude mcp add -s user` and only
 # ever read here; CLAUDE_CONFIG_DIR relocates it, which is also the test seam.
@@ -276,7 +282,7 @@ def connect_code(  # noqa: PLR0913 — the seams are the signature: label, port,
         launchd.install(
             anchor, roots, path=_path(), label=label, port=port, home=home, launchctl=launchctl
         )
-        answer(address)
+        answer(address, home=home)
     except (OSError, ValueError) as e:
         undone = _put_back(previous, label=label, home=home, launchctl=launchctl)
         raise ValueError(f"the shared dex server did not start ({e}) — {undone}") from None
@@ -299,13 +305,18 @@ def _put_back(
     try:
         launchd.restore(previous, label=label, home=home, launchctl=launchctl)
     except (OSError, ValueError) as e:
+        if previous is None:
+            return f"removing its launchd job failed too ({e}); nothing was written to Claude Code"
         return (
             f"putting the previous launchd job back failed too ({e}); Claude Code's entry "
             "was not changed"
         )
     if previous is None:
-        return "nothing was written to Claude Code"
-    return "the previous shared server was put back, and Claude Code's entry was not changed"
+        return "its launchd job was removed and nothing was written to Claude Code"
+    return (
+        "the previous shared server's launchd job was put back and loaded, and Claude Code's "
+        "entry was not changed"
+    )
 
 
 def _file_code(*add: str) -> None:

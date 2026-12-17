@@ -168,9 +168,9 @@ Tell the owner, in a few lines:
   `claude mcp get dex` says what is filed.
 - **Claude Code's line says the shared dex server did not start.** Nothing was
   written to Claude Code. The line says what became of the launchd job: on a
-  first connect it was removed, and on a re-run the previous shared server was
-  put back, so dex keeps working as it did. The reason is on that line; `~/Library/Logs/dex-serve.log` has the
-  server's own account. The usual causes are a shell whose PATH has no `uvx`,
+  first connect it was removed, and on a re-run the previous shared server's
+  job was put back and loaded, so dex keeps working as it did. The reason is
+  on that line; `~/Library/Logs/dex-serve.log` has the server's own account. The usual causes are a shell whose PATH has no `uvx`,
   or another program already listening on port 47811
   (`lsof -nP -iTCP:47811 -sTCP:LISTEN`). Fix the cause and re-run Step 4.
 - **dex is listed in Claude Code but fails to connect (macOS).**

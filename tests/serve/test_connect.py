@@ -735,7 +735,8 @@ class FakeAnswer:
         self.log = log
         self.error = error
 
-    def __call__(self, address: str) -> None:
+    def __call__(self, address: str, *, home: Path | None) -> None:
+        self.home = home
         with self.log.open("a", encoding="utf-8") as out:
             out.write(f"answer {address}\n")
         if self.error is not None:
@@ -756,6 +757,11 @@ PRINT = f"launchctl print gui/{UID}/{JOB}"
 def load(home: Path) -> list[str]:
     """What loading the throwaway job asks launchctl, once nothing holds the label."""
     return [BOOTOUT, PRINT, f"launchctl bootstrap gui/{UID} {launchd.plist_path(JOB, home)}"]
+
+
+# What a failed connect says became of the job: none before, or one before.
+REMOVED = "its launchd job was removed and nothing was written to Claude Code"
+PUT_BACK = "the previous shared server's launchd job was put back and loaded"
 
 
 def silent(log: Path) -> FakeAnswer:
@@ -838,7 +844,7 @@ class TestSharedWrite:
         home = tmp_path / "job-home"
         before = stdio_already(anchored)
         launchctl = FakeLaunchctl(claude_cli)
-        with pytest.raises(ValueError, match="nothing was written to Claude Code") as refused:
+        with pytest.raises(ValueError, match=REMOVED) as refused:
             shared(anchored, home, claude_cli, launchctl=launchctl, answer=silent(claude_cli))
         assert "no answer within 60 seconds" in str(refused.value)
         assert calls(claude_cli) == [*load(home), f"answer {JOB_URL}", BOOTOUT, PRINT]
@@ -888,7 +894,7 @@ class TestSharedWrite:
         shared(anchored, home, claude_cli, launchctl=launchctl)
         working = launchd.plist_path(JOB, home).read_bytes()
         before = calls(claude_cli)
-        with pytest.raises(ValueError, match="previous shared server was put back"):
+        with pytest.raises(ValueError, match=PUT_BACK):
             shared(
                 anchored,
                 home,
@@ -913,11 +919,33 @@ class TestSharedWrite:
         working = launchd.plist_path(JOB, home).read_bytes()
         before = calls(claude_cli)
         launchctl.refusals = 1
-        with pytest.raises(ValueError, match="previous shared server was put back"):
+        with pytest.raises(ValueError, match=PUT_BACK):
             shared(anchored, home, claude_cli, roots=[anchored[0]], launchctl=launchctl)
         assert not any("mcp" in line for line in calls(claude_cli)[len(before) :])
         assert launchd.plist_path(JOB, home).read_bytes() == working
         assert launchctl.loaded
+
+    def test_the_answer_check_is_told_the_job_s_home(self, claude_cli, anchored, tmp_path):
+        # So a failure names the log of the job it waited on, not the real one.
+        answer = FakeAnswer(claude_cli)
+        shared(anchored, tmp_path / "job-home", claude_cli, answer=answer)
+        assert answer.home == tmp_path / "job-home"
+
+    def test_a_removal_that_fails_too_says_so(self, claude_cli, anchored, tmp_path):
+        home = tmp_path / "job-home"
+        agents = launchd.plist_path(JOB, home).parent
+
+        class Locking(FakeAnswer):
+            def __call__(self, address: str, *, home: Path | None) -> None:
+                agents.chmod(0o500)
+                super().__call__(address, home=home)
+
+        try:
+            with pytest.raises(ValueError, match="removing its launchd job failed too"):
+                shared(anchored, home, claude_cli, answer=Locking(claude_cli, error="no answer"))
+        finally:
+            agents.chmod(0o700)
+        assert SERVER not in code_servers()
 
     def test_a_put_back_that_fails_too_says_so(self, claude_cli, anchored, tmp_path):
         home = tmp_path / "job-home"

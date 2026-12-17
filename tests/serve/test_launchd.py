@@ -527,6 +527,15 @@ class TestAwaitAnswer:
         assert clock.slept == [0.5, 0.5, 0.5]
         assert "within 2 seconds" in str(refused.value)
 
+    def test_no_answer_names_the_log_of_the_job_s_home(self, tmp_path):
+        clock = Clock()
+        address = f"http://127.0.0.1:{closed_port()}/mcp"
+        with pytest.raises(ValueError, match="no answer") as refused:
+            launchd.await_answer(
+                address, timeout=1, clock=clock, sleep=clock.sleep, home=tmp_path / "elsewhere"
+            )
+        assert str(launchd.log_path(tmp_path / "elsewhere")) in str(refused.value)
+
     def test_a_server_that_comes_up_late_is_waited_for(self, answering):
         clock = Clock()
         port = closed_port()

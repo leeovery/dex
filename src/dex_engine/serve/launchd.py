@@ -267,6 +267,7 @@ def await_answer(
     timeout: float = ANSWER_WAIT,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
+    home: Path | None = None,
 ) -> None:
     """Wait for the dex server to answer an MCP ``initialize`` at ``address``.
 
@@ -279,6 +280,8 @@ def await_answer(
         timeout: Seconds to wait in all.
         clock: Monotonic seconds, read for the deadline.
         sleep: Waits between attempts.
+        home: The home the job was installed under, whose log a failure names;
+            ``None`` is the real one.
 
     Raises:
         ValueError: No answer before the deadline, or an answer that is not
@@ -296,7 +299,7 @@ def await_answer(
             if clock() + _RETRY_EVERY >= deadline:
                 raise ValueError(
                     f"no answer at {address} within {timeout:g} seconds ({_reason(e)}) — "
-                    f"the server's log is {log_path()}"
+                    f"the server's log is {log_path(home)}"
                 ) from None
             sleep(_RETRY_EVERY)
             continue
