@@ -27,7 +27,18 @@ from dex_engine.serve.connect import (
     server_entry,
 )
 
-from .conftest import BOOKS, COFFEE, FakeLaunchctl
+from .conftest import (
+    BOOKS,
+    BOOTOUT,
+    COFFEE,
+    JOB,
+    JOB_PORT,
+    JOB_URL,
+    PRINT,
+    FakeAnswer,
+    FakeLaunchctl,
+    load,
+)
 
 # A config with an unrelated server and unrelated app preferences: the shape a
 # fresh install grows into, and everything the merge must not touch.
@@ -726,37 +737,6 @@ class TestPerClientGaps:
         # The surface fails a client it does not know, and this list is what
         # decides which ones reach it.
         assert set(CLIENTS) == {"desktop", "code"}
-
-
-class FakeAnswer:
-    """An answer check that logs the address it was asked about, and fails if told to."""
-
-    def __init__(self, log: Path, error: str | None = None) -> None:
-        self.log = log
-        self.error = error
-
-    def __call__(self, address: str, *, home: Path | None) -> None:
-        self.home = home
-        with self.log.open("a", encoding="utf-8") as out:
-            out.write(f"answer {address}\n")
-        if self.error is not None:
-            raise ValueError(self.error)
-
-
-# A throwaway job, so nothing here could name the real one even by mistake.
-JOB = "com.example.dex-test"
-JOB_PORT = 47999
-JOB_URL = launchd.url(JOB_PORT)
-UID = os.getuid()
-
-
-BOOTOUT = f"launchctl bootout gui/{UID}/{JOB}"
-PRINT = f"launchctl print gui/{UID}/{JOB}"
-
-
-def load(home: Path) -> list[str]:
-    """What loading the throwaway job asks launchctl, once nothing holds the label."""
-    return [BOOTOUT, PRINT, f"launchctl bootstrap gui/{UID} {launchd.plist_path(JOB, home)}"]
 
 
 # What a failed connect says became of the job: none before, or one before.

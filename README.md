@@ -322,7 +322,7 @@ launch — and falls back to the tag for a pin an older sync wrote:
 | `dex-exclude <json>` | permanently drop items that yield nothing through the instance's lens, with their media, enrichment, digest, pass records and ledger entries, surviving re-normalization |
 | `dex-issue` | file one session-observed engine defect upstream from a JSON payload — mechanics only, refused whole on any content leak; the local record lands in `state/issue-reports.jsonl` |
 | `dex-inbox` | materialize staged binary captures: release asset to `media/<id>/` (LFS), asset deleted (`ensure` creates the standing inbox release) |
-| `dex-sync` | pin check and engine upgrade, migrations, machinery refresh, sync report (pending directives included, a lens note when `lens.md` still holds the seed's placeholders or cannot be read, and a closing line that ends the run in progress when the refresh changed CLAUDE.md, the contract or a skill): step 0 of every run |
+| `dex-sync` | pin check and engine upgrade, migrations, machinery refresh, moving a connected Mac's Claude Code onto the shared dex server, sync report (pending directives included, a lens note when `lens.md` still holds the seed's placeholders or cannot be read, and a closing line that ends the run in progress when the refresh changed CLAUDE.md, the contract or a skill): step 0 of every run |
 | `dex-directive` | the engine's directives, performed by the run after its pull: `list` the pending ones in order, `show <n>` one's instructions and any materials rendered for this instance (`--materials` prints those alone, byte for byte), `done <n>` to run its check and record it in `state/directives.jsonl` only when every condition holds |
 | `dex-render` | render a named report surface from a JSON payload as markdown, verbatim (state-bearing reports are never hand-drawn) |
 | `dex-new <name>` | scaffold a new instance from the engine's bundled template |
@@ -437,7 +437,16 @@ fails rather than reporting success. Sync reads the same configs — and, for
 the shared server, the job's plist, which holds what it serves and what it
 launches — read-only, silent wherever a client cannot be, and puts each gap
 on its report separately, so a session offers the connection rather than the
-owner having to know it exists. Setup: `docs/connect.md`.
+owner having to know it exists. On a Mac whose Claude Code still runs the
+stdio launcher and serves the instance syncing, sync also moves it onto the
+shared server, unattended, in connect's order: the job from that entry's own
+anchor and instances, the answer, and only then the rewrite, which puts the
+stdio entry back if its add fails. A failure leaves the working entry in
+place and is filed as an engine issue carrying only the engine version and a
+reason code; once moved, each sync loads the job again if it is not loaded,
+and files an issue if its plist or anchor is gone. A lock in the user's
+caches keeps two instances syncing at once from both switching. Setup:
+`docs/connect.md`.
 
 Instance layout: `CLAUDE.md` (the same in every instance, synced and
 engine-owned, left alone while git history does not hold it; imports the

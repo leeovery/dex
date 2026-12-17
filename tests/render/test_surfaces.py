@@ -1009,6 +1009,77 @@ class TestSyncReport:
                 },
             )
 
+    @staticmethod
+    def switched(**switch: str) -> str:
+        return render("sync-report", {"migrations": [], "machinery_changes": 0, "switch": switch})
+
+    def test_a_switched_machine_says_claude_code_uses_the_shared_server(self):
+        out = self.switched(result="switched")
+        assert out.endswith(
+            "**Shared server** — Claude Code now uses the shared dex server: new sessions "
+            "reach it, and open ones keep their own until they end.\n"
+        )
+
+    def test_a_reloaded_job_says_sync_loaded_it(self):
+        out = self.switched(result="reloaded")
+        assert out.endswith(
+            "**Shared server** — the shared dex server's launchd job was not loaded, so sync "
+            "loaded it again.\n"
+        )
+
+    def test_a_failure_names_its_reason_its_filing_and_the_retry(self):
+        out = self.switched(result="failed", reason="no-answer")
+        line = out.rstrip("\n").rpartition("\n")[2]
+        assert line.startswith(
+            "**Shared server** — the shared dex server switch failed (`no-answer`)"
+        )
+        assert "it is reported to the engine as an issue" in line
+        assert "the next sync tries again" in line
+        assert "nothing is needed from the owner" in line
+
+    def test_a_crash_names_the_exception_s_class(self):
+        out = self.switched(result="failed", reason="crashed", error="KeyError")
+        assert "switch failed (`crashed`, KeyError)" in out
+
+    def test_nothing_done_is_no_line(self):
+        out = render("sync-report", {"pin": "v0.3.0", "migrations": [], "machinery_changes": 0})
+        assert "Shared server" not in out
+
+    def test_the_switch_line_comes_before_the_connection_it_changed(self):
+        out = render(
+            "sync-report",
+            {
+                "migrations": [],
+                "machinery_changes": 0,
+                "switch": {"result": "failed", "reason": "job-missing"},
+                "connect": [{"client": "code", "gap": "broken"}],
+            },
+        )
+        assert out.index("**Shared server**") < out.index("**Chat connection**")
+        assert_no_trailing_whitespace(out)
+
+    @pytest.mark.parametrize(
+        ("switch", "complaint"),
+        [
+            pytest.param({"result": "half"}, "switch result must be one of", id="unknown result"),
+            pytest.param({"result": "failed"}, r"switch\.reason is required", id="no reason"),
+            pytest.param(
+                {"result": "switched", "reason": "no-answer"},
+                "switch reason and error belong to a failed switch",
+                id="a reason on a success",
+            ),
+            pytest.param(
+                {"result": "failed", "reason": "crashed", "trace": "x"},
+                r"switch\.unknown key",
+                id="an unknown key",
+            ),
+            pytest.param("switched", "switch must be an object", id="not an object"),
+        ],
+    )
+    def test_a_malformed_switch_is_loud(self, switch, complaint):
+        with pytest.raises(PayloadError, match=rf"^sync-report: {complaint}"):
+            render("sync-report", {"migrations": [], "machinery_changes": 0, "switch": switch})
+
 
 HEALTH_PAYLOAD = {
     "summary": {"corpus_items": 120, "pages": 14, "cited": 118},
@@ -1581,6 +1652,7 @@ SURFACE_PAYLOADS = {
         "directives": [{"number": 1, "intent": "rehome the scope"}],
         "machinery_changes": 2,
         "instructions_changed": True,
+        "switch": {"result": "failed", "reason": "crashed", "error": "RuntimeError"},
     },
     "ingest-receipt": {"item": LONG_ID, "fetched": 2},
     "health-report": HEALTH_PAYLOAD,

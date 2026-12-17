@@ -112,6 +112,13 @@ lines. If it refuses outright — an unreadable config, a path that is not an
 instance — read the message out and fix the cause; it writes nothing on a
 refusal, so there is no half-connected state.
 
+A Mac whose Claude Code was connected before the shared server existed moves to
+it by itself, with nothing to run: the next `bin/dex sync` in any instance it
+serves installs the job for the same instances and anchor, waits for the
+answer, and only then points Claude Code at it. If any of that fails, Claude
+Code keeps the entry it had, the failure is filed as an engine issue, and the
+next sync tries again.
+
 ---
 
 ## Step 5: Make it live, and try it

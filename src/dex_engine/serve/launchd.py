@@ -48,6 +48,7 @@ __all__ = [
     "Served",
     "await_answer",
     "install",
+    "load",
     "loaded",
     "log_path",
     "plist_path",
@@ -232,6 +233,21 @@ def uninstall(
     # there, which is the state wanted.
     with contextlib.suppress(FileNotFoundError, NotADirectoryError):
         plist_path(label, home).unlink()
+
+
+def load(
+    *,
+    label: str = LABEL,
+    home: Path | None = None,
+    launchctl: Launchctl = run_launchctl,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Load the job from its plist as it stands, unloading any copy first.
+
+    Raises:
+        ValueError: launchd would not unload the old copy or load this one.
+    """
+    _load(plist_path(label, home), label, launchctl, sleep)
 
 
 def loaded(*, label: str = LABEL, launchctl: Launchctl = run_launchctl) -> bool:

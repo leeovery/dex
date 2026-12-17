@@ -13,13 +13,16 @@ Flow::
        .claude/dex-contract.md, bin/dex, .gitattributes (CLAUDE.md waits
        while git history does not hold what it would replace; the README,
        lens.md and every other instance-owned file are never touched)
-    5. render the sync report (one surface): the pending directives for the
+    5. on a Mac whose Claude Code someone connected, move it onto the shared
+       dex server, or keep its job loaded once moved (never fatal; a failure
+       is filed as an engine issue)
+    6. render the sync report (one surface): the pending directives for the
        run to perform after its pull, the lens check's note when lens.md
        still holds the seed's placeholder lines or will not read as text,
-       whatever a read of the desktop app's own config says about this
-       instance's reach into chat, and, when step 4 changed CLAUDE.md, the
-       contract or a skill, a closing line that ends the run in progress,
-       since that run began with the instructions it replaced
+       what step 5 did, whatever a read of the chat clients' own configs
+       says about this instance's reach into chat, and, when step 4 changed
+       CLAUDE.md, the contract or a skill, a closing line that ends the run
+       in progress, since that run began with the instructions it replaced
 
 ``.dex-engine-pin`` is one line at the instance root — ``<tag> <commit>`` —
 committed, instance-owned: sync writes its *value* — it is not a
@@ -56,9 +59,10 @@ from dex_engine import atomic, directives, migrations
 from dex_engine.directives import Directive
 from dex_engine.lens import read_lens
 from dex_engine.migrations import AppliedMigration
-from dex_engine.pipeline.types import Instance, parse_version
+from dex_engine.pipeline import issues
+from dex_engine.pipeline.types import Config, Instance, parse_version
 from dex_engine.render import surfaces
-from dex_engine.serve.connect import connect_gaps
+from dex_engine.serve.connect import Switch, connect_gaps, switch_code, switch_issue
 from dex_engine.template import bundled_template
 from dex_engine.version import engine_version
 
@@ -630,7 +634,7 @@ def _remove_retired_skills(root: Path, template_skills: set[str], changed: list[
 # ---------------------------------------------------------------------------
 
 
-def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version, channel, echo, template, git
+def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version, channel, echo, template, git, switch, gh
     instance: Instance,
     *,
     running_version: str,
@@ -643,8 +647,10 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
     migrate: Callable[[Path], list[AppliedMigration]] | None = None,
     shipped: Sequence[Directive] | None = None,
     uncommitted: Callable[[Path], str | None] = _git_uncommitted,
+    switch: Callable[[Path], Switch | None] = switch_code,
+    gh: issues.GhRunner = issues.gh_runner,
 ) -> str | None:
-    """Run the sync flow (pin check → migrations → template → report) at ``instance.root``.
+    """Run the sync flow (pin check → migrations → template → switch → report) at ``instance.root``.
 
     Args:
         instance: The instance.
@@ -665,6 +671,9 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
             engine's own directives against ``state/directives.jsonl``.
         uncommitted: The git seam behind CLAUDE.md's guard (see
             :func:`sync`); the default asks git.
+        switch: Moves this machine's Claude Code onto the shared dex
+            server; never raises.
+        gh: The ``gh`` seam a failed switch is filed through.
 
     Returns:
         The rendered sync report, or ``None`` when this process re-exec'd
@@ -707,6 +716,12 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
         notes.append(refresh.held)
     if refresh.changed or _pin_fields(root) != pin_line:
         notes.append("review + commit the refreshed files and the pin")
+    switched = switch(root)
+    if switched is not None and switched.reason is not None:
+        failure = switch_issue(
+            switched.reason, error=switched.error, engine_version=running_version
+        )
+        notes.extend(_file_switch(instance, failure, version=running_version, today=today, gh=gh))
     payload = _report_payload(
         pin=read_pin(root),
         previous=previous_pin,
@@ -715,10 +730,40 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
         machinery_changes=len(refresh.changed),
         instructions_changed=refresh.instructions,
         lens=read_lens(instance, tpl).note,
+        switch=switched,
         connect=connect_gaps(root),
         notes=notes,
     )
     return surfaces.render("sync-report", payload)
+
+
+def _file_switch(
+    instance: Instance,
+    failure: issues.Filable,
+    *,
+    version: str,
+    today: Callable[[], datetime.date],
+    gh: issues.GhRunner,
+) -> list[str]:
+    """File a failed switch as an engine issue; what the filer did, as report notes.
+
+    Nobody reads a scheduled sync's report, so the issue is how the failure
+    reaches anyone. A config that will not read leaves the owner's
+    ``report_issues`` unknown, so nothing is filed, and the sync goes on.
+    """
+    try:
+        enabled = Config.load(instance.config_path).report_issues
+    except (OSError, ValueError) as e:
+        return [f"the shared dex server switch's failure was not filed: {e}"]
+    filing = issues.file_reports(
+        [failure],
+        enabled=enabled,
+        state_dir=instance.state_dir,
+        engine_version=version,
+        today=today,
+        gh=gh,
+    )
+    return filing.notes
 
 
 def _report_payload(  # noqa: PLR0913 — the report's shape is its parameters
@@ -730,6 +775,7 @@ def _report_payload(  # noqa: PLR0913 — the report's shape is its parameters
     machinery_changes: int,
     instructions_changed: bool,
     lens: str | None,
+    switch: Switch | None,
     connect: list[dict[str, str]],
     notes: list[str],
 ) -> dict[str, object]:
@@ -753,6 +799,8 @@ def _report_payload(  # noqa: PLR0913 — the report's shape is its parameters
         ]
     if lens is not None:
         payload["lens"] = lens
+    if switch is not None:
+        payload["switch"] = _switch_row(switch)
     if connect:
         payload["connect"] = connect
     if pin is not None:
@@ -766,6 +814,16 @@ def _report_payload(  # noqa: PLR0913 — the report's shape is its parameters
     if instructions_changed:
         payload["instructions_changed"] = True
     return payload
+
+
+def _switch_row(switch: Switch) -> dict[str, str]:
+    """The switch's outcome as the report's payload carries it."""
+    row = {"result": str(switch.result)}
+    if switch.reason is not None:
+        row["reason"] = str(switch.reason)
+    if switch.error is not None:
+        row["error"] = switch.error
+    return row
 
 
 def _is_major_bump(previous: str, pin: str) -> bool:

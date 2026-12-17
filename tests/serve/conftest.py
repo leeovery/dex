@@ -14,6 +14,7 @@ repositories and the assertions read real history.
 """
 
 import json
+import os
 import shutil
 import subprocess
 from collections.abc import Awaitable, Callable, Sequence
@@ -27,6 +28,7 @@ from mcp.server.mcpserver import MCPServer
 
 from dex_engine.instance_map import write_map
 from dex_engine.pipeline.types import Instance
+from dex_engine.serve import launchd
 from dex_engine.serve.roster import Roster, build_roster
 from dex_engine.serve.server import build_server
 
@@ -326,3 +328,34 @@ class FakeLaunchctl:
     def _ended(args: Sequence[str], stderr: str | None) -> subprocess.CompletedProcess[str]:
         code = 0 if stderr is None else 1
         return subprocess.CompletedProcess(["launchctl", *args], code, "", stderr or "")
+
+
+class FakeAnswer:
+    """An answer check that logs the address it was asked about, and fails if told to."""
+
+    def __init__(self, log: Path, error: str | None = None) -> None:
+        self.log = log
+        self.error = error
+
+    def __call__(self, address: str, *, home: Path | None) -> None:
+        self.home = home
+        with self.log.open("a", encoding="utf-8") as out:
+            out.write(f"answer {address}\n")
+        if self.error is not None:
+            raise ValueError(self.error)
+
+
+# A throwaway job, so nothing here could name the real one even by mistake.
+JOB = "com.example.dex-test"
+JOB_PORT = 47999
+JOB_URL = launchd.url(JOB_PORT)
+UID = os.getuid()
+
+
+BOOTOUT = f"launchctl bootout gui/{UID}/{JOB}"
+PRINT = f"launchctl print gui/{UID}/{JOB}"
+
+
+def load(home: Path) -> list[str]:
+    """What loading the throwaway job asks launchctl, once nothing holds the label."""
+    return [BOOTOUT, PRINT, f"launchctl bootstrap gui/{UID} {launchd.plist_path(JOB, home)}"]

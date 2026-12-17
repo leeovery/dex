@@ -257,6 +257,28 @@ class TestRestore:
         assert not launchctl.loaded
 
 
+class TestLoad:
+    def test_it_loads_the_plist_as_it_stands(self, tmp_path, log):
+        install(tmp_path, FakeLaunchctl(log))
+        before = plist(tmp_path).read_bytes()
+        launchctl = FakeLaunchctl(log)
+        launchd.load(label=JOB, home=tmp_path, launchctl=launchctl, sleep=[].append)
+        assert calls(log)[-3:] == [
+            f"launchctl bootout {SERVICE}",
+            f"launchctl print {SERVICE}",
+            f"launchctl bootstrap gui/{UID} {plist(tmp_path)}",
+        ]
+        assert plist(tmp_path).read_bytes() == before
+        assert launchctl.loaded
+
+    def test_a_refused_load_says_what_launchd_said(self, tmp_path, log):
+        install(tmp_path, FakeLaunchctl(log))
+        with pytest.raises(ValueError, match="Input/output error"):
+            launchd.load(
+                label=JOB, home=tmp_path, launchctl=FakeLaunchctl(log, refusals=1), sleep=[].append
+            )
+
+
 class TestUninstall:
     def test_it_unloads_and_deletes_the_plist(self, tmp_path, log):
         launchctl = FakeLaunchctl(log)

@@ -1,6 +1,7 @@
 """Tests for sync.py: pin flow, re-exec seams, migrations-first, template sync."""
 
 import datetime
+import functools
 import hashlib
 import json
 import shutil
@@ -8,6 +9,7 @@ import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -16,6 +18,8 @@ from dex_engine.directives import log_path as directives_log
 from dex_engine.migrations import AppliedMigration, log_path, read_applied
 from dex_engine.pipeline.types import Instance, MigrationReport, Skipped
 from dex_engine.render import surfaces
+from dex_engine.serve import launchd
+from dex_engine.serve.connect import Switch, SwitchFailure, SwitchResult, switch_code, switch_issue
 from dex_engine.sync import (
     PIN_FILE,
     Refresh,
@@ -32,6 +36,7 @@ from dex_engine.sync import (
     write_pin,
 )
 from tests.directives.conftest import make_directive
+from tests.pipeline.test_issues import FakeGh
 
 RUNNING = "0.1.0"
 TODAY = datetime.date(2026, 8, 20)
@@ -99,13 +104,16 @@ def make_channel(listing: str = "", *, fail: bool = False):
 
 @pytest.fixture(autouse=True)
 def _nowhere_near_the_real_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Point HOME at the tmp tree for every test in this file.
+    """Point HOME, and Claude Code's config, at the tmp tree for every test in this file.
 
     The report's chat-connection check reads the desktop app's config
-    through ``Path.home()``; unpinned, a maintainer's own connected mac
-    would decide what these assertions see.
+    through ``Path.home()`` and Claude Code's through ``CLAUDE_CONFIG_DIR``,
+    and the switch to the shared server acts on what Claude Code's says;
+    unpinned, a maintainer's own connected mac would decide what these
+    assertions see.
     """
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
 
 
 @pytest.fixture
@@ -1153,6 +1161,199 @@ class TestChatConnection:
         channel, _ = make_channel("")
         report, _ = run(inst, channel, template)
         assert "Chat connection" not in report
+
+
+def no_migrations(_root: Path) -> list[AppliedMigration]:
+    return []
+
+
+class TestSharedServerSwitch:
+    """Sync moves a connected Mac onto the shared server, and says what that did."""
+
+    @staticmethod
+    def sync_with(inst, template, outcome: Switch | None, gh: FakeGh | None = None) -> str:
+        channel, _ = make_channel("")
+        report, _ = run(
+            inst,
+            channel,
+            template,
+            migrate=no_migrations,
+            switch=lambda _root: outcome,
+            gh=gh or FakeGh(),
+        )
+        assert report is not None
+        return report
+
+    @pytest.mark.parametrize(
+        ("outcome", "line"),
+        [
+            pytest.param(
+                Switch(SwitchResult.SWITCHED),
+                "**Shared server** — Claude Code now uses the shared dex server",
+                id="switched",
+            ),
+            pytest.param(
+                Switch(SwitchResult.RELOADED),
+                "**Shared server** — the shared dex server's launchd job was not loaded",
+                id="reloaded",
+            ),
+            pytest.param(
+                Switch(SwitchResult.FAILED, SwitchFailure.NO_ANSWER),
+                "**Shared server** — the shared dex server switch failed (`no-answer`)",
+                id="failed",
+            ),
+        ],
+    )
+    def test_what_the_switch_did_is_on_the_report(self, inst, template, outcome, line):
+        assert line in self.sync_with(inst, template, outcome)
+
+    def test_nothing_done_is_no_line_and_nothing_filed(self, inst, template):
+        gh = FakeGh()
+        report = self.sync_with(inst, template, None, gh)
+        assert "Shared server" not in report
+        assert gh.calls == []
+
+    def test_a_success_files_nothing(self, inst, template):
+        gh = FakeGh()
+        self.sync_with(inst, template, Switch(SwitchResult.SWITCHED), gh)
+        assert gh.calls == []
+
+    def test_a_failure_is_filed_as_an_engine_issue(self, inst, template):
+        gh = FakeGh()
+        report = self.sync_with(
+            inst, template, Switch(SwitchResult.FAILED, SwitchFailure.NO_ANSWER), gh
+        )
+        failure = switch_issue(SwitchFailure.NO_ANSWER, error=None, engine_version=RUNNING)
+        (create,) = gh.of("create")
+        assert create[create.index("--title") + 1] == failure.title
+        assert create[create.index("--body") + 1] == failure.body(None)
+        assert "filed engine issue #7: the shared dex server switch failed (no-answer)" in report
+        (record,) = [
+            json.loads(line)
+            for line in (inst.root / "state" / "issue-reports.jsonl").read_text().splitlines()
+        ]
+        assert record["fingerprint"] == failure.fingerprint
+        assert record["date"] == TODAY.isoformat()
+
+    def test_a_second_identical_failure_files_nothing_more(self, inst, template):
+        gh = FakeGh()
+        failed = Switch(SwitchResult.FAILED, SwitchFailure.NO_ANSWER)
+        self.sync_with(inst, template, failed, gh)
+        self.sync_with(inst, template, failed, gh)
+        assert len(gh.of("create")) == 1
+
+    def test_the_owner_s_report_issues_gate_holds(self, inst, template):
+        (inst.root / "state").mkdir()
+        (inst.root / "state" / "config.json").write_text('{"report_issues": false}')
+        gh = FakeGh()
+        report = self.sync_with(
+            inst, template, Switch(SwitchResult.FAILED, SwitchFailure.JOB_MISSING), gh
+        )
+        assert gh.calls == []
+        assert "nothing filed upstream" in report
+
+    def test_a_config_that_will_not_read_files_nothing_and_the_sync_completes(self, inst, template):
+        (inst.root / "state").mkdir()
+        (inst.root / "state" / "config.json").write_text("{")
+        gh = FakeGh()
+        report = self.sync_with(
+            inst, template, Switch(SwitchResult.FAILED, SwitchFailure.NO_ANSWER), gh
+        )
+        assert gh.calls == []
+        assert "the shared dex server switch's failure was not filed" in report
+
+    def test_the_connection_line_reads_what_the_switch_left(
+        self, inst, template, tmp_path, monkeypatch
+    ):
+        # Claude Code is here and holds no dex, until the switch files the
+        # shared server's entry and its job: the report reads the after.
+        empty = tmp_path / "empty-bin"
+        empty.mkdir()
+        (empty / "claude").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (empty / "claude").chmod(0o755)
+        monkeypatch.setenv("PATH", str(empty))
+        monkeypatch.setattr(sys, "platform", "darwin")
+
+        def switched(root: Path) -> Switch:
+            (tmp_path / ".claude.json").write_text(
+                json.dumps({"mcpServers": {"dex": {"type": "http", "url": launchd.url()}}})
+            )
+            plist = launchd.plist_path()
+            plist.parent.mkdir(parents=True)
+            plist.write_bytes(launchd.render(root, [root], path="/usr/bin"))
+            return Switch(SwitchResult.SWITCHED)
+
+        channel, _ = make_channel("")
+        report, _ = run(
+            inst, channel, template, migrate=no_migrations, switch=switched, gh=FakeGh()
+        )
+        assert report is not None
+        assert "Claude Code now uses the shared dex server" in report
+        assert "Chat connection" not in report
+
+    def test_a_switch_that_crashes_still_completes_the_sync(
+        self, inst, template, tmp_path, monkeypatch
+    ):
+        # The real switch, on a connected Mac, with launchd raising what no
+        # step expects: the sync reports it, files it, and finishes.
+        connected(inst, tmp_path, monkeypatch)
+        gh = FakeGh()
+        switch = functools.partial(
+            switch_code,
+            platform="darwin",
+            claude=refuse_all,
+            launchctl=explode,
+            answer=refuse_all,
+            home=tmp_path / "job-home",
+            label="com.example.dex-test",
+            port=47999,
+            lock=tmp_path / "switch.lock",
+        )
+        channel, _ = make_channel("")
+        report, _ = run(inst, channel, template, migrate=no_migrations, switch=switch, gh=gh)
+        assert report is not None
+        assert "the shared dex server switch failed (`crashed`, RuntimeError)" in report
+        (create,) = gh.of("create")
+        body = create[create.index("--body") + 1]
+        assert body.splitlines()[-3:] == [
+            f"- engine: {RUNNING}",
+            "- reason: crashed",
+            "- error: RuntimeError",
+        ]
+        # Nothing from the machine: not the instance, not the home, not
+        # what the exception said.
+        for arg in create:
+            assert str(tmp_path) not in arg
+            assert "launchd fell over" not in arg
+
+
+def connected(inst: Instance, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make ``inst`` an instance whose own launcher Claude Code runs, on a Mac with Claude Code."""
+    (inst.root / "corpus").mkdir()
+    (inst.root / "state").mkdir()
+    shim = inst.root / "bin" / "dex"
+    shim.parent.mkdir()
+    shim.write_text("#!/bin/sh\n")
+    entry = {
+        "type": "stdio",
+        "command": str(shim),
+        "args": ["serve", "--instance", str(inst.root)],
+        "env": {},
+    }
+    (tmp_path / ".claude.json").write_text(json.dumps({"mcpServers": {"dex": entry}}))
+    bin_dir = tmp_path / "path-bin"
+    bin_dir.mkdir()
+    (bin_dir / "claude").write_text("#!/bin/sh\nexit 0\n")
+    (bin_dir / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+
+
+def explode(_args: object) -> NoReturn:
+    raise RuntimeError("launchd fell over")
+
+
+def refuse_all(*_args: object, **_kwargs: object) -> NoReturn:
+    raise AssertionError("the switch went past launchd")
 
 
 class TestMain:

@@ -55,7 +55,10 @@ the engine stays unaware of which ones exist.
     through `claude mcp` — on macOS the shared server's URL, written once
     its job is loaded and the server has answered, elsewhere the stdio
     command — every server launching through an anchor instance's shim so
-    no second version pin exists). Hands, not an agent — it never calls a
+    no second version pin exists; and the switch sync runs, which moves a
+    Mac whose Claude Code still runs the stdio launcher onto the shared
+    server the same way, never raises, and keeps a moved machine's job
+    loaded). Hands, not an agent — it never calls a
     model and never judges relevance; the calling model does the
     searching.
   - `migrations/` — numbered state migrations, run by sync before anything
@@ -243,11 +246,14 @@ the engine stays unaware of which ones exist.
 - **Engine/instance separation.** Instances hold content plus synced
   machinery; every machinery change happens here and reaches instances via
   `bin/dex sync` (pinned: `.dex-engine-pin` is one line, `<tag> <commit>`;
-  Mint cuts releases, sync bumps pins, runs migrations and lists the
-  directives the run then performs). A run loads its instructions before
-  it syncs, so a sync that writes or removes CLAUDE.md, the contract or a
-  skill closes its report with a line ending the run in progress, and the
-  next run carries on under the new instructions; the line lives only in
+  Mint cuts releases, sync bumps pins, runs migrations, lists the
+  directives the run then performs, and on a Mac whose Claude Code someone
+  connected moves it onto the shared dex server by itself, filing any
+  failure as an engine issue and leaving the working entry in place). A run
+  loads its instructions before it syncs, so a sync that writes or removes
+  CLAUDE.md, the contract or a skill closes its report with a line ending
+  the run in progress, and the next run carries on under the new
+  instructions; the line lives only in
   the sync-report surface, because the report is the one text from the
   new release a first run reads. The shim reads
   the pin beside itself, never from the working directory, and launches by

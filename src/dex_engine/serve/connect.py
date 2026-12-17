@@ -46,20 +46,34 @@ different instance list is how the served set changes, an ``add`` alone would
 fail every time but the first. Every write removes first, and the remove's own
 exit code is ignored: removing a name that is not there is an error to that
 CLI and the intended state to this one.
+
+Sync moves a Mac connected before the shared server existed, with nobody
+there to ask: where Claude Code's entry is the stdio launcher this command
+wrote, serving the instance syncing, :func:`switch_code` installs the job from
+that entry's own anchor and instances, waits for the answer, and only then
+rewrites the entry, so the machine keeps a dex that works whatever fails. It
+never raises: what it did comes back for the sync report and, when it failed,
+for the engine's issue filer, because nobody reads a scheduled sync's report.
 """
 
 import argparse
+import contextlib
+import fcntl
+import hashlib
 import itertools
 import json
 import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 from dex_engine.atomic import write_text
+from dex_engine.pipeline import issues
 
 from . import launchd
 from .roster import build_roster
@@ -67,6 +81,10 @@ from .roster import build_roster
 __all__ = [
     "CLIENTS",
     "SERVER",
+    "Claude",
+    "Switch",
+    "SwitchFailure",
+    "SwitchResult",
     "absence",
     "build_parser",
     "code_config_path",
@@ -77,6 +95,8 @@ __all__ = [
     "detect",
     "main",
     "server_entry",
+    "switch_code",
+    "switch_issue",
 ]
 
 # The name the entry is filed under, and the name the owner sees in the client.
@@ -99,9 +119,55 @@ class AnswerCheck(Protocol):
         ...
 
 
+class Claude(Protocol):
+    """Runs one ``claude mcp`` subcommand, raising ValueError when the CLI refuses it."""
+
+    def __call__(self, *args: str) -> object:
+        """Run ``claude mcp <args>``."""
+        ...
+
+
+class SwitchResult(StrEnum):
+    """What the switch at sync did, when it did anything."""
+
+    SWITCHED = "switched"
+    RELOADED = "reloaded"
+    FAILED = "failed"
+
+
+class SwitchFailure(StrEnum):
+    """Why the switch at sync failed: all its filed issue says about the machine."""
+
+    JOB_LOAD_FAILED = "job-load-failed"
+    NO_ANSWER = "no-answer"
+    ENTRY_REWRITE_FAILED = "entry-rewrite-failed"
+    JOB_MISSING = "job-missing"
+    ANCHOR_MISSING = "anchor-missing"
+    CRASHED = "crashed"
+
+
+@dataclass(frozen=True, slots=True)
+class Switch:
+    """What the switch at sync did.
+
+    ``reason`` is set exactly when it failed, and ``error``, the exception's
+    class name, only when it crashed.
+    """
+
+    result: SwitchResult
+    reason: SwitchFailure | None = None
+    error: str | None = None
+
+
 # Claude Code's user-scope config. Written by `claude mcp add -s user` and only
 # ever read here; CLAUDE_CONFIG_DIR relocates it, which is also the test seam.
 _CODE_CONFIG = ".claude.json"
+
+# Held while a sync switches, so two instances syncing at once cannot both do it.
+_SWITCH_LOCK = Path("Library/Caches/dex/shared-server-switch.lock")
+
+# The fixed words a switch failure's fingerprint is drawn from, beside its reason.
+_SWITCH_ISSUE = "shared-server-switch"
 
 
 def default_config_path() -> Path:
@@ -286,7 +352,7 @@ def connect_code(  # noqa: PLR0913 — the seams are the signature: label, port,
     except (OSError, ValueError) as e:
         undone = _put_back(previous, label=label, home=home, launchctl=launchctl)
         raise ValueError(f"the shared dex server did not start ({e}) — {undone}") from None
-    _file_code("--transport", "http", SERVER, address)
+    _file_code(*_http(address))
     return (
         f"Claude Code: {verb} the '{SERVER}' server in user scope — one shared server at "
         f"{address} for {_served(roots)}, started on demand by launchd through "
@@ -329,6 +395,11 @@ def _file_code(*add: str) -> None:
     """
     _claude("remove", "-s", "user", SERVER, check=False)
     _claude("add", "-s", "user", *add)
+
+
+def _http(address: str) -> tuple[str, ...]:
+    """What ``claude mcp add`` takes to file the shared server's entry."""
+    return ("--transport", "http", SERVER, address)
 
 
 def _path() -> str:
@@ -493,22 +564,32 @@ def _gap(root: Path, config: Path | None) -> str | None:
 
 
 def _entry_gap(root: Path, entry: object) -> str | None:
-    """The gap one dex entry leaves: a stdio entry names its launcher, an HTTP one its job."""
+    """The gap one dex entry leaves: a stdio entry names its launcher, an HTTP one its job.
+
+    An HTTP entry at any other URL is someone else's server, and says nothing.
+    """
     if isinstance(entry, dict) and entry.get("type") == "http":
-        return _shared_gap(root, entry)
+        return _shared_gap(root) if _is_shared(entry) else None
     if root.resolve() not in _served_roots(entry):
         return "unlisted"
     return None if _command(entry) else "broken"
 
 
-def _shared_gap(root: Path, entry: dict[str, object]) -> str | None:
-    """The gap for an HTTP entry, read from the launchd job that serves it.
+def _is_shared(entry: object, port: int = launchd.PORT) -> bool:
+    """Is this the shared server's own entry: HTTP, at this machine's port?"""
+    return (
+        isinstance(entry, dict)
+        and entry.get("type") == "http"
+        and entry.get("url") == launchd.url(port)
+    )
+
+
+def _shared_gap(root: Path) -> str | None:
+    """The gap for the shared server's entry, read from the launchd job that serves it.
 
     The entry names only a URL, so what it serves and what it launches live in
-    the job's plist. An entry at any other URL is someone else's server.
+    the job's plist.
     """
-    if entry.get("url") != launchd.url():
-        return None
     job = launchd.read_job()
     if job is None:
         # The served list went with the file, and nothing listens without it.
@@ -538,16 +619,306 @@ def _served_roots(entry: object) -> set[Path]:
     args = entry.get("args")
     if not isinstance(args, list):
         return set()
-    return _resolved(
+    return _resolved(_instance_flags(args))
+
+
+def _instance_flags(args: Sequence[object]) -> list[str]:
+    """The value of every ``--instance`` flag in a launcher's arguments, in order."""
+    return [
         value
         for flag, value in itertools.pairwise(args)
         if flag == "--instance" and isinstance(value, str)
-    )
+    ]
 
 
 def _resolved(paths: Iterable[str | Path]) -> set[Path]:
     """Each path resolved, so one directory spelled two ways is one root."""
     return {Path(path).resolve() for path in paths}
+
+
+# ---------------------------------------------------------------------------
+# The switch at sync: a Mac connected before the shared server moves to it
+# ---------------------------------------------------------------------------
+
+
+class _Connected(NamedTuple):
+    """A stdio entry the switch may move: the job it becomes, and the entry as read."""
+
+    anchor: Path
+    roots: list[Path]
+    command: str
+    args: list[str]
+    env: dict[str, str]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Machine:
+    """What one switch acts through: Claude Code's CLI, launchd, the answer, the job's home."""
+
+    claude: Claude
+    launchctl: launchd.Launchctl
+    answer: AnswerCheck
+    home: Path | None
+    label: str
+    port: int
+
+
+def switch_code(  # noqa: PLR0913 — the seams are the signature: platform, CLI, launchd, answer, job, lock
+    root: Path,
+    *,
+    platform: str | None = None,
+    claude: Claude = _claude,
+    launchctl: launchd.Launchctl = launchd.run_launchctl,
+    answer: AnswerCheck = launchd.await_answer,
+    home: Path | None = None,
+    label: str = launchd.LABEL,
+    port: int = launchd.PORT,
+    lock: Path | None = None,
+) -> Switch | None:
+    """Move this machine's Claude Code onto the shared server, or keep it there.
+
+    Acts only on macOS with Claude Code installed, and only on an entry that
+    is the switch's own: the stdio launcher connect writes, run through an
+    instance's ``bin/dex`` and serving the instance at ``root``, which it
+    moves; or, once moved, the shared server's URL, whose job it keeps
+    loaded. Anything else is someone else's, and left alone unremarked.
+
+    Args:
+        root: The instance syncing.
+        platform: The ``sys.platform`` to act as; ``None`` reads the real one.
+        claude: Runs ``claude mcp``.
+        launchctl: Runs ``launchctl``.
+        answer: Waits for the shared server to answer.
+        home: The home the job's plist, its log and the lock go under;
+            ``None`` is the real one.
+        label: The launchd job's label.
+        port: The loopback port the shared server answers on.
+        lock: The file the switch locks; ``None`` is the one under ``home``.
+
+    Returns:
+        What it did, or ``None`` when it had nothing to do, or another sync
+        was already doing it.
+    """
+    machine = _Machine(
+        claude=claude, launchctl=launchctl, answer=answer, home=home, label=label, port=port
+    )
+    try:
+        return _switch(
+            root,
+            platform=sys.platform if platform is None else platform,
+            machine=machine,
+            lock=lock if lock is not None else _home(home) / _SWITCH_LOCK,
+        )
+    except Exception as e:  # noqa: BLE001 — the switch's broad catch, beside the pipeline's in run.py
+        # A sync that raised here would leave its instance on the old release
+        # with nobody watching, so whatever the switch hits becomes a failure
+        # the sync reports and files, and the sync completes.
+        return Switch(SwitchResult.FAILED, SwitchFailure.CRASHED, type(e).__name__)
+
+
+def _switch(root: Path, *, platform: str, machine: _Machine, lock: Path) -> Switch | None:
+    """Pick the switch's work from Claude Code's entry, and do it under the lock."""
+    if platform != "darwin" or absence("code") is not None:
+        return None
+    entry = _entry(code_config_path())
+    if _is_shared(entry, machine.port):
+        return _locked(lock, lambda: _keep(machine))
+    if _connected(entry, root) is None:
+        return None
+    return _locked(lock, lambda: _move_if_connected(root, machine))
+
+
+def _move_if_connected(root: Path, machine: _Machine) -> Switch | None:
+    """Move the entry as it reads now: another instance's sync may just have moved it."""
+    connected = _connected(_entry(code_config_path()), root)
+    return None if connected is None else _move(connected, machine)
+
+
+def _home(home: Path | None) -> Path:
+    return Path.home() if home is None else home
+
+
+def _locked(path: Path, work: Callable[[], Switch | None]) -> Switch | None:
+    """Do ``work`` holding the switch's lock; while another sync holds it, nothing."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        return work()
+
+
+def _connected(entry: object, root: Path) -> _Connected | None:
+    """The stdio entry connect wrote, serving ``root``, as the job it becomes; else ``None``.
+
+    Its launcher must be an instance's own ``bin/dex`` and every root it
+    serves an instance, checked as connect checks them: an entry the shared
+    server could not serve either is not one this moves.
+    """
+    launcher = _launcher(entry)
+    if launcher is None:
+        return None
+    command, args, env = launcher
+    shim = Path(command)
+    if not shim.is_absolute() or shim != _shim(shim.parent.parent):
+        return None
+    try:
+        anchor = _anchor_root(shim.parent.parent)
+        roots = _instance_roots([Path(value) for value in _instance_flags(args)])
+    except ValueError:
+        return None
+    if root.resolve() not in roots:
+        return None
+    return _Connected(anchor, roots, command, args, env)
+
+
+def _launcher(entry: object) -> tuple[str, list[str], dict[str, str]] | None:
+    """A stdio entry's command, arguments and environment, or ``None`` for any other shape.
+
+    Claude Code files a stdio entry with an explicit type and an empty
+    environment; an entry with neither is read as one too, as Claude Code
+    reads it.
+    """
+    if not isinstance(entry, dict) or entry.get("type", "stdio") != "stdio":
+        return None
+    command, args, env = entry.get("command"), entry.get("args", []), entry.get("env", {})
+    if not isinstance(command, str) or not _strings(args) or not _string_map(env):
+        return None
+    return command, list(args), dict(env)
+
+
+def _strings(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _string_map(value: object) -> bool:
+    return isinstance(value, Mapping) and all(
+        isinstance(key, str) and isinstance(item, str) for key, item in value.items()
+    )
+
+
+def _move(connected: _Connected, machine: _Machine) -> Switch:
+    """Install the job, wait for its answer, and only then rewrite Claude Code's entry.
+
+    Each step that fails takes the job away again and names itself; the
+    stdio entry stands throughout, the rewrite putting it back itself.
+    """
+    address = launchd.url(machine.port)
+    steps: tuple[tuple[SwitchFailure, Callable[[], object]], ...] = (
+        (
+            SwitchFailure.JOB_LOAD_FAILED,
+            lambda: launchd.install(
+                connected.anchor,
+                connected.roots,
+                path=_path(),
+                label=machine.label,
+                port=machine.port,
+                home=machine.home,
+                launchctl=machine.launchctl,
+            ),
+        ),
+        (SwitchFailure.NO_ANSWER, lambda: machine.answer(address, home=machine.home)),
+        (SwitchFailure.ENTRY_REWRITE_FAILED, lambda: _rewrite(connected, address, machine.claude)),
+    )
+    for reason, step in steps:
+        try:
+            step()
+        except (OSError, ValueError):
+            return _abandon(reason, machine)
+    return Switch(SwitchResult.SWITCHED)
+
+
+def _rewrite(connected: _Connected, address: str, claude: Claude) -> None:
+    """Replace the stdio entry with the shared server's, or leave the stdio entry standing.
+
+    Unlike connect's clearing remove, this one must succeed: the entry was
+    just read, so a refusal is a failure. Once it is gone, an add that fails
+    puts the stdio entry back as it was read, since a machine must never be
+    left with no dex at all.
+
+    Raises:
+        ValueError: The CLI refused the remove or the add.
+    """
+    claude("remove", "-s", "user", SERVER)
+    try:
+        claude("add", "-s", "user", *_http(address))
+    except ValueError:
+        env = [flag for key, value in connected.env.items() for flag in ("-e", f"{key}={value}")]
+        claude("add", "-s", "user", SERVER, *env, "--", connected.command, *connected.args)
+        raise
+
+
+def _abandon(reason: SwitchFailure, machine: _Machine) -> Switch:
+    """Take the half-made job away again, and say why the switch stopped.
+
+    A job that will not go is left for the next sync's install to replace:
+    the reason that stopped this one is the failure worth filing.
+    """
+    with contextlib.suppress(OSError):
+        launchd.uninstall(label=machine.label, home=machine.home, launchctl=machine.launchctl)
+    return Switch(SwitchResult.FAILED, reason)
+
+
+def _keep(machine: _Machine) -> Switch | None:
+    """Keep a switched machine's job loaded; never take it away.
+
+    A job whose plist or anchor is gone cannot be repaired unattended, so it
+    is reported and the entry is left as it is.
+    """
+    job = launchd.read_job(label=machine.label, home=machine.home)
+    if job is None:
+        return Switch(SwitchResult.FAILED, SwitchFailure.JOB_MISSING)
+    if not _shim(job.anchor).is_file():
+        return Switch(SwitchResult.FAILED, SwitchFailure.ANCHOR_MISSING)
+    if launchd.loaded(label=machine.label, launchctl=machine.launchctl):
+        return None
+    try:
+        launchd.load(label=machine.label, home=machine.home, launchctl=machine.launchctl)
+    except (OSError, ValueError):
+        return Switch(SwitchResult.FAILED, SwitchFailure.JOB_LOAD_FAILED)
+    return Switch(SwitchResult.RELOADED)
+
+
+def switch_issue(
+    reason: SwitchFailure, *, error: str | None, engine_version: str
+) -> issues.Filable:
+    """The engine issue a failed switch files: the reason, and nothing from the machine.
+
+    Every field is a fixed word, the engine's version or an exception's
+    class name, so no path, CLI output or other text from the owner's
+    machine has a way onto the public tracker.
+
+    Args:
+        reason: Why the switch failed.
+        error: The exception's class name, when it crashed.
+        engine_version: The running engine's version.
+    """
+    key = f"{_SWITCH_ISSUE}|{reason}"
+    fp = hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]  # noqa: S324 — dedup key, not a security context
+
+    def body(regression_of: int | None) -> str:
+        lines = [
+            "Automated report from a dex sync: moving this machine's Claude Code to the",
+            "shared dex server failed. Fixed fields only — nothing from the machine is sent.",
+            "",
+        ]
+        if regression_of is not None:
+            lines += [
+                f"Recurrence of #{regression_of} on a newer engine — possible regression.",
+                "",
+            ]
+        lines += [f"- engine: {engine_version}", f"- reason: {reason}"]
+        if error is not None:
+            lines.append(f"- error: {error}")
+        return "\n".join(lines)
+
+    return issues.Filable(
+        fingerprint=fp,
+        title=f"[auto] sync: the shared dex server switch failed: {reason} fp-{fp}",
+        summary=f"the shared dex server switch failed ({reason})",
+        body=body,
+    )
 
 
 def _instance_roots(paths: Sequence[Path]) -> list[Path]:
