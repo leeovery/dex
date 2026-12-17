@@ -85,7 +85,13 @@ class Activity:
         self._open = 0
         self._since = clock()
 
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+    # Kept out of mutmut's reach: uvicorn tells an app from an app factory by
+    # calling it with no arguments, and mutmut's trampoline takes any
+    # arguments, so under it this layer reads as a factory and every served
+    # test fails before a single mutant runs.
+    async def __call__(
+        self, scope: Scope, receive: Receive, send: Send
+    ) -> None:  # pragma: no mutate block
         """Pass the call to the app, counting it while it lasts when it is an HTTP request."""
         if scope["type"] != "http":
             await self._app(scope, receive, send)
