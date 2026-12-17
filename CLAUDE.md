@@ -159,18 +159,23 @@ the engine stays unaware of which ones exist.
   capture), `shortcut.md` (build the phone shortcut), `capture.md` (the
   capture protocol any client implements), and `connect.md` (fetched raw the
   same way: wire this machine's instances into the desktop app's chat).
-- `design/` — one markdown file per fleshed-out design, written when a
-  backlog idea has been discussed into a shape worth building. **A design
-  file is a locked snapshot, not a living document.** It records what was
+- `.ledger/` — the design record, kept with Ledger and encrypted in git
+  (see The design record, below). New design work happens here, never in a
+  new `design/` or `backlog/` file.
+- `design/` — the designs written before the record, one markdown file
+  each. Once work reaches a design's area, the design moves to
+  `.ledger/specs/built/`. **A design file is a locked snapshot, not a
+  living document.** It records what was
   decided and why, at the moment it was decided; it is not a claim about
   how the system works today. The code moves on, and so do the owner's
   views. Read one to understand why something is the way it is — never as
   the authority on what is currently true. That authority is the code, this
   file, and the docs. Updating a shipped design is allowed but unusual, and
   never the default reflex.
-- `backlog/` — one file per idea not yet in hand (features and bug fixes
-  alike), indexed in `backlog/index.md`, which also states the convention.
-  An idea graduates by getting its `design/<name>.md`.
+- `backlog/` — the ideas filed before the record, one file each, indexed in
+  `backlog/index.md`. When one is picked up, it moves into the record and its
+  file and index line are deleted; a new idea goes into the record as an
+  open question, never into a new file here.
 - `field-notes.md` — hard-earned, device-verified facts about the platforms
   dex builds on (Shortcuts, GitHub tokens, scheduled-task hosts, cowork).
   Agent-facing, never owner-facing. Check it before building on any of
@@ -399,13 +404,12 @@ that as two executors. Neither weakens an ordinary run.
 
 ## When you change things (anti-drift rules)
 
-- **Designs graduate out of the backlog, one file each.** The path is:
-  `backlog/<name>.md` holds an idea until it is picked up → the idea is
-  discussed properly with the owner → the result of that conversation
-  becomes its own `design/<name>.md`, and the backlog file and its index
-  line are deleted. That is the convention; a new design belongs in a new
-  file, never folded into an existing one because the existing one is
-  recent. The backlog is neither a design surface nor a work log.
+- **Design happens in the record.** An idea is discussed properly with the
+  owner, and what settles is recorded through `ledger add`: decisions,
+  findings and open questions, with a spec in `.ledger/specs/` where the
+  build needs one. A backlog idea picked up moves into the record, and its
+  file and index line are deleted. The backlog is neither a design surface
+  nor a work log.
 - **A shipped design describes its moment, not the present.**
   `design/ingestion-pipeline.md` is the largest and most recent, and it is
   still a snapshot: it is why the pipeline is shaped as it is, not proof
@@ -420,8 +424,8 @@ that as two executors. Neither weakens an ordinary run.
   ("§14", "phase-3 review", "per the design"). When a constraint from the
   design matters at a call site, inline it in full, self-contained — the
   design doc never ships to instances, so a pointer to it is broken on
-  arrival, and even in-repo it rots. This file and the backlog are the only
-  places that may name the design doc.
+  arrival, and even in-repo it rots. This file, the backlog and the record
+  are the only places that may name a design doc.
 - **Commands** (add / rename / change behavior): update the `pyproject.toml`
   entry points, the `instance/dex` usage line, the README command table, and
   `KNOWN_VERBS` in `pipeline/observed.py` together — a test pins that tuple
@@ -474,10 +478,8 @@ that as two executors. Neither weakens an ordinary run.
   alarm becomes background noise.
 - **Adding a dependency**: re-lock in the same commit (`uv lock`) — CI syncs
   with `--locked` and the release gate does too, so a stale lock fails both.
-- **Decisions**: record in the design file the work belongs to — its own
-  `design/<name>.md` for work that graduated from the backlog. The backlog
-  takes what has not been picked up yet: one file per idea, indexed in
-  `backlog/index.md`. Design files are dated snapshots; this file and the
+- **Decisions**: record in the design record with `ledger add`, the day
+  they settle. Design files and specs are dated snapshots; this file and the
   docs are the present tense, and describe what IS, not what was.
 - **README**: its under-the-hood section mirrors the structure and design
   above — keep it true whenever any of this changes.

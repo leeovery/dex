@@ -12,7 +12,7 @@ they need a clone-first run mode and a stored per-instance PAT; not
 built, not needed yet.
 
 Since written, the better candidate has been designed:
-`design/thin-query-surface.md` — a read surface for clients with no
+`.ledger/specs/built/thin-query-surface.md` — a read surface for clients with no
 filesystem, which is exactly what this owner is. Its v1 is local stdio and
 does not reach them; this entry is now effectively the constituency for
 that design's v2 (remote HTTP, GitHub OAuth, contents-API reads). The

@@ -16,7 +16,7 @@ the owner), and how the capture keeps provenance when it arrives from a
 session with no dex context. Whatever the shape, it must not make every
 unrelated session pay a context tax for dex's benefit.
 
-The carrier is now built, not just designed: `design/thin-query-surface.md`'s
+The carrier is now built, not just designed: `.ledger/specs/built/thin-query-surface.md`'s
 local MCP server, filed at user scope by `bin/dex connect --client code`
 (§11). Every Claude Code session on the machine can reach the owner's dexes,
 and it costs an unrelated session no standing context — nothing is read until

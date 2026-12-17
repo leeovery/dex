@@ -1,20 +1,13 @@
 # dex — backlog
 
-Every idea not yet in hand lives here: features and bug fixes alike, one
-file per idea. This index is a bare list, one line per idea; the substance
-lives only in the idea's own file, never here.
+The ideas filed before the design record (`.ledger/`) took over, one file
+per idea. This index is a bare list, one line per idea; the substance lives
+only in the idea's own file, never here. Nothing new is added: a new idea
+goes into the record as an open question.
 
-The convention:
-
-- One markdown file per idea, kebab-case filename, added to this list when
-  the file is created.
-- The file opens with `# <name>` and a first paragraph that says what the
-  idea is; the rest is whatever the idea has earned so far (facts, options
-  mapped, constraints, when to pick it up).
-- An idea graduates by being designed: write `design/<name>.md` (a
-  fleshed-out design, kept for reference after it ships), then delete the
-  backlog file and its line here. Nothing is ever "done" in the backlog.
-- Dropping an idea is the same motion without the design: delete the file
+- An idea picked up moves into the record, as findings, questions and
+  decisions, and its file and its line here are deleted.
+- Dropping an idea is the same motion without the record: delete the file
   and the line, and say why in the commit message.
 
 ## Ideas
@@ -46,7 +39,6 @@ The convention:
 - [PDF figures are never extracted](pdf-figures-never-extracted.md) — anydoc converts PDF straight to markdown, so every embedded figure is lost before any cap applies
 - [Format-aware asset cap](format-aware-asset-cap.md) — PPTX slides are the artefact and deserve the pooled bound; DOCX decoration keeps the tight one
 - [Media URL re-derivation](media-url-rederivation.md) — a site redesign moves its `og:image`; the engine retries the dead URL five times and never re-reads the page that has the live one
-- [One shared serve daemon](shared-serve-daemon.md) — every session spawns its own `dex serve`; 26 process pairs and ~780 MB for four instances and one stateless answer
 
 Hard-earned platform facts several of these ideas lean on (shortcut
 mechanics, scheduled-task hosts, cowork limits) live in the repo root's

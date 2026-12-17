@@ -18,6 +18,6 @@ correction is itself a capture: a note landing in the inbox, picked up by the
 next run, applied through the existing verbs by the session that already has
 judgment loaded.
 
-Related: `design/thin-query-surface.md` solved the same problem for reads
+Related: `.ledger/specs/built/thin-query-surface.md` solved the same problem for reads
 (and captures) with a thin MCP server; its `capture` tool is the likely
 carrier for corrections too.
