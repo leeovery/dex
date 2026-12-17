@@ -116,80 +116,174 @@ class TestRender:
         assert launchd.render(anchor, roots, path="/usr/bin").startswith(b"<?xml")
 
 
+def install(
+    tmp_path: Path,
+    launchctl: FakeLaunchctl,
+    *,
+    roots: list[Path] | None = None,
+    slept: list[float] | None = None,
+) -> None:
+    """Install the throwaway job under ``tmp_path``, serving ``roots`` (default: both)."""
+    anchor, both = instances(tmp_path)
+    launchd.install(
+        anchor,
+        both if roots is None else roots,
+        path="/usr/bin",
+        label=JOB,
+        port=JOB_PORT,
+        home=tmp_path,
+        launchctl=launchctl,
+        sleep=(slept if slept is not None else []).append,
+    )
+
+
+def plist(tmp_path: Path) -> Path:
+    return launchd.plist_path(JOB, tmp_path)
+
+
 class TestInstall:
-    def test_it_writes_the_plist_then_reloads_the_job(self, tmp_path, log):
+    def test_it_writes_the_plist_then_loads_the_job(self, tmp_path, log):
+        launchctl = FakeLaunchctl(log)
+        install(tmp_path, launchctl)
         anchor, roots = instances(tmp_path)
-        launchd.install(
-            anchor,
-            roots,
-            path="/usr/bin",
-            label=JOB,
-            port=JOB_PORT,
-            home=tmp_path,
-            launchctl=FakeLaunchctl(log),
-        )
-        plist = launchd.plist_path(JOB, tmp_path)
-        assert plist.read_bytes() == launchd.render(
+        assert plist(tmp_path).read_bytes() == launchd.render(
             anchor, roots, path="/usr/bin", label=JOB, port=JOB_PORT, home=tmp_path
         )
         assert calls(log) == [
             f"launchctl bootout {SERVICE}",
-            f"launchctl bootstrap gui/{UID} {plist}",
+            f"launchctl print {SERVICE}",
+            f"launchctl bootstrap gui/{UID} {plist(tmp_path)}",
         ]
+        assert launchctl.loaded
 
     def test_the_log_has_a_folder_to_go_in(self, tmp_path, log):
-        anchor, roots = instances(tmp_path)
-        launchd.install(
-            anchor, roots, path="/usr/bin", label=JOB, home=tmp_path, launchctl=FakeLaunchctl(log)
-        )
+        install(tmp_path, FakeLaunchctl(log))
         assert launchd.log_path(tmp_path).parent.is_dir()
 
-    def test_a_job_already_loaded_is_unloaded_first(self, tmp_path, log):
-        anchor, roots = instances(tmp_path)
-        loaded = FakeLaunchctl(log, loaded=True)
-        launchd.install(anchor, roots, path="/usr/bin", label=JOB, home=tmp_path, launchctl=loaded)
-        assert calls(log)[0] == f"launchctl bootout {SERVICE}"
+    def test_a_running_server_is_waited_out_before_the_load(self, tmp_path, log):
+        # bootout returns once it has signalled the server, and launchd
+        # refuses to load the label again until the server has exited.
+        launchctl = FakeLaunchctl(log, loaded=True, lingers=3)
+        slept: list[float] = []
+        install(tmp_path, launchctl, slept=slept)
+        assert calls(log) == [
+            f"launchctl bootout {SERVICE}",
+            *[f"launchctl print {SERVICE}"] * 4,
+            f"launchctl bootstrap gui/{UID} {plist(tmp_path)}",
+        ]
+        assert slept == [0.1, 0.1, 0.1]
+        assert launchctl.loaded
+
+    def test_a_server_that_never_exits_is_waited_for_ten_seconds(self, tmp_path, log):
+        launchctl = FakeLaunchctl(log, loaded=True, lingers=10_000)
+        slept: list[float] = []
+        with pytest.raises(ValueError, match="still held"):
+            install(tmp_path, launchctl, slept=slept)
+        assert sum(slept) == pytest.approx(10.0)
+        assert not any("bootstrap" in line for line in calls(log))
+
+    def test_the_same_job_already_loaded_is_left_running(self, tmp_path, log):
+        launchctl = FakeLaunchctl(log)
+        install(tmp_path, launchctl)
+        before = calls(log)
+        install(tmp_path, launchctl)
+        assert calls(log)[len(before) :] == [f"launchctl print {SERVICE}"]
+
+    def test_the_same_plist_not_loaded_is_loaded(self, tmp_path, log):
+        install(tmp_path, FakeLaunchctl(log))
+        launchctl = FakeLaunchctl(log)
+        install(tmp_path, launchctl)
+        assert launchctl.loaded
+
+    def test_a_changed_job_replaces_the_loaded_one(self, tmp_path, log):
+        launchctl = FakeLaunchctl(log)
+        anchor, _ = instances(tmp_path)
+        install(tmp_path, launchctl)
+        before = calls(log)
+        install(tmp_path, launchctl, roots=[anchor])
+        assert calls(log)[len(before) :] == [
+            f"launchctl bootout {SERVICE}",
+            f"launchctl print {SERVICE}",
+            f"launchctl bootstrap gui/{UID} {plist(tmp_path)}",
+        ]
+        assert launchd.read_job(label=JOB, home=tmp_path) == launchd.Served(anchor, (anchor,))
 
     def test_a_refused_load_says_what_launchd_said(self, tmp_path, log):
-        anchor, roots = instances(tmp_path)
-        refusing = FakeLaunchctl(log, {"bootstrap": "Bootstrap failed: 5: Input/output error"})
         with pytest.raises(ValueError, match="Bootstrap failed: 5: Input/output error"):
-            launchd.install(
-                anchor, roots, path="/usr/bin", label=JOB, home=tmp_path, launchctl=refusing
-            )
+            install(tmp_path, FakeLaunchctl(log, refusals=1))
 
     def test_a_silent_refusal_still_says_how_it_ended(self, tmp_path, log):
-        anchor, roots = instances(tmp_path)
-        refusing = FakeLaunchctl(log, {"bootstrap": ""})
         with pytest.raises(ValueError, match="exit 1"):
-            launchd.install(
-                anchor, roots, path="/usr/bin", label=JOB, home=tmp_path, launchctl=refusing
-            )
+            install(tmp_path, FakeLaunchctl(log, refusals=1, refusal=""))
+
+
+class TestSaved:
+    def test_no_plist_is_none(self, tmp_path):
+        assert launchd.saved(JOB, tmp_path) is None
+
+    def test_the_plist_s_bytes(self, tmp_path, log):
+        install(tmp_path, FakeLaunchctl(log))
+        assert launchd.saved(JOB, tmp_path) == plist(tmp_path).read_bytes()
+
+
+class TestRestore:
+    def test_a_failed_reinstall_is_put_back(self, tmp_path, log):
+        launchctl = FakeLaunchctl(log)
+        anchor, _ = instances(tmp_path)
+        install(tmp_path, launchctl)
+        previous = launchd.saved(JOB, tmp_path)
+        launchctl.refusals = 1
+        with pytest.raises(ValueError, match="Input/output error"):
+            install(tmp_path, launchctl, roots=[anchor])
+        launchd.restore(previous, label=JOB, home=tmp_path, launchctl=launchctl, sleep=[].append)
+        assert plist(tmp_path).read_bytes() == previous
+        assert launchctl.loaded
+        assert calls(log)[-1] == f"launchctl bootstrap gui/{UID} {plist(tmp_path)}"
+
+    def test_a_running_server_is_waited_out_before_the_reload(self, tmp_path, log):
+        install(tmp_path, FakeLaunchctl(log))
+        previous = launchd.saved(JOB, tmp_path)
+        launchctl = FakeLaunchctl(log, loaded=True, lingers=2)
+        slept: list[float] = []
+        launchd.restore(previous, label=JOB, home=tmp_path, launchctl=launchctl, sleep=slept.append)
+        assert slept == [0.1, 0.1]
+        assert launchctl.loaded
+
+    def test_nothing_before_is_nothing_after(self, tmp_path, log):
+        launchctl = FakeLaunchctl(log)
+        install(tmp_path, launchctl)
+        launchd.restore(None, label=JOB, home=tmp_path, launchctl=launchctl, sleep=[].append)
+        assert not plist(tmp_path).exists()
+        assert not launchctl.loaded
 
 
 class TestUninstall:
     def test_it_unloads_and_deletes_the_plist(self, tmp_path, log):
-        anchor, roots = instances(tmp_path)
-        launchd.install(
-            anchor, roots, path="/usr/bin", label=JOB, home=tmp_path, launchctl=FakeLaunchctl(log)
-        )
-        launchd.uninstall(label=JOB, home=tmp_path, launchctl=FakeLaunchctl(log))
-        assert not launchd.plist_path(JOB, tmp_path).exists()
-        assert calls(log)[-1] == f"launchctl bootout {SERVICE}"
+        launchctl = FakeLaunchctl(log)
+        install(tmp_path, launchctl)
+        launchd.uninstall(label=JOB, home=tmp_path, launchctl=launchctl, sleep=[].append)
+        assert not plist(tmp_path).exists()
+        assert not launchctl.loaded
+
+    def test_it_waits_for_a_running_server_to_go(self, tmp_path, log):
+        launchctl = FakeLaunchctl(log, loaded=True, lingers=2)
+        slept: list[float] = []
+        launchd.uninstall(label=JOB, home=tmp_path, launchctl=launchctl, sleep=slept.append)
+        assert slept == [0.1, 0.1]
+        assert not launchctl.loaded
 
     def test_nothing_installed_is_already_uninstalled(self, tmp_path, log):
         launchd.uninstall(label=JOB, home=tmp_path, launchctl=FakeLaunchctl(log))
-        assert calls(log) == [f"launchctl bootout {SERVICE}"]
+        assert calls(log) == [f"launchctl bootout {SERVICE}", f"launchctl print {SERVICE}"]
 
 
 class TestLoaded:
     def test_a_job_launchd_prints_is_loaded(self, log):
-        assert launchd.loaded(label=JOB, launchctl=FakeLaunchctl(log))
+        assert launchd.loaded(label=JOB, launchctl=FakeLaunchctl(log, loaded=True))
         assert calls(log) == [f"launchctl print {SERVICE}"]
 
     def test_a_job_launchd_cannot_print_is_not(self, log):
-        missing = FakeLaunchctl(log, {"print": "Could not find service"})
-        assert not launchd.loaded(label=JOB, launchctl=missing)
+        assert not launchd.loaded(label=JOB, launchctl=FakeLaunchctl(log))
 
 
 class TestReadJob:
@@ -381,6 +475,44 @@ class TestAwaitAnswer:
             with pytest.raises(ValueError, match="not as the dex server"):
                 launchd.await_answer(f"http://127.0.0.1:{port}/mcp")
             thread.join()
+
+    def test_a_proxy_in_the_environment_is_not_used(self, answering, monkeypatch):
+        dead = f"http://127.0.0.1:{closed_port()}"
+        for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+            monkeypatch.setenv(name, dead)
+        for name in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        server = serve(answering, 200, DEX_ANSWER)
+        launchd.await_answer(server.url)
+        assert len(server.requests) == 1
+
+    def test_a_connection_dropped_before_any_answer_is_tried_again(self):
+        # A server that accepts and then dies without a status line is a
+        # server not up yet, not one that answered as something else.
+        clock = Clock()
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(5)
+            port = listener.getsockname()[1]
+            dropped: list[int] = []
+
+            def drop() -> None:
+                for _ in range(4):
+                    conn, _ = listener.accept()
+                    conn.recv(65536)
+                    conn.close()
+                    dropped.append(1)
+
+            thread = threading.Thread(target=drop, daemon=True)
+            thread.start()
+            with pytest.raises(ValueError, match="no answer") as refused:
+                launchd.await_answer(
+                    f"http://127.0.0.1:{port}/mcp", timeout=2, clock=clock, sleep=clock.sleep
+                )
+            thread.join()
+        assert len(dropped) == 4
+        assert str(launchd.log_path()) in str(refused.value)
 
     def test_a_success_that_is_not_200_is_refused(self, answering):
         server = serve(answering, 202, DEX_ANSWER)

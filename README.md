@@ -426,9 +426,12 @@ than replacing). On macOS it is the shared server's URL,
 `bin/dex serve --launchd` on the first connection, with the installing
 shell's PATH, so the machine runs one server for every session rather than
 one each. The entry is written only once that server has answered an MCP
-`initialize`; a job that will not load or answer is removed and Claude Code
-left as it was. Elsewhere Claude Code's entry is the stdio command, carrying
-no PATH, since a session already has a real one. A client that is not
+`initialize`; a job that will not load or answer is replaced by the one the
+machine had before (none, on a first connect) and Claude Code is not
+written. Unloading waits for a running server to exit, since launchd will not
+load the label again until it has, and a re-run that would write the same job
+leaves the running server alone. Elsewhere Claude Code's entry is the stdio
+command, carrying no PATH, since a session already has a real one. A client that is not
 installed is skipped, never guessed at, and a run that reached none of them
 fails rather than reporting success. Sync reads the same configs — and, for
 the shared server, the job's plist, which holds what it serves and what it

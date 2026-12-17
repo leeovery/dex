@@ -53,7 +53,9 @@ __all__ = [
     "plist_path",
     "read_job",
     "render",
+    "restore",
     "run_launchctl",
+    "saved",
     "uninstall",
     "url",
 ]
@@ -76,6 +78,9 @@ _LOG = Path("Library/Logs/dex-serve.log")
 # The name the dex server gives itself in its initialize answer.
 _SERVER_NAME = "dex"
 _RETRY_EVERY = 0.5
+_UNLOAD_POLL = 0.1
+_UNLOAD_WAIT = 10.0
+_UNLOAD_POLLS = int(_UNLOAD_WAIT / _UNLOAD_POLL)
 
 # Runs ``launchctl`` with these arguments and returns how it ended.
 Launchctl = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
@@ -149,7 +154,7 @@ def render(  # noqa: PLR0913 — the job is its parameters: anchor, roots, PATH,
     return plistlib.dumps(job)
 
 
-def install(  # noqa: PLR0913 — the seams are the signature: label, port, home, launchctl
+def install(  # noqa: PLR0913 — the seams are the signature: label, port, home, launchctl, sleep
     anchor: Path,
     roots: Sequence[Path],
     *,
@@ -158,32 +163,71 @@ def install(  # noqa: PLR0913 — the seams are the signature: label, port, home
     port: int = PORT,
     home: Path | None = None,
     launchctl: Launchctl = run_launchctl,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> None:
     """Write the job's plist and load it, replacing any copy already loaded.
 
+    A job already loaded from exactly this plist is left running: reloading
+    it would only restart a server that is answering sessions now. Take
+    :func:`saved` first to be able to :func:`restore` what was there if this
+    fails, or if the server it loads does not answer.
+
     Raises:
-        ValueError: launchd refused to load it; its own words are the detail.
+        ValueError: launchd would not unload the old job or load the new one;
+            its own words are the detail.
         OSError: The plist or the log's folder could not be written.
     """
+    job = render(anchor, roots, path=path, label=label, port=port, home=home)
+    if saved(label, home) == job and loaded(label=label, launchctl=launchctl):
+        return
     plist = plist_path(label, home)
     plist.parent.mkdir(parents=True, exist_ok=True)
     # launchd opens the log itself and creates no folder to put it in.
     log_path(home).parent.mkdir(parents=True, exist_ok=True)
-    write_bytes(plist, render(anchor, roots, path=path, label=label, port=port, home=home))
-    # Not loaded is the state wanted before the load, so this one's failure
-    # is the usual case on a first install, not an error.
-    launchctl(["bootout", _service(label)])
-    done = launchctl(["bootstrap", _domain(), str(plist)])
-    if done.returncode != 0:
-        detail = (done.stderr or done.stdout).strip() or f"exit {done.returncode}"
-        raise ValueError(f"launchd would not load {plist}: {detail}")
+    write_bytes(plist, job)
+    _load(plist, label, launchctl, sleep)
+
+
+def saved(label: str = LABEL, home: Path | None = None) -> bytes | None:
+    """The job's plist as it stands, or ``None`` when there is none."""
+    try:
+        return plist_path(label, home).read_bytes()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def restore(
+    previous: bytes | None,
+    *,
+    label: str = LABEL,
+    home: Path | None = None,
+    launchctl: Launchctl = run_launchctl,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Put back the job :func:`saved` read, loaded; with none, leave no job at all.
+
+    Raises:
+        ValueError: launchd would not unload the job there now or load the
+            one put back.
+        OSError: The plist could not be written.
+    """
+    if previous is None:
+        uninstall(label=label, home=home, launchctl=launchctl, sleep=sleep)
+        return
+    plist = plist_path(label, home)
+    write_bytes(plist, previous)
+    _load(plist, label, launchctl, sleep)
 
 
 def uninstall(
-    *, label: str = LABEL, home: Path | None = None, launchctl: Launchctl = run_launchctl
+    *,
+    label: str = LABEL,
+    home: Path | None = None,
+    launchctl: Launchctl = run_launchctl,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> None:
     """Unload the job if it is loaded, and delete its plist if there is one."""
-    launchctl(["bootout", _service(label)])
+    _unload(label, launchctl, sleep)
     # A file where a folder on the path should be is a plist that is not
     # there, which is the state wanted.
     with contextlib.suppress(FileNotFoundError, NotADirectoryError):
@@ -246,17 +290,50 @@ def await_answer(
             status, body = _initialize(address, timeout=max(deadline - clock(), _RETRY_EVERY))
         except urllib.error.HTTPError as e:
             raise ValueError(f"{address} answered HTTP {e.code}, not the dex server") from None
-        except http.client.HTTPException:
-            raise ValueError(f"{address} answered, but not as the dex server") from None
+        # Before HTTPException: a connection dropped before any status line
+        # (RemoteDisconnected) is both, and it is a server not up yet.
         except OSError as e:
             if clock() + _RETRY_EVERY >= deadline:
                 raise ValueError(
-                    f"no answer at {address} within {timeout:g} seconds ({_reason(e)})"
+                    f"no answer at {address} within {timeout:g} seconds ({_reason(e)}) — "
+                    f"the server's log is {log_path()}"
                 ) from None
             sleep(_RETRY_EVERY)
             continue
+        except http.client.HTTPException:
+            raise ValueError(f"{address} answered, but not as the dex server") from None
         _check(address, status, body)
         return
+
+
+def _load(plist: Path, label: str, launchctl: Launchctl, sleep: Callable[[float], None]) -> None:
+    """Unload whatever runs under ``label``, then load ``plist`` in its place.
+
+    Raises:
+        ValueError: The old job outlived the wait, or launchd refused the new one.
+    """
+    if not _unload(label, launchctl, sleep):
+        raise ValueError(f"launchd still held {label} {_UNLOAD_WAIT:g} seconds after unloading it")
+    done = launchctl(["bootstrap", _domain(), str(plist)])
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout).strip() or f"exit {done.returncode}"
+        raise ValueError(f"launchd would not load {plist}: {detail}")
+
+
+def _unload(label: str, launchctl: Launchctl, sleep: Callable[[float], None]) -> bool:
+    """Boot the job out and wait until launchd lets it go; whether it did in time.
+
+    ``bootout`` returns once it has signalled the server, not once the server
+    has exited, and launchd refuses to load the label again until it has: a
+    running server takes about a second to stop. Its own failure is ignored,
+    since a job that was never loaded is the usual case on a first install.
+    """
+    launchctl(["bootout", _service(label)])
+    for _ in range(_UNLOAD_POLLS):
+        if not loaded(label=label, launchctl=launchctl):
+            return True
+        sleep(_UNLOAD_POLL)
+    return False
 
 
 def _program(anchor: Path, roots: Sequence[Path]) -> list[str]:
@@ -301,7 +378,10 @@ def _initialize(address: str, *, timeout: float) -> tuple[int, bytes]:
         },
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+    # No proxy: urllib otherwise sends even a loopback request through the
+    # environment's or the system's, which never reaches this machine's port.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=timeout) as response:
         return response.status, response.read()
 
 

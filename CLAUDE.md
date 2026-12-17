@@ -47,8 +47,9 @@ the engine stays unaware of which ones exist.
     (the server speaks stdio to the client that started it or, launched
     by launchd, streamable HTTP on loopback to every Claude Code session),
     `launchd.py` (the one place that knows the launchd job behind that
-    shared server: its plist, loading and unloading it, the answer check,
-    and reading back what it serves), and `connect.py` (`dex-connect` —
+    shared server: its plist, loading and unloading it, putting back the
+    job a failed install replaced, the answer check, and reading back what
+    it serves), and `connect.py` (`dex-connect` —
     the one write into a chat client's own config, for every client on
     the machine: the desktop app's file merged in process, Claude Code's
     through `claude mcp` — on macOS the shared server's URL, written once

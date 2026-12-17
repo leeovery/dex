@@ -749,23 +749,38 @@ JOB_URL = launchd.url(JOB_PORT)
 UID = os.getuid()
 
 
+BOOTOUT = f"launchctl bootout gui/{UID}/{JOB}"
+PRINT = f"launchctl print gui/{UID}/{JOB}"
+
+
+def load(home: Path) -> list[str]:
+    """What loading the throwaway job asks launchctl, once nothing holds the label."""
+    return [BOOTOUT, PRINT, f"launchctl bootstrap gui/{UID} {launchd.plist_path(JOB, home)}"]
+
+
+def silent(log: Path) -> FakeAnswer:
+    """An answer check that waited out its minute."""
+    return FakeAnswer(log, error="no answer within 60 seconds")
+
+
 @pytest.fixture
 def macos(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "platform", "darwin")
 
 
-def shared(
+def shared(  # noqa: PLR0913 — one keyword per seam a test swaps
     anchored: list[Path],
     home: Path,
     log: Path,
     *,
+    roots: list[Path] | None = None,
     launchctl: FakeLaunchctl | None = None,
     answer: FakeAnswer | None = None,
 ) -> str:
     """Connect Claude Code to a throwaway job under ``home``, through fakes logging to ``log``."""
     return connect_code(
         anchor=anchored[0],
-        roots=anchored,
+        roots=anchored if roots is None else roots,
         label=JOB,
         port=JOB_PORT,
         home=home,
@@ -789,8 +804,7 @@ class TestSharedWrite:
         home = tmp_path / "job-home"
         shared(anchored, home, claude_cli)
         assert calls(claude_cli) == [
-            f"launchctl bootout gui/{UID}/{JOB}",
-            f"launchctl bootstrap gui/{UID} {launchd.plist_path(JOB, home)}",
+            *load(home),
             f"answer {JOB_URL}",
             f"mcp remove -s user {SERVER}",
             f"mcp add -s user --transport http {SERVER} {JOB_URL}",
@@ -820,38 +834,24 @@ class TestSharedWrite:
         assert BOOKS in summary
         assert "restart any that are open" in summary
 
-    def test_a_server_that_never_answers_changes_nothing(self, claude_cli, anchored, tmp_path):
+    def test_a_first_server_that_never_answers_leaves_no_job(self, claude_cli, anchored, tmp_path):
         home = tmp_path / "job-home"
         before = stdio_already(anchored)
-        with pytest.raises(ValueError, match="no answer within 60 seconds"):
-            shared(
-                anchored,
-                home,
-                claude_cli,
-                answer=FakeAnswer(claude_cli, error="no answer within 60 seconds"),
-            )
-        assert calls(claude_cli) == [
-            f"launchctl bootout gui/{UID}/{JOB}",
-            f"launchctl bootstrap gui/{UID} {launchd.plist_path(JOB, home)}",
-            f"answer {JOB_URL}",
-            f"launchctl bootout gui/{UID}/{JOB}",
-        ]
+        launchctl = FakeLaunchctl(claude_cli)
+        with pytest.raises(ValueError, match="nothing was written to Claude Code") as refused:
+            shared(anchored, home, claude_cli, launchctl=launchctl, answer=silent(claude_cli))
+        assert "no answer within 60 seconds" in str(refused.value)
+        assert calls(claude_cli) == [*load(home), f"answer {JOB_URL}", BOOTOUT, PRINT]
         assert not launchd.plist_path(JOB, home).exists()
+        assert not launchctl.loaded
         assert code_servers()[SERVER] == before
 
-    def test_a_job_launchd_refuses_changes_nothing(self, claude_cli, anchored, tmp_path):
+    def test_a_first_job_launchd_refuses_leaves_no_job(self, claude_cli, anchored, tmp_path):
         home = tmp_path / "job-home"
         before = stdio_already(anchored)
-        refusing = FakeLaunchctl(
-            claude_cli, {"bootstrap": "Bootstrap failed: 5: Input/output error"}
-        )
         with pytest.raises(ValueError, match="Input/output error"):
-            shared(anchored, home, claude_cli, launchctl=refusing)
-        assert calls(claude_cli) == [
-            f"launchctl bootout gui/{UID}/{JOB}",
-            f"launchctl bootstrap gui/{UID} {launchd.plist_path(JOB, home)}",
-            f"launchctl bootout gui/{UID}/{JOB}",
-        ]
+            shared(anchored, home, claude_cli, launchctl=FakeLaunchctl(claude_cli, refusals=1))
+        assert calls(claude_cli) == [*load(home), BOOTOUT, PRINT]
         assert not launchd.plist_path(JOB, home).exists()
         assert code_servers()[SERVER] == before
 
@@ -863,7 +863,70 @@ class TestSharedWrite:
         (home / "Library" / "LaunchAgents").write_text("", encoding="utf-8")
         with pytest.raises(ValueError, match="did not start"):
             shared(anchored, home, claude_cli)
-        assert calls(claude_cli) == [f"launchctl bootout gui/{UID}/{JOB}"]
+        assert calls(claude_cli) == [BOOTOUT, PRINT]
+
+    def test_a_rerun_with_the_same_job_leaves_the_server_running(
+        self, claude_cli, anchored, tmp_path
+    ):
+        home = tmp_path / "job-home"
+        launchctl = FakeLaunchctl(claude_cli)
+        shared(anchored, home, claude_cli, launchctl=launchctl)
+        before = calls(claude_cli)
+        shared(anchored, home, claude_cli, launchctl=launchctl)
+        assert calls(claude_cli)[len(before) :] == [
+            PRINT,
+            f"answer {JOB_URL}",
+            f"mcp remove -s user {SERVER}",
+            f"mcp add -s user --transport http {SERVER} {JOB_URL}",
+        ]
+
+    def test_a_rerun_whose_server_never_answers_puts_the_last_one_back(
+        self, claude_cli, anchored, tmp_path
+    ):
+        home = tmp_path / "job-home"
+        launchctl = FakeLaunchctl(claude_cli)
+        shared(anchored, home, claude_cli, launchctl=launchctl)
+        working = launchd.plist_path(JOB, home).read_bytes()
+        before = calls(claude_cli)
+        with pytest.raises(ValueError, match="previous shared server was put back"):
+            shared(
+                anchored,
+                home,
+                claude_cli,
+                roots=[anchored[0]],
+                launchctl=launchctl,
+                answer=silent(claude_cli),
+            )
+        assert calls(claude_cli)[len(before) :] == [
+            *load(home),
+            f"answer {JOB_URL}",
+            *load(home),
+        ]
+        assert launchd.plist_path(JOB, home).read_bytes() == working
+        assert launchctl.loaded
+        assert code_servers()[SERVER] == {"type": "http", "url": JOB_URL}
+
+    def test_a_rerun_launchd_refuses_puts_the_last_one_back(self, claude_cli, anchored, tmp_path):
+        home = tmp_path / "job-home"
+        launchctl = FakeLaunchctl(claude_cli)
+        shared(anchored, home, claude_cli, launchctl=launchctl)
+        working = launchd.plist_path(JOB, home).read_bytes()
+        before = calls(claude_cli)
+        launchctl.refusals = 1
+        with pytest.raises(ValueError, match="previous shared server was put back"):
+            shared(anchored, home, claude_cli, roots=[anchored[0]], launchctl=launchctl)
+        assert not any("mcp" in line for line in calls(claude_cli)[len(before) :])
+        assert launchd.plist_path(JOB, home).read_bytes() == working
+        assert launchctl.loaded
+
+    def test_a_put_back_that_fails_too_says_so(self, claude_cli, anchored, tmp_path):
+        home = tmp_path / "job-home"
+        launchctl = FakeLaunchctl(claude_cli)
+        shared(anchored, home, claude_cli, launchctl=launchctl)
+        launchctl.refusals = 2
+        with pytest.raises(ValueError, match="putting the previous launchd job back failed too"):
+            shared(anchored, home, claude_cli, roots=[anchored[0]], launchctl=launchctl)
+        assert code_servers()[SERVER] == {"type": "http", "url": JOB_URL}
 
 
 class TestOffMacos:

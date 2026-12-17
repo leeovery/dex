@@ -256,7 +256,8 @@ def connect_code(  # noqa: PLR0913 — the seams are the signature: label, port,
 
     Raises:
         ValueError: The shared server would not start or answer, in which
-            case its job is removed and Claude Code is left as it was; or the
+            case the launchd job this found is put back — none, on a first
+            connect — and Claude Code is not written; or the
             CLI is missing, or refused. The CLI's own stderr is its
             diagnostic — this adds nothing to a message the tool wrote about
             its own config.
@@ -270,23 +271,41 @@ def connect_code(  # noqa: PLR0913 — the seams are the signature: label, port,
             "are open."
         )
     address = launchd.url(port)
+    previous = launchd.saved(label, home)
     try:
         launchd.install(
             anchor, roots, path=_path(), label=label, port=port, home=home, launchctl=launchctl
         )
         answer(address)
     except (OSError, ValueError) as e:
-        launchd.uninstall(label=label, home=home, launchctl=launchctl)
-        raise ValueError(
-            f"the shared dex server did not start ({e}) — its launchd job was removed and "
-            "nothing was written to Claude Code"
-        ) from None
+        undone = _put_back(previous, label=label, home=home, launchctl=launchctl)
+        raise ValueError(f"the shared dex server did not start ({e}) — {undone}") from None
     _file_code("--transport", "http", SERVER, address)
     return (
         f"Claude Code: {verb} the '{SERVER}' server in user scope — one shared server at "
         f"{address} for {_served(roots)}, started on demand by launchd through "
         f"{_shim(anchor)}. New sessions pick it up; restart any that are open."
     )
+
+
+def _put_back(
+    previous: bytes | None, *, label: str, home: Path | None, launchctl: launchd.Launchctl
+) -> str:
+    """Return the machine to the launchd job it had before this connect, and say so.
+
+    A re-run on a machine already switched had a working shared server, and
+    Claude Code's entry still points at it, so it goes back rather than away.
+    """
+    try:
+        launchd.restore(previous, label=label, home=home, launchctl=launchctl)
+    except (OSError, ValueError) as e:
+        return (
+            f"putting the previous launchd job back failed too ({e}); Claude Code's entry "
+            "was not changed"
+        )
+    if previous is None:
+        return "nothing was written to Claude Code"
+    return "the previous shared server was put back, and Claude Code's entry was not changed"
 
 
 def _file_code(*add: str) -> None:

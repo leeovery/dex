@@ -264,24 +264,65 @@ def refusal(server: MCPServer, tool: str, arguments: dict[str, Any] | None = Non
 
 
 class FakeLaunchctl:
-    """A launchctl that loads nothing: it logs each call and fails the subcommands it is told to.
+    """A launchctl that keeps one job's state in memory and logs each call.
 
     Each call is appended to ``log`` as ``launchctl <args>``, so a test can
-    read it in order beside the other seams that write the same file.
-    ``bootout`` fails unless the job is ``loaded``, as the real one does: the
-    state of every first install.
+    read it in order beside the other seams that write the same file. It
+    behaves as the real one was seen to: ``bootout`` of a job not loaded
+    fails; ``bootout`` of a loaded one returns at once while the job stays
+    loaded for ``lingers`` more ``print`` calls, as a running server takes a
+    moment to exit; and ``bootstrap`` fails while the job is still loaded,
+    and for the first ``refusals`` calls whatever the state, with ``refusal``.
     """
 
     def __init__(
-        self, log: Path, failing: dict[str, str] | None = None, *, loaded: bool = False
+        self,
+        log: Path,
+        *,
+        loaded: bool = False,
+        lingers: int = 0,
+        refusals: int = 0,
+        refusal: str = "Bootstrap failed: 5: Input/output error",
     ) -> None:
         self.log = log
-        self.failing = {} if loaded else {"bootout": "Boot-out failed: 3: No such process"}
-        self.failing.update(failing or {})
+        self.loaded = loaded
+        self.lingers = lingers
+        self.refusals = refusals
+        self.refusal = refusal
+        self._exiting: int | None = None
 
     def __call__(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
         with self.log.open("a", encoding="utf-8") as out:
             out.write(" ".join(["launchctl", *args]) + "\n")
-        stderr = self.failing.get(args[0])
+        verb = args[0]
+        if verb == "bootout":
+            if not self.loaded:
+                return self._ended(args, "Boot-out failed: 3: No such process")
+            if self.lingers:
+                self._exiting = self.lingers
+            else:
+                self.loaded = False
+        elif verb == "print":
+            self._tick()
+            return self._ended(args, None if self.loaded else "Could not find service")
+        elif verb == "bootstrap":
+            if self.loaded or self.refusals:
+                self.refusals = max(self.refusals - 1, 0)
+                return self._ended(args, self.refusal)
+            self.loaded = True
+        return self._ended(args, None)
+
+    def _tick(self) -> None:
+        """One more look at an exiting job: it is gone once its lingering is spent."""
+        if self._exiting is None:
+            return
+        if self._exiting == 0:
+            self.loaded = False
+            self._exiting = None
+        else:
+            self._exiting -= 1
+
+    @staticmethod
+    def _ended(args: Sequence[str], stderr: str | None) -> subprocess.CompletedProcess[str]:
         code = 0 if stderr is None else 1
         return subprocess.CompletedProcess(["launchctl", *args], code, "", stderr or "")
