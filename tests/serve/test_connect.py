@@ -62,13 +62,17 @@ def _nowhere_near_the_real_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     ``default_config_path`` resolves through ``Path.home()``, and a test that
     forgets ``--config`` on a mac would otherwise write into the developer's
     own live desktop config — which happened once, mid-development.
-    ``CLAUDE_CONFIG_DIR`` is the same wall for Claude Code, and an empty PATH
-    is the third: with no ``claude`` on it, ``detect`` says the client is not
-    here, so a developer who has Claude Code installed does not get a second
-    client written by every test that never mentioned one.
+    ``CLAUDE_CONFIG_DIR`` is the same wall for Claude Code, a folder of its
+    own as the real one is, since a PATH entry under it is left out of the
+    PATH a server is written with. An empty PATH is the third: with no
+    ``claude`` on it, ``detect`` says the client is not here, so a developer
+    who has Claude Code installed does not get a second client written by
+    every test that never mentioned one.
     """
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    claude = tmp_path / ".claude"
+    claude.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude))
     empty = tmp_path / "empty-bin"
     empty.mkdir()
     monkeypatch.setenv("PATH", str(empty))
@@ -509,6 +513,149 @@ class TestMain:
         config.write_text('{"mcpServers": {}}\n', encoding="utf-8")
         main(["--instance", str(anchored[0])])
         assert entry(config)["command"] == str(anchored[0] / "bin" / "dex")
+
+
+def refusing_claude(tmp_path: Path) -> None:
+    """A `claude` on PATH that refuses every call, as one not logged in does."""
+    binary = tmp_path / "empty-bin" / "claude"
+    binary.write_text("#!/bin/sh\necho 'not logged in' >&2\nexit 1\n", encoding="utf-8")
+    binary.chmod(0o755)
+
+
+class TestOneClientFailing:
+    """Each client is written on its own, and every client's outcome is said."""
+
+    def test_a_client_written_before_another_failed_is_still_reported(
+        self, config, anchored, tmp_path, capsys
+    ):
+        refusing_claude(tmp_path)
+        with pytest.raises(SystemExit) as excinfo:
+            main(["--instance", str(anchored[0]), "--config", str(config)])
+        assert entry(config)["command"] == str(anchored[0] / "bin" / "dex")
+        assert capsys.readouterr().out.startswith("desktop app: added")
+        assert str(excinfo.value).startswith("dex-connect: Claude Code: failed — ")
+        assert "not logged in" in str(excinfo.value)
+
+    @pytest.mark.usefixtures("claude_cli")
+    def test_a_client_that_fails_does_not_stop_the_next(self, anchored, tmp_path, capsys):
+        broken = tmp_path / "broken.json"
+        broken.write_text("{not json", encoding="utf-8")
+        with pytest.raises(SystemExit) as excinfo:
+            main(["--instance", str(anchored[0]), "--config", str(broken)])
+        assert SERVER in code_servers()
+        assert capsys.readouterr().out.startswith("Claude Code: added")
+        assert str(excinfo.value).startswith("dex-connect: desktop app: failed — ")
+        assert broken.read_text(encoding="utf-8") == "{not json"
+
+    def test_a_run_whose_only_client_failed_says_why(self, anchored, tmp_path, capsys):
+        refusing_claude(tmp_path)
+        with pytest.raises(SystemExit) as excinfo:
+            main(["--instance", str(anchored[0]), "--client", "code"])
+        assert str(excinfo.value).startswith("dex-connect: Claude Code: failed — ")
+        assert capsys.readouterr().out == ""
+
+    def test_the_written_lines_come_before_the_failures(self, config, anchored, tmp_path):
+        # Run apart, so the exit message is printed as it is for a person: on
+        # stderr, as the process ends, behind whatever stdout still buffers.
+        refusing_claude(tmp_path)
+        script = (
+            "import sys; from dex_engine.serve.connect import main; "
+            "sys.platform = 'linux'; main(sys.argv[1:])"
+        )
+        done = subprocess.run(  # noqa: S603 — test-built args, no shell
+            [sys.executable, "-c", script, "--instance", str(anchored[0]), "--config", str(config)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert done.returncode == 1
+        lines = done.stdout.splitlines()
+        assert lines[0].startswith("desktop app: added")
+        assert lines[1].startswith("dex-connect: Claude Code: failed — ")
+
+
+class TestThePathWritten:
+    """The PATH a spawned server is written with: the installing shell's, less one run's own."""
+
+    @pytest.fixture(autouse=True)
+    def _caches_where_uv_puts_them_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("UV_CACHE_DIR", raising=False)
+        monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+
+    @staticmethod
+    def written_with(
+        monkeypatch: pytest.MonkeyPatch, path: str, config: Path, anchored: list[Path]
+    ) -> str:
+        monkeypatch.setenv("PATH", path)
+        main(["--instance", str(anchored[0]), "--client", "desktop", "--config", str(config)])
+        return entry(config)["env"]["PATH"]
+
+    @pytest.mark.parametrize(
+        ("env", "per_run"),
+        [
+            pytest.param({}, "{home}/.cache/uv/archive-v0/Ab12/bin", id="uv-cache"),
+            pytest.param(
+                {"XDG_CACHE_HOME": "/xdg"}, "/xdg/uv/archive-v0/Ab12/bin", id="uv-cache-under-xdg"
+            ),
+            pytest.param(
+                {"UV_CACHE_DIR": "/uv-cache", "XDG_CACHE_HOME": "/xdg"},
+                "/uv-cache/archive-v0/Ab12/bin",
+                id="uv-cache-dir",
+            ),
+            pytest.param(
+                {"CLAUDE_CONFIG_DIR": None}, "{home}/.claude/rm-guard/0f59", id="claude-folder"
+            ),
+            pytest.param(
+                {"CLAUDE_CONFIG_DIR": "/claude-config"},
+                "/claude-config/rm-guard/0f59",
+                id="claude-config-dir",
+            ),
+        ],
+    )
+    def test_what_one_run_alone_put_there_is_left_out(
+        self, config, anchored, monkeypatch, env, per_run
+    ):
+        for name, value in env.items():
+            if value is None:
+                monkeypatch.delenv(name)
+            else:
+                monkeypatch.setenv(name, value)
+        entries = f"/opt/homebrew/bin:{per_run.format(home=Path.home())}:/usr/bin"
+        written_path = self.written_with(monkeypatch, entries, config, anchored)
+        assert written_path == "/opt/homebrew/bin:/usr/bin"
+
+    def test_everything_else_stays_in_its_order(self, config, anchored, tmp_path, monkeypatch):
+        monkeypatch.setenv("UV_CACHE_DIR", "/uv-cache")
+        # Neighbours of the folders left out, sharing their names' first letters,
+        # an entry repeated, and relative ones, as a real shell's PATH carries.
+        entries = (
+            f"node_modules/.bin:/uv-cache-tools/bin:{tmp_path}/.claude-tools/bin:"
+            f"{tmp_path}/.cache/uv/archive-v0/Ab12/bin:/opt/homebrew/bin:/usr/bin:/opt/homebrew/bin"
+        )
+        assert self.written_with(monkeypatch, entries, config, anchored) == entries
+
+    @pytest.mark.usefixtures("macos")
+    def test_a_rerun_from_another_session_leaves_the_server_running(
+        self, claude_cli, anchored, tmp_path, monkeypatch
+    ):
+        home = tmp_path / "job-home"
+        launchctl = FakeLaunchctl(claude_cli)
+        bins = tmp_path / "empty-bin"
+        archive = tmp_path / ".cache" / "uv" / "archive-v0"
+        monkeypatch.setenv("PATH", f"{archive / 'One' / 'bin'}:{bins}")
+        shared(anchored, home, claude_cli, launchctl=launchctl)
+        before = calls(claude_cli)
+        session = tmp_path / ".claude" / "rm-guard" / "two"
+        monkeypatch.setenv("PATH", f"{session}:{archive / 'Two' / 'bin'}:{bins}")
+        shared(anchored, home, claude_cli, launchctl=launchctl)
+        assert calls(claude_cli)[len(before) :] == [
+            PRINT,
+            f"answer {JOB_URL}",
+            f"mcp remove -s user {SERVER}",
+            f"mcp add -s user --transport http {SERVER} {JOB_URL}",
+        ]
 
 
 class TestDetect:

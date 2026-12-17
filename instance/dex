@@ -35,4 +35,20 @@ fi
 # Python is pinned because uvx otherwise takes the newest interpreter on the
 # machine, and onnxruntime (faster-whisper's dependency) can trail a new
 # CPython by months with no wheels; uv fetches a managed 3.14 if none is here.
-exec uvx --python 3.14 --from "git+https://github.com/leeovery/dex@$ref" "dex-$cmd" "$@"
+python=3.14
+from="git+https://github.com/leeovery/dex@$ref"
+# launchd hands a job its socket only in the process it started, and uvx runs
+# the command as its child, so `serve --launchd` asks uvx where the release's
+# environment is and becomes that environment's dex-serve.
+if [ "$cmd" = serve ]; then
+  for arg in "$@"; do
+    [ "$arg" = --launchd ] || continue
+    bin=$(uvx --python "$python" --from "$from" python -c 'import os, sys; print(os.path.dirname(sys.executable))') || bin=
+    if [ -z "$bin" ] || [ ! -x "$bin/dex-serve" ]; then
+      echo "bin/dex: uvx named no environment holding dex-serve for $ref, so serve --launchd cannot start" >&2
+      exit 1
+    fi
+    exec "$bin/dex-serve" "$@"
+  done
+fi
+exec uvx --python "$python" --from "$from" "dex-$cmd" "$@"

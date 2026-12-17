@@ -107,10 +107,14 @@ def _nowhere_near_the_real_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     """Claude Code's config, the job and the lock inside the tmp tree, and Claude Code installed.
 
     The ``claude`` on PATH only makes the client count as installed: every
-    call the switch makes goes through ``FakeClaude``.
+    call the switch makes goes through ``FakeClaude``. Claude Code's config
+    is a folder of its own, as the real one is, since a PATH entry under it
+    is left out of the job's PATH.
     """
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    claude = tmp_path / ".claude"
+    claude.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude))
     bin_dir = tmp_path / "path-bin"
     bin_dir.mkdir()
     stub = bin_dir / "claude"
