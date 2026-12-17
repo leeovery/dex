@@ -31,6 +31,7 @@ from mcp.server.mcpserver import MCPServer
 
 from dex_engine import atomic
 from dex_engine.pin import PIN_FILE
+from dex_engine.serve import launchd
 from dex_engine.serve.http import (
     Activity,
     _ExitCancellations,
@@ -197,6 +198,10 @@ class TestServing:
         with running(server, anchor) as live:
             status, _ = post(live.port, INITIALIZE, Host=f"127.0.0.1:{live.port + 1}")
         assert status == 421
+
+    def test_the_answer_check_takes_it_for_the_dex_server(self, server, anchor):
+        with running(server, anchor) as live:
+            launchd.await_answer(f"http://127.0.0.1:{live.port}/mcp", timeout=SETTLE)
 
     def test_a_request_outside_any_session_answers(self, server, anchor):
         with running(server, anchor) as live:
