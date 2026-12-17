@@ -22,10 +22,11 @@ def pin_fields(root: Path) -> list[str]:
     Split the way the shim splits it — on any whitespace, so a hand-edited
     line with CRLF or stray blanks reads the same here as there.
     """
-    path = root / PIN_FILE
-    if not path.exists():
+    try:
+        text = (root / PIN_FILE).read_text(encoding="utf-8")
+    except FileNotFoundError:
         return []
-    return path.read_text(encoding="utf-8").split()
+    return text.split()
 
 
 def read_pin(root: Path) -> str | None:

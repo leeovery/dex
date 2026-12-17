@@ -1,0 +1,249 @@
+"""dex-serve's launchd mode: the same server, over HTTP, on a socket launchd holds.
+
+launchd keeps the job's port and starts the process on the first connection
+to it. The process serves MCP's streamable HTTP there, stateless, until
+nothing has been open for a spell or the anchor instance's pin moves, then
+exits; launchd starts it again on the next connection, at whatever release
+the anchor's pin names by then.
+
+Idle means nothing open, not nothing arriving: a Claude Code session holds a
+``subscriptions/listen`` request open for as long as it lives, and reopens it
+within about two seconds of the server going away. A server that counted
+only arrivals would restart every spell under each open session; one whose
+exit waited on open requests would hold off launchd's restart for minutes.
+"""
+
+import asyncio
+import contextlib
+import ctypes
+import datetime
+import logging
+import os
+import socket
+import sys
+import time
+from collections.abc import Callable, Coroutine, Iterator, Sequence
+from pathlib import Path
+from typing import Any
+
+import uvicorn
+from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from dex_engine.pin import pin_fields
+
+__all__ = ["IDLE", "PIN_INTERVAL", "Activity", "launchd_socket", "serve"]
+
+IDLE = 15 * 60.0
+PIN_INTERVAL = 60.0
+# The seconds an exit gives open requests before cancelling them. uvicorn's
+# default waits on them for as long as they stay open, and launchd starts no
+# replacement while the old process lives.
+_GRACE = 1
+# The name the job's plist gives its socket.
+_LISTENERS = b"Listeners"
+# uvicorn's own line when an exit's grace runs out with requests still open.
+_GRACE_EXCEEDED = "Cancel %s running task(s), timeout graceful shutdown exceeded"
+
+
+def launchd_socket() -> socket.socket:
+    """The listening socket launchd holds for this job.
+
+    Raises:
+        OSError: launchd handed over no socket: the process is not running
+            as a launchd job, or the job declares no ``Listeners`` socket.
+    """
+    libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    fds = ctypes.POINTER(ctypes.c_int)()
+    count = ctypes.c_size_t()
+    error = libsystem.launch_activate_socket(_LISTENERS, ctypes.byref(fds), ctypes.byref(count))
+    if error:
+        raise OSError(
+            error,
+            f"launch_activate_socket({_LISTENERS.decode()}): {os.strerror(error)} — "
+            "--launchd serves only as a launchd job whose plist declares that socket",
+        )
+    fd = fds[0]
+    libsystem.free(fds)
+    return socket.socket(fileno=fd)
+
+
+class Activity:
+    """An ASGI layer that knows whether any request is open, and since when none has been."""
+
+    def __init__(self, app: ASGIApp, clock: Callable[[], float] = time.monotonic) -> None:
+        """Wrap ``app``; ``clock`` is a monotonic clock in seconds, and it starts the quiet."""
+        self._app = app
+        self._clock = clock
+        self._open = 0
+        self._since = clock()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Pass the call to the app, counting it while it lasts when it is an HTTP request."""
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        self._count(1)
+        try:
+            await self._app(scope, receive, send)
+        finally:
+            self._count(-1)
+
+    def quiet_for(self) -> float | None:
+        """Seconds since a request last started or ended; ``None`` while one is open."""
+        return None if self._open else self._clock() - self._since
+
+    def _count(self, change: int) -> None:
+        self._open += change
+        self._since = self._clock()
+
+
+def _stderr(line: str) -> None:
+    """One line to launchd's log, stamped: the file holds every process's lines."""
+    stamp = datetime.datetime.now(tz=datetime.UTC).astimezone().isoformat(timespec="seconds")
+    sys.stderr.write(f"{stamp} dex-serve: {line}\n")
+    sys.stderr.flush()
+
+
+def serve(  # noqa: PLR0913 — the socket and the log are seams, the spans are what tests shorten
+    server: MCPServer,
+    sock: socket.socket,
+    *,
+    anchor: Path,
+    served: Sequence[str],
+    idle: float = IDLE,
+    pin_interval: float = PIN_INTERVAL,
+    log: Callable[[str], None] = _stderr,
+) -> None:
+    """Serve ``server`` on ``sock`` until it falls idle or the anchor's pin moves.
+
+    Args:
+        server: The built server, tools attached.
+        sock: A listening loopback socket. The port it is bound to is the
+            one the host and origin checks admit.
+        anchor: The instance whose pin names the release this process runs.
+        served: The served instances' names, for the start line.
+        idle: Seconds with no request open, started or ended before the
+            process exits.
+        pin_interval: Seconds between reads of the anchor's pin.
+        log: Where the start line and the exit line go.
+    """
+    host, port = sock.getsockname()[:2]
+    activity = Activity(_app(server, port))
+    http = uvicorn.Server(
+        uvicorn.Config(
+            activity,
+            log_level="warning",
+            access_log=False,
+            timeout_graceful_shutdown=_GRACE,
+            lifespan="on",
+        )
+    )
+    pinned = pin_fields(anchor)
+    log(f"dex-serve {server.version} on {host}:{port}, serving {', '.join(served)}")
+    with _quiet_logs():
+        reason = asyncio.run(
+            _until_stopped(
+                http,
+                sock,
+                [_until_idle(activity, idle), _until_pin_moves(anchor, pinned, pin_interval)],
+            )
+        )
+    log(f"exiting: {reason}")
+
+
+def _app(server: MCPServer, port: int) -> ASGIApp:
+    """The stateless HTTP app, answering only to this port's loopback names.
+
+    The host and origin checks are what keep a web page from reaching the
+    server through DNS rebinding.
+    """
+    hosts = [f"127.0.0.1:{port}", f"localhost:{port}"]
+    return server.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=hosts,
+            allowed_origins=[f"http://{host}" for host in hosts],
+        ),
+    )
+
+
+async def _until_stopped(
+    http: uvicorn.Server, sock: socket.socket, watches: list[Coroutine[Any, Any, str]]
+) -> str:
+    """Serve until the first watch returns, and say why it did."""
+    reasons: list[str] = []
+
+    async def stop_on(watch: Coroutine[Any, Any, str]) -> None:
+        reasons.append(await watch)
+        http.should_exit = True
+
+    async with asyncio.TaskGroup() as group:
+        watching = [group.create_task(stop_on(watch)) for watch in watches]
+        try:
+            await http.serve(sockets=[sock])
+        finally:
+            for task in watching:
+                task.cancel()
+    return reasons[0] if reasons else "stopped"
+
+
+async def _until_idle(activity: Activity, idle: float) -> str:
+    # Each sleep runs to the moment the server would fall idle, or rechecks a
+    # spell later while a request is open, so the exit is never late.
+    while (quiet := activity.quiet_for()) is None or quiet < idle:  # noqa: ASYNC110
+        await asyncio.sleep(idle if quiet is None else idle - quiet)
+    return f"idle, nothing open for {idle:g}s"
+
+
+async def _until_pin_moves(anchor: Path, pinned: list[str], interval: float) -> str:
+    current = pinned
+    while current == pinned:
+        await asyncio.sleep(interval)
+        current = await asyncio.to_thread(pin_fields, anchor)
+    return f"the anchor's pin moved from {_shown(pinned)} to {_shown(current)}"
+
+
+def _shown(fields: list[str]) -> str:
+    return " ".join(fields) if fields else "no pin"
+
+
+@contextlib.contextmanager
+def _quiet_logs() -> Iterator[None]:
+    """Keep the log to the start and exit lines, and to what someone must act on.
+
+    The SDK logs at INFO, some of it once per request, and building the
+    server set the root logger to pass that.
+    """
+    root = logging.getLogger()
+    uvicorn_log = logging.getLogger("uvicorn.error")
+    level = root.level
+    cancellations = _ExitCancellations()
+    root.setLevel(max(level, logging.WARNING))
+    uvicorn_log.addFilter(cancellations)
+    try:
+        yield
+    finally:
+        uvicorn_log.removeFilter(cancellations)
+        root.setLevel(level)
+
+
+class _ExitCancellations(logging.Filter):
+    """Drops what uvicorn says about the requests an exit cancels.
+
+    Every exit with a session open cancels that session's listen once the
+    grace runs out. That is how the exit is meant to work, so neither
+    uvicorn's count of the cancelled requests nor each one's traceback is a
+    fault for the log to carry. Only an exit cancels a request, so a
+    cancellation's traceback is never anything else.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Pass every record but those two."""
+        cancelled = record.exc_info is not None and isinstance(
+            record.exc_info[1], asyncio.CancelledError
+        )
+        return not cancelled and record.msg != _GRACE_EXCEEDED

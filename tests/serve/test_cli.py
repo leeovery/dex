@@ -22,6 +22,18 @@ class TestParser:
         with pytest.raises(SystemExit):
             build_parser().parse_args(["--instances", "."])
 
+    def test_stdio_is_the_default(self, roots):
+        args = build_parser().parse_args(["--instance", str(roots[0])])
+        assert not args.launchd
+        assert args.anchor is None
+
+    def test_the_launchd_mode_takes_an_anchor(self, roots):
+        args = build_parser().parse_args(
+            ["--launchd", "--anchor", str(roots[0]), "--instance", str(roots[0])]
+        )
+        assert args.launchd
+        assert args.anchor == Path(roots[0])
+
 
 class TestMain:
     def test_a_missing_root_exits_cleanly(self, tmp_path):
@@ -42,6 +54,24 @@ class TestMain:
         with pytest.raises(SystemExit) as excinfo:
             main(["--instance", str(roots[0]), "--instance", str(clone)])
         assert COFFEE in str(excinfo.value)
+
+    def test_launchd_without_an_anchor_is_refused(self, roots, capsys):
+        with pytest.raises(SystemExit) as excinfo:
+            main(["--instance", str(roots[0]), "--launchd"])
+        assert excinfo.value.code == 2
+        assert "--launchd needs --anchor" in capsys.readouterr().err
+
+    def test_an_anchor_without_launchd_is_refused(self, roots, capsys):
+        with pytest.raises(SystemExit) as excinfo:
+            main(["--instance", str(roots[0]), "--anchor", str(roots[0])])
+        assert excinfo.value.code == 2
+        assert "--anchor applies only with --launchd" in capsys.readouterr().err
+
+    def test_an_anchor_that_is_not_an_instance_exits_before_serving(self, roots, tmp_path):
+        with pytest.raises(SystemExit) as excinfo:
+            main(["--instance", str(roots[0]), "--launchd", "--anchor", str(tmp_path)])
+        assert "dex-serve" in str(excinfo.value)
+        assert "not a dex instance" in str(excinfo.value)
 
     def test_a_valid_roster_reaches_the_transport(self, roots, monkeypatch):
         # The one thing left to check: main hands the built server to stdio.
