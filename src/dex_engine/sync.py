@@ -55,10 +55,11 @@ from dataclasses import dataclass
 from importlib.resources.abc import Traversable
 from pathlib import Path
 
-from dex_engine import atomic, directives, migrations
+from dex_engine import directives, migrations
 from dex_engine.directives import Directive
 from dex_engine.lens import read_lens
 from dex_engine.migrations import AppliedMigration
+from dex_engine.pin import PIN_FILE, pin_fields, read_pin, read_pin_commit, write_pin
 from dex_engine.pipeline import issues
 from dex_engine.pipeline.types import Config, Instance, parse_version
 from dex_engine.render import surfaces
@@ -83,7 +84,6 @@ __all__ = [
     "write_pin",
 ]
 
-PIN_FILE = ".dex-engine-pin"
 REPO_URL = "https://github.com/leeovery/dex"
 # uvx otherwise takes the newest interpreter on the machine, and onnxruntime
 # (faster-whisper's dependency) can trail a new CPython by months with no
@@ -137,41 +137,6 @@ def default_channel() -> ReleaseChannel:
 # ---------------------------------------------------------------------------
 # Pin file
 # ---------------------------------------------------------------------------
-
-
-def _pin_fields(root: Path) -> list[str]:
-    """The pin line's whitespace-separated fields; empty when unpinned.
-
-    Split the way the shim splits it — on any whitespace, so a hand-edited
-    line with CRLF or stray blanks reads the same here as there.
-    """
-    path = root / PIN_FILE
-    if not path.exists():
-        return []
-    return path.read_text(encoding="utf-8").split()
-
-
-def read_pin(root: Path) -> str | None:
-    """The pinned release tag, or ``None`` when unpinned (file absent/empty)."""
-    fields = _pin_fields(root)
-    return fields[0] if fields else None
-
-
-def read_pin_commit(root: Path) -> str | None:
-    """The commit the pin records for its tag, or ``None`` when it carries none."""
-    fields = _pin_fields(root)
-    return fields[1] if len(fields) > 1 else None
-
-
-def write_pin(root: Path, tag: str, commit: str | None = None) -> None:
-    """Write the pin line — the one place the engine sets the pinned release.
-
-    ``<tag> <commit>`` when the commit is known, the bare tag when it is
-    not. Atomic (same-dir temp file, then replace), like every state write:
-    a crash mid-write must never leave a truncated pin for the shim to read.
-    """
-    line = tag if commit is None else f"{tag} {commit}"
-    atomic.write_text(root / PIN_FILE, line + "\n")
 
 
 def _validate_pin(pin: str) -> None:
@@ -688,7 +653,7 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
     root = instance.root
     notes: list[str] = []
     pin = read_pin(root)
-    pin_line = _pin_fields(root)
+    pin_line = pin_fields(root)
     if pin is not None:
         _validate_pin(pin)
     tags = _check_releases(channel, notes)
@@ -714,7 +679,7 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
     )
     if refresh.held is not None:
         notes.append(refresh.held)
-    if refresh.changed or _pin_fields(root) != pin_line:
+    if refresh.changed or pin_fields(root) != pin_line:
         notes.append("review + commit the refreshed files and the pin")
     switched = switch(root)
     if switched is not None and switched.reason is not None:
