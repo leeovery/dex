@@ -11,6 +11,8 @@ import asyncio
 import http.client
 import json
 import re
+import select
+import signal
 import socket
 import subprocess
 import sys
@@ -25,12 +27,16 @@ from typing import Any
 import pytest
 from mcp.server.mcpserver import MCPServer
 
+from dex_engine import atomic
 from dex_engine.pin import PIN_FILE
 from dex_engine.serve.http import Activity, serve
 from dex_engine.version import engine_version
 
 from .conftest import BOOKS, COFFEE, TEMPLATE
 
+VERSION = engine_version()
+# A pin naming the release the tests run, as the shim's pin does for the process it launches.
+PINNED = f"v{VERSION} abc\n"
 IDLE = 1.0
 PIN_INTERVAL = 0.1
 # Long enough that idleness never ends a test that is about something else.
@@ -50,13 +56,17 @@ INITIALIZE = {
 }
 
 
-def set_pin(root: Path, line: str | None) -> None:
-    """Write the anchor's pin as given, or take it away."""
+def set_pin(root: Path, line: str | bytes | None) -> None:
+    """Write the anchor's pin as given, or take it away.
+
+    Written whole, as sync writes it: a watch reading between a truncation
+    and the write would see no pin, and exit for that instead.
+    """
     path = root / PIN_FILE
     if line is None:
         path.unlink(missing_ok=True)
     else:
-        path.write_text(line, encoding="utf-8")
+        atomic.write_bytes(path, line if isinstance(line, bytes) else line.encode())
 
 
 @dataclass
@@ -142,7 +152,7 @@ def read_to_close(connection: socket.socket) -> None:
 
 @pytest.fixture
 def anchor(roots: list[Path]) -> Path:
-    set_pin(roots[0], "v0.2.0 abc\n")
+    set_pin(roots[0], PINNED)
     return roots[0]
 
 
@@ -177,7 +187,7 @@ class TestServing:
         with running(server, anchor) as live:
             pass
         assert live.log.lines[0] == (
-            f"dex-serve {engine_version()} on 127.0.0.1:{live.port}, serving {COFFEE}, {BOOKS}"
+            f"dex-serve {VERSION} on 127.0.0.1:{live.port}, serving {COFFEE}, {BOOKS}"
         )
 
 
@@ -200,12 +210,12 @@ class TestIdle:
     def test_a_request_held_open_keeps_it_up_past_the_idle(self, server, anchor):
         with running(server, anchor) as live, held_open(live.port):
             up = not live.exited_within(IDLE * 3)
-            set_pin(anchor, "v0.3.0 def\n")
+            set_pin(anchor, "v99.0.0 def\n")
         assert up
 
     def test_an_exit_closes_a_request_held_open_within_two_seconds(self, server, anchor):
         with running(server, anchor) as live, held_open(live.port) as connection:
-            set_pin(anchor, "v0.3.0 def\n")
+            set_pin(anchor, "v99.0.0 def\n")
             moved = time.monotonic()
             read_to_close(connection)
             closed = time.monotonic() - moved
@@ -217,10 +227,12 @@ class TestPinWatch:
     @pytest.mark.parametrize(
         ("before", "after", "said"),
         [
-            pytest.param("v0.2.0 abc\n", "v0.3.0 def\n", "v0.2.0 abc to v0.3.0 def", id="moves on"),
-            pytest.param("v0.2.0\n", "v0.2.0 abc\n", "v0.2.0 to v0.2.0 abc", id="gains a commit"),
-            pytest.param(None, "v0.2.0 abc\n", "no pin to v0.2.0 abc", id="appears"),
-            pytest.param("v0.2.0 abc\n", None, "v0.2.0 abc to no pin", id="vanishes"),
+            pytest.param(PINNED, "v99.0.0 def\n", f"v{VERSION} abc to v99.0.0 def", id="moves on"),
+            pytest.param(
+                f"v{VERSION}\n", PINNED, f"v{VERSION} to v{VERSION} abc", id="gains a commit"
+            ),
+            pytest.param(None, PINNED, f"no pin to v{VERSION} abc", id="appears"),
+            pytest.param(PINNED, None, f"v{VERSION} abc to no pin", id="vanishes"),
         ],
     )
     def test_any_change_to_the_pin_exits(self, server, anchor, before, after, said):
@@ -232,10 +244,61 @@ class TestPinWatch:
 
     def test_the_same_fields_written_differently_are_no_move(self, server, anchor):
         with running(server, anchor, idle=LONG_IDLE) as live:
-            set_pin(anchor, "  v0.2.0\tabc\r\n")
+            set_pin(anchor, f"  v{VERSION}\tabc\r\n")
             up = not live.exited_within(PIN_INTERVAL * 5)
-            set_pin(anchor, "v0.3.0 def\n")
+            set_pin(anchor, "v99.0.0 def\n")
         assert up
+
+    def test_a_pin_naming_another_release_at_start_exits_at_once(self, server, anchor):
+        set_pin(anchor, "v0.0.1 abc\n")
+        with running(server, anchor, idle=LONG_IDLE) as live:
+            assert live.exited_within(SETTLE)
+        assert live.log.lines[-1] == (
+            f"exiting: the anchor's pin names v0.0.1 abc, and this process runs {VERSION}"
+        )
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            pytest.param(PINNED, id="its tag"),
+            pytest.param(f"{VERSION} abc\n", id="its tag without the v"),
+            pytest.param(None, id="no pin, as an unpinned anchor runs main"),
+        ],
+    )
+    def test_a_pin_naming_the_running_release_keeps_it_serving(self, server, anchor, line):
+        set_pin(anchor, line)
+        with running(server, anchor, idle=LONG_IDLE) as live:
+            up = not live.exited_within(PIN_INTERVAL * 5)
+            set_pin(anchor, "v99.0.0 def\n")
+        assert up
+
+    def test_a_pin_that_turns_unreadable_exits(self, server, anchor):
+        with running(server, anchor, idle=LONG_IDLE) as live:
+            (anchor / PIN_FILE).chmod(0)
+            assert live.exited_within(SETTLE)
+        assert live.log.lines[-1].startswith(
+            f"exiting: the anchor's pin moved from v{VERSION} abc to an unreadable pin ("
+        )
+
+    def test_a_pin_that_will_not_decode_is_unreadable(self, server, anchor):
+        with running(server, anchor, idle=LONG_IDLE) as live:
+            set_pin(anchor, b"\xff\xfe v1\n")
+            assert live.exited_within(SETTLE)
+        assert live.log.lines[-1].startswith(
+            f"exiting: the anchor's pin moved from v{VERSION} abc to an unreadable pin ("
+        )
+
+    def test_an_unreadable_pin_at_start_is_a_value_of_its_own(self, server, anchor):
+        set_pin(anchor, b"\xff\xfe v1\n")
+        with running(server, anchor, idle=LONG_IDLE) as live:
+            up = not live.exited_within(PIN_INTERVAL * 5)
+            set_pin(anchor, PINNED)
+            assert live.exited_within(SETTLE)
+        assert up
+        assert live.log.lines[-1].startswith(
+            "exiting: the anchor's pin moved from an unreadable pin ("
+        )
+        assert live.log.lines[-1].endswith(f") to v{VERSION} abc")
 
 
 # The launchd job's own process, as near as a test gets: a fresh interpreter
@@ -253,33 +316,80 @@ serve(server, socket.socket(fileno=fd), anchor=root, served=[root.name], pin_int
 """
 
 
+@contextmanager
+def launched(anchor: Path) -> Iterator[tuple[subprocess.Popen[str], int]]:
+    """The server in a child process, on a socket it inherits; yield once it has answered."""
+    sock = socket.create_server(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    child = subprocess.Popen(  # noqa: S603 — this interpreter, test-built args
+        [sys.executable, "-c", CHILD, str(sock.fileno()), str(anchor), str(TEMPLATE)],
+        pass_fds=[sock.fileno()],
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    sock.close()
+    try:
+        post(port, INITIALIZE)
+        yield child, port
+    finally:
+        child.kill()
+
+
+STAMP = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d dex-serve: "
+
+
+def unstamped(logged: str) -> list[str]:
+    """The log's lines without their stamps, once every line is seen to carry one."""
+    lines = logged.splitlines()
+    assert all(re.match(STAMP, line) for line in lines), logged
+    return [re.sub(STAMP, "", line) for line in lines]
+
+
+def next_line(child: subprocess.Popen[str]) -> str:
+    """The child's next log line, waited on for no longer than the settle."""
+    assert child.stderr is not None
+    ready, _, _ = select.select([child.stderr], [], [], SETTLE)
+    assert ready, "the child logged nothing more"
+    return child.stderr.readline()
+
+
 class TestTheLog:
     def test_it_holds_the_start_and_the_exit_and_nothing_else(self, anchor):
-        sock = socket.create_server(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-        child = subprocess.Popen(  # noqa: S603 — this interpreter, test-built args
-            [sys.executable, "-c", CHILD, str(sock.fileno()), str(anchor), str(TEMPLATE)],
-            pass_fds=[sock.fileno()],
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        sock.close()
-        try:
-            post(port, INITIALIZE)
+        with launched(anchor) as (child, port):
             post(port, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             with held_open(port) as connection:
-                set_pin(anchor, "v0.3.0 def\n")
+                set_pin(anchor, "v99.0.0 def\n")
                 read_to_close(connection)
             _, logged = child.communicate(timeout=SETTLE)
-        finally:
-            child.kill()
-        stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d dex-serve: "
         assert child.returncode == 0
-        assert [re.sub(stamp, "", line) for line in logged.splitlines()] == [
-            f"dex-serve {engine_version()} on 127.0.0.1:{port}, serving {COFFEE}",
-            "exiting: the anchor's pin moved from v0.2.0 abc to v0.3.0 def",
+        assert unstamped(logged) == [
+            f"dex-serve {VERSION} on 127.0.0.1:{port}, serving {COFFEE}",
+            f"exiting: the anchor's pin moved from v{VERSION} abc to v99.0.0 def",
         ]
-        assert all(re.match(stamp, line) for line in logged.splitlines())
+
+    def test_a_stop_from_launchd_is_said(self, anchor):
+        with launched(anchor) as (child, port), held_open(port) as connection:
+            child.send_signal(signal.SIGTERM)
+            read_to_close(connection)
+            _, logged = child.communicate(timeout=SETTLE)
+        assert child.returncode == -signal.SIGTERM
+        assert unstamped(logged) == [
+            f"dex-serve {VERSION} on 127.0.0.1:{port}, serving {COFFEE}",
+            "exiting: stopped by SIGTERM",
+        ]
+
+    def test_a_stop_during_an_exit_adds_no_second_line(self, anchor):
+        with launched(anchor) as (child, port), held_open(port) as connection:
+            started = next_line(child)
+            set_pin(anchor, "v99.0.0 def\n")
+            exiting = next_line(child)
+            child.send_signal(signal.SIGTERM)
+            read_to_close(connection)
+            _, rest = child.communicate(timeout=SETTLE)
+        assert unstamped(started + exiting + rest) == [
+            f"dex-serve {VERSION} on 127.0.0.1:{port}, serving {COFFEE}",
+            f"exiting: the anchor's pin moved from v{VERSION} abc to v99.0.0 def",
+        ]
 
 
 class Clock:

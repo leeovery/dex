@@ -2,9 +2,10 @@
 
 launchd keeps the job's port and starts the process on the first connection
 to it. The process serves MCP's streamable HTTP there, stateless, until
-nothing has been open for a spell or the anchor instance's pin moves, then
-exits; launchd starts it again on the next connection, at whatever release
-the anchor's pin names by then.
+nothing has been open for a spell, or the anchor instance's pin moves or
+names a release other than the one running, then exits; launchd starts it
+again on the next connection, at whatever release the anchor's pin names by
+then.
 
 Idle means nothing open, not nothing arriving: a Claude Code session holds a
 ``subscriptions/listen`` request open for as long as it lives, and reopens it
@@ -19,12 +20,15 @@ import ctypes
 import datetime
 import logging
 import os
+import signal
 import socket
 import sys
 import time
 from collections.abc import Callable, Coroutine, Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from types import FrameType
+from typing import Any, TypeAlias
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
@@ -116,10 +120,11 @@ def serve(  # noqa: PLR0913 — the socket and the log are seams, the spans are 
     pin_interval: float = PIN_INTERVAL,
     log: Callable[[str], None] = _stderr,
 ) -> None:
-    """Serve ``server`` on ``sock`` until it falls idle or the anchor's pin moves.
+    """Serve ``server`` on ``sock`` until it falls idle or the anchor's pin ends it.
 
     Args:
-        server: The built server, tools attached.
+        server: The built server, tools attached. Its version is the release
+            this process runs, which the anchor's pin has to name.
         sock: A listening loopback socket. The port it is bound to is the
             one the host and origin checks admit.
         anchor: The instance whose pin names the release this process runs.
@@ -131,26 +136,53 @@ def serve(  # noqa: PLR0913 — the socket and the log are seams, the spans are 
     """
     host, port = sock.getsockname()[:2]
     activity = Activity(_app(server, port))
-    http = uvicorn.Server(
+    http = _Server(
         uvicorn.Config(
             activity,
             log_level="warning",
             access_log=False,
             timeout_graceful_shutdown=_GRACE,
             lifespan="on",
-        )
+        ),
+        log,
     )
-    pinned = pin_fields(anchor)
+    pinned = _read_pin(anchor)
     log(f"dex-serve {server.version} on {host}:{port}, serving {', '.join(served)}")
+    watches = [
+        _until_idle(activity, idle),
+        _until_the_pin_ends_it(anchor, pinned, server.version, pin_interval),
+    ]
     with _quiet_logs():
-        reason = asyncio.run(
-            _until_stopped(
-                http,
-                sock,
-                [_until_idle(activity, idle), _until_pin_moves(anchor, pinned, pin_interval)],
-            )
-        )
-    log(f"exiting: {reason}")
+        asyncio.run(_serve_until_stopped(http, sock, watches))
+
+
+class _Server(uvicorn.Server):
+    """uvicorn's server, saying once why it exits, at the moment the exit begins.
+
+    Said then rather than once serving ends, because uvicorn re-raises a
+    signal it caught after shutting down: a process launchd stops dies
+    before anything after ``serve()`` runs.
+    """
+
+    def __init__(self, config: uvicorn.Config, log: Callable[[str], None]) -> None:
+        super().__init__(config)
+        self._log = log
+        self._said = False
+
+    def stop(self, reason: str) -> None:
+        """Begin the exit, giving open requests the grace, and say why."""
+        self._say(reason)
+        self.should_exit = True
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        """Say which signal stopped the server, then let uvicorn handle it."""
+        self._say(f"stopped by {signal.Signals(sig).name}")
+        super().handle_exit(sig, frame)
+
+    def _say(self, reason: str) -> None:
+        if not self._said:
+            self._said = True
+            self._log(f"exiting: {reason}")
 
 
 def _app(server: MCPServer, port: int) -> ASGIApp:
@@ -171,15 +203,13 @@ def _app(server: MCPServer, port: int) -> ASGIApp:
     )
 
 
-async def _until_stopped(
-    http: uvicorn.Server, sock: socket.socket, watches: list[Coroutine[Any, Any, str]]
-) -> str:
-    """Serve until the first watch returns, and say why it did."""
-    reasons: list[str] = []
+async def _serve_until_stopped(
+    http: _Server, sock: socket.socket, watches: Sequence[Coroutine[Any, Any, str]]
+) -> None:
+    """Serve until a watch returns or a signal comes, whichever is first."""
 
     async def stop_on(watch: Coroutine[Any, Any, str]) -> None:
-        reasons.append(await watch)
-        http.should_exit = True
+        http.stop(await watch)
 
     async with asyncio.TaskGroup() as group:
         watching = [group.create_task(stop_on(watch)) for watch in watches]
@@ -188,7 +218,6 @@ async def _until_stopped(
         finally:
             for task in watching:
                 task.cancel()
-    return reasons[0] if reasons else "stopped"
 
 
 async def _until_idle(activity: Activity, idle: float) -> str:
@@ -199,16 +228,51 @@ async def _until_idle(activity: Activity, idle: float) -> str:
     return f"idle, nothing open for {idle:g}s"
 
 
-async def _until_pin_moves(anchor: Path, pinned: list[str], interval: float) -> str:
+@dataclass(frozen=True, slots=True)
+class _Unreadable:
+    """A pin that is there and will not read: a value of its own, as no pin is."""
+
+    reason: str
+
+
+# What the watch compares: the pin's fields, empty when there is no pin.
+_Pin: TypeAlias = tuple[str, ...] | _Unreadable
+
+
+def _read_pin(anchor: Path) -> _Pin:
+    try:
+        return tuple(pin_fields(anchor))
+    except (OSError, UnicodeDecodeError) as e:
+        return _Unreadable(str(e))
+
+
+async def _until_the_pin_ends_it(anchor: Path, pinned: _Pin, running: str, interval: float) -> str:
+    """Return once the pin has changed, or names a release other than ``running``.
+
+    The second, checked from the start, catches a sync that moved the pin
+    after the shim read it to launch this process and before this process
+    read it here: the pin then never moves again, yet names another release.
+    """
     current = pinned
-    while current == pinned:
+    while (reason := _pin_ending(pinned, current, running)) is None:
         await asyncio.sleep(interval)
-        current = await asyncio.to_thread(pin_fields, anchor)
-    return f"the anchor's pin moved from {_shown(pinned)} to {_shown(current)}"
+        current = await asyncio.to_thread(_read_pin, anchor)
+    return reason
 
 
-def _shown(fields: list[str]) -> str:
-    return " ".join(fields) if fields else "no pin"
+def _pin_ending(pinned: _Pin, current: _Pin, running: str) -> str | None:
+    if current != pinned:
+        return f"the anchor's pin moved from {_shown(pinned)} to {_shown(current)}"
+    tag = current[0] if isinstance(current, tuple) and current else None
+    if tag is not None and tag.removeprefix("v") != running:
+        return f"the anchor's pin names {_shown(current)}, and this process runs {running}"
+    return None
+
+
+def _shown(pin: _Pin) -> str:
+    if isinstance(pin, _Unreadable):
+        return f"an unreadable pin ({pin.reason})"
+    return " ".join(pin) if pin else "no pin"
 
 
 @contextlib.contextmanager
