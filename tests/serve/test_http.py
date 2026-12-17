@@ -30,7 +30,7 @@ from mcp.server.mcpserver import MCPServer
 
 from dex_engine import atomic
 from dex_engine.pin import PIN_FILE
-from dex_engine.serve.http import Activity, serve
+from dex_engine.serve.http import Activity, _pinned_as_it_launched, serve
 from dex_engine.version import engine_version
 
 from .conftest import BOOKS, COFFEE, TEMPLATE
@@ -291,6 +291,17 @@ class TestPinWatch:
                 f"the anchor's pin names v0.0.1 abc, and this process runs {VERSION}: "
                 "a release whose version is not its tag, served as it is"
             )
+        ]
+
+    def test_a_pin_gone_since_it_was_read_is_being_written_now(self, anchor):
+        set_pin(anchor, None)
+        lines: list[str] = []
+        exits = _pinned_as_it_launched(
+            anchor, ("v0.0.1", "abc"), VERSION, now=lambda: WRITTEN + 86400, log=lines.append
+        )
+        assert exits
+        assert lines == [
+            f"exiting: the anchor's pin names v0.0.1 abc, and this process runs {VERSION}"
         ]
 
     def test_the_release_a_racing_pin_names_serves_when_relaunched(self, anchor):

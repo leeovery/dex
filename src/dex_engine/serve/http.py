@@ -34,7 +34,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from dex_engine.pin import PIN_FILE, pin_fields
+from dex_engine.pin import pin_fields, pin_written
 
 __all__ = ["IDLE", "PIN_INTERVAL", "Activity", "launchd_socket", "serve"]
 
@@ -265,13 +265,15 @@ def _pinned_as_it_launched(
     another release, written moments ago. One naming another release and
     written earlier is no race but a release whose version is not its tag,
     which exiting for would restart the server for ever, so it is said once
-    and served.
+    and served. A pin gone or unreadable since it was read is being written
+    now, so launchd's relaunch reads whatever it then names.
     """
     tag = pinned[0] if isinstance(pinned, tuple) and pinned else None
     if tag is None or tag.removeprefix("v") == running:
         return False
     other = f"the anchor's pin names {_shown(pinned)}, and this process runs {running}"
-    if now() - (anchor / PIN_FILE).stat().st_mtime <= _RACE:
+    written = pin_written(anchor)
+    if written is None or now() - written <= _RACE:
         log(f"exiting: {other}")
         return True
     log(f"{other}: a release whose version is not its tag, served as it is")

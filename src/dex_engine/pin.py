@@ -11,7 +11,7 @@ from pathlib import Path
 
 from dex_engine import atomic
 
-__all__ = ["PIN_FILE", "pin_fields", "read_pin", "read_pin_commit", "write_pin"]
+__all__ = ["PIN_FILE", "pin_fields", "pin_written", "read_pin", "read_pin_commit", "write_pin"]
 
 PIN_FILE = ".dex-engine-pin"
 
@@ -39,6 +39,14 @@ def read_pin_commit(root: Path) -> str | None:
     """The commit the pin records for its tag, or ``None`` when it carries none."""
     fields = pin_fields(root)
     return fields[1] if len(fields) > 1 else None
+
+
+def pin_written(root: Path) -> float | None:
+    """When the pin was last written, as its mtime; ``None`` when it can't be dated."""
+    try:
+        return (root / PIN_FILE).stat().st_mtime
+    except OSError:
+        return None
 
 
 def write_pin(root: Path, tag: str, commit: str | None = None) -> None:
