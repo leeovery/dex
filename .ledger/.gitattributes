@@ -3,3 +3,5 @@ sessions/** merge=union
 * filter=ledger diff=ledger -text
 .gitattributes -filter -diff
 access/** -filter -diff
+people.toml merge=union
+people.toml -filter -diff
