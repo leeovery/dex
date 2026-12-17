@@ -768,7 +768,18 @@ class TestCodeWrite:
         binary = tmp_path / "empty-bin" / "claude"
         binary.write_text("#!/bin/sh\necho 'not logged in' >&2\nexit 1\n", encoding="utf-8")
         binary.chmod(0o755)
-        with pytest.raises(ValueError, match="not logged in"):
+        with pytest.raises(ValueError, match=r"^`claude mcp add .*` failed: not logged in$"):
+            connect_code(anchor=anchored[0], roots=anchored)
+
+    @pytest.mark.usefixtures("claude_cli")
+    def test_a_cli_that_will_not_run_says_why(self, anchored, monkeypatch):
+        def unrunnable(argv, **_kwargs):
+            raise PermissionError(13, "Permission denied", argv[0])
+
+        monkeypatch.setattr(subprocess, "run", unrunnable)
+        with pytest.raises(
+            ValueError, match=r"^could not run the claude CLI \(.*Permission denied"
+        ):
             connect_code(anchor=anchored[0], roots=anchored)
 
     def test_without_the_cli_nothing_is_attempted(self, anchored):
@@ -805,6 +816,15 @@ class TestClientSelection:
         out = capsys.readouterr().out
         assert "desktop app: added" in out
         assert "code: skipped — no claude CLI on PATH" in out
+
+    @pytest.mark.usefixtures("claude_cli")
+    def test_a_skipped_client_does_not_stop_the_next(self, tmp_path, anchored, capsys):
+        absent = tmp_path / "absent.json"
+        main(["--instance", str(anchored[0]), "--config", str(absent)])
+        lines = capsys.readouterr().out.splitlines()
+        assert len(lines) == 2
+        assert lines[0].startswith("Claude Code: added")
+        assert lines[1].startswith(f"desktop: skipped — {absent}: no such file")
 
     def test_a_run_that_reached_nothing_fails_loudly(self, tmp_path, anchored):
         # Two skips and a zero exit is how an owner ends up believing they

@@ -263,6 +263,44 @@ class TestWhenItActs:
         before = servers()
         self.unchanged(switch(anchored[0], log, home), log, home, before)
 
+    def test_with_another_program_in_an_instance_s_bin(self, anchored, log, home):
+        other = anchored[0] / "bin" / "dex-old"
+        other.write_text("#!/bin/sh\n", encoding="utf-8")
+        file_entry({**stdio(anchored[0], *anchored), "command": str(other)})
+        before = servers()
+        self.unchanged(switch(anchored[0], log, home), log, home, before)
+
+    def test_with_the_launcher_filed_as_another_transport(self, anchored, log, home):
+        file_entry({**stdio(anchored[0], *anchored), "type": "sse"})
+        before = servers()
+        self.unchanged(switch(anchored[0], log, home), log, home, before)
+
+    @pytest.mark.parametrize(
+        "reshape",
+        [
+            pytest.param(
+                lambda entry: {**entry, "command": [entry["command"]]},
+                id="a command that is not a string",
+            ),
+            pytest.param(
+                lambda entry: {**entry, "args": [*entry["args"], 1]},
+                id="arguments that are not all strings",
+            ),
+            pytest.param(
+                lambda entry: {**entry, "env": ["PATH=/usr/bin"]},
+                id="an environment that is not a mapping",
+            ),
+            pytest.param(
+                lambda entry: {**entry, "env": {"PATH": 1}},
+                id="an environment value that is not a string",
+            ),
+        ],
+    )
+    def test_with_a_launcher_of_another_shape(self, anchored, log, home, reshape):
+        file_entry(reshape(stdio(anchored[0], *anchored)))
+        before = servers()
+        self.unchanged(switch(anchored[0], log, home), log, home, before)
+
     def test_with_a_relative_launcher(self, anchored, log, home):
         file_entry({**stdio(anchored[0], *anchored), "command": "bin/dex"})
         before = servers()
@@ -331,6 +369,26 @@ class TestTheSwitch:
         file_entry(entry)
         assert switch(anchored[0], log, home) == SWITCHED
 
+    def test_an_entry_with_no_environment_is_moved(self, anchored, log, home):
+        entry = stdio(anchored[0], *anchored)
+        del entry["type"], entry["env"]
+        file_entry(entry)
+        assert switch(anchored[0], log, home) == SWITCHED
+
+    def test_the_answer_check_is_told_the_job_s_home(self, anchored, log, home):
+        file_entry(stdio(anchored[0], *anchored))
+        answer = FakeAnswer(log)
+        switch(anchored[0], log, home, answer=answer)
+        assert answer.home == home
+
+    def test_a_server_still_running_under_the_label_is_waited_out(self, anchored, log, home):
+        file_entry(stdio(anchored[0], *anchored))
+        slept: list[float] = []
+        launchctl = FakeLaunchctl(log, loaded=True, lingers=2)
+        outcome = switch(anchored[0], log, home, launchctl=launchctl, sleep=slept.append)
+        assert outcome == SWITCHED
+        assert slept == [0.1, 0.1]
+
     def test_the_lock_and_the_failure_record_live_in_the_user_s_caches(self, anchored, log, home):
         file_entry(stdio(anchored[0], *anchored))
         caches = home / "Library" / "Caches" / "dex"
@@ -383,6 +441,37 @@ class TestAFailedSwitch:
         assert calls(log) == [*load(home), f"answer {JOB_URL}", BOOTOUT, PRINT]
         assert not launchctl.loaded
         assert not launchd.plist_path(JOB, home).exists()
+        assert servers()[SERVER] == before
+
+    def test_a_job_still_running_when_taken_away_is_waited_out(self, anchored, log, home):
+        file_entry(stdio(anchored[0], *anchored))
+        launchctl = FakeLaunchctl(log, lingers=2)
+        slept: list[float] = []
+        outcome = switch(
+            anchored[0],
+            log,
+            home,
+            launchctl=launchctl,
+            answer=FakeAnswer(log, error="no answer"),
+            sleep=slept.append,
+        )
+        assert outcome == Switch(SwitchResult.FAILED, SwitchFailure.NO_ANSWER)
+        assert slept == [0.1, 0.1]
+        assert not launchctl.loaded
+
+    def test_a_job_launchctl_cannot_be_run_to_take_away_still_says_why(self, anchored, log, home):
+        before = stdio(anchored[0], *anchored)
+        file_entry(before)
+        launchctl = FakeLaunchctl(log)
+
+        def gone(args: Sequence[str]):
+            if launchctl.loaded:
+                raise FileNotFoundError(2, "No such file or directory", "/bin/launchctl")
+            return launchctl(args)
+
+        answer = FakeAnswer(log, error="no answer")
+        outcome = switch(anchored[0], log, home, launchctl=gone, answer=answer)
+        assert outcome == Switch(SwitchResult.FAILED, SwitchFailure.NO_ANSWER)
         assert servers()[SERVER] == before
 
     def test_a_job_that_cannot_be_seen_to_go_keeps_its_plist(self, anchored, log, home):
@@ -529,6 +618,18 @@ class TestATornConfig:
         outcome = switch(anchored[0], log, home, claude=claude, sleep=written_meanwhile)
         assert outcome == SWITCHED
         assert slept == [0.1, 0.1]
+
+    def test_a_put_back_caught_mid_write_is_read_again(self, anchored, log, home):
+        file_entry(stdio(anchored[0], *anchored))
+        launchctl = FakeLaunchctl(log)
+        claude = FakeClaude(log, refuse=["add -s user --transport"], torn=[f"add -s user {SERVER}"])
+        slept: list[float] = []
+        outcome = switch(
+            anchored[0], log, home, claude=claude, launchctl=launchctl, sleep=slept.append
+        )
+        assert outcome == Switch(SwitchResult.FAILED, SwitchFailure.ENTRY_REWRITE_FAILED)
+        assert slept == [0.1, 0.1, 0.1, 0.1]
+        assert launchctl.loaded
 
 
 class TestTheAnchor:
@@ -730,6 +831,11 @@ class TestTheBackoff:
         assert calls(log) == []
         assert servers()[SERVER] == stdio(anchored[0], *anchored)
 
+    def test_a_failure_this_very_moment_is_waited_out(self, anchored, log, home):
+        self.fail_once(anchored, log, home)
+        assert switch(anchored[0], log, home) is None
+        assert calls(log) == []
+
     def test_a_day_later_it_tries_again(self, anchored, log, home):
         self.fail_once(anchored, log, home)
         later = NOW + datetime.timedelta(hours=24)
@@ -832,7 +938,10 @@ class TestTheIssue:
 
     def test_a_recurrence_on_a_newer_engine_says_so(self):
         filable = switch_issue(SwitchFailure.NO_ANSWER, error=None, engine_version="0.9.0")
-        assert "Recurrence of #12 on a newer engine" in filable.body(12)
+        assert filable.body(12) == (
+            HEADER + "Recurrence of #12 on a newer engine — possible regression.\n\n"
+            "- engine: 0.9.0\n- reason: no-answer"
+        )
 
     def test_a_second_identical_failure_files_nothing_more(self, tmp_path):
         gh = FakeGh()

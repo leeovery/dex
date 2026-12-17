@@ -417,7 +417,7 @@ one aborts with "nothing matches". An audit of such a method is hand work:
 apply the operator with an edit, run the suite, revert.
 
 `mutants/` is a scratch copy of the tree; it is gitignored and safe to delete.
-Two accommodations make a run possible at all, and both are commented where
+Three accommodations make a run possible at all, and each is commented where
 they live: three tests are deselected in `[tool.mutmut]`, because mutmut
 instruments by renaming functions and writing mutant copies beside them, and
 those three assert on a traceback frame's function name
@@ -425,7 +425,11 @@ those three assert on a traceback frame's function name
 (`tests/pipeline/test_ledger.py`); and `tests/conftest.py` relaxes one
 hypothesis health check when `MUTANT_UNDER_TEST` is in the environment,
 because mutmut calls every property twice in one process and hypothesis reads
-that as two executors. Neither weakens an ordinary run.
+that as two executors. A third keeps one method out of mutation altogether:
+`serve/http.py`'s `Activity.__call__` carries `# pragma: no mutate block`,
+because uvicorn tells an app from an app factory by calling it with no
+arguments, mutmut's trampoline accepts any, and every served test then fails
+before a mutant runs; audit that method by hand. None weakens an ordinary run.
 
 ## When you change things (anti-drift rules)
 

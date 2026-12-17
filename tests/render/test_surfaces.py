@@ -1017,6 +1017,7 @@ class TestSyncReport:
     def test_a_switched_machine_says_claude_code_uses_the_shared_server(self):
         out = self.switched(result="switched")
         assert out.endswith(
+            "**Machinery changes** — 0\n\n"
             "**Shared server** — Claude Code now uses the shared dex server: new sessions "
             "reach it, and open ones keep their own until they end.\n"
         )

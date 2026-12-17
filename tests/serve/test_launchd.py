@@ -8,6 +8,7 @@ the one part tested against a real socket, a tiny HTTP server on a free port.
 import json
 import os
 import plistlib
+import re
 import socket
 import subprocess
 import threading
@@ -250,6 +251,14 @@ class TestRestore:
         assert slept == [0.1, 0.1]
         assert launchctl.loaded
 
+    def test_nothing_before_waits_out_a_running_server_before_the_plist_goes(self, tmp_path, log):
+        install(tmp_path, FakeLaunchctl(log))
+        launchctl = FakeLaunchctl(log, loaded=True, lingers=2)
+        slept: list[float] = []
+        launchd.restore(None, label=JOB, home=tmp_path, launchctl=launchctl, sleep=slept.append)
+        assert slept == [0.1, 0.1]
+        assert not plist(tmp_path).exists()
+
     def test_nothing_before_is_nothing_after(self, tmp_path, log):
         launchctl = FakeLaunchctl(log)
         install(tmp_path, launchctl)
@@ -270,6 +279,14 @@ class TestLoad:
             f"launchctl bootstrap gui/{UID} {plist(tmp_path)}",
         ]
         assert plist(tmp_path).read_bytes() == before
+        assert launchctl.loaded
+
+    def test_a_running_server_is_waited_out_before_the_load(self, tmp_path, log):
+        install(tmp_path, FakeLaunchctl(log))
+        launchctl = FakeLaunchctl(log, loaded=True, lingers=2)
+        slept: list[float] = []
+        launchd.load(label=JOB, home=tmp_path, launchctl=launchctl, sleep=slept.append)
+        assert slept == [0.1, 0.1]
         assert launchctl.loaded
 
     def test_a_refused_load_says_what_launchd_said(self, tmp_path, log):
@@ -295,6 +312,11 @@ class TestUninstall:
         assert slept == [0.1, 0.1]
         assert not launchctl.loaded
 
+    def test_a_file_where_its_folder_should_be_is_already_uninstalled(self, tmp_path, log):
+        (tmp_path / "Library").write_text("not a folder")
+        launchd.uninstall(label=JOB, home=tmp_path, launchctl=FakeLaunchctl(log))
+        assert (tmp_path / "Library").read_text() == "not a folder"
+
     def test_nothing_installed_is_already_uninstalled(self, tmp_path, log):
         launchd.uninstall(label=JOB, home=tmp_path, launchctl=FakeLaunchctl(log))
         assert calls(log) == [f"launchctl bootout {SERVICE}", f"launchctl print {SERVICE}"]
@@ -315,6 +337,16 @@ class TestRunLaunchctl:
         assert asked["argv"] == ["/bin/launchctl", "print", "gui/0/com.example.x"]
         assert asked["timeout"] == launchd.LAUNCHCTL_TIMEOUT == 30
 
+    def test_a_failing_call_returns_how_it_ended_and_what_it_said(self, monkeypatch):
+        real = subprocess.run
+
+        def stand_in(_argv, **kwargs):
+            return real(["/bin/sh", "-c", "echo out; echo err >&2; exit 3"], **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", stand_in)
+        done = launchd.run_launchctl(["bootstrap", "gui/0", "x.plist"])
+        assert (done.returncode, done.stdout, done.stderr) == (3, "out\n", "err\n")
+
     def test_a_call_that_never_finishes_has_failed(self, monkeypatch):
         def hung(argv, **kwargs):
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
@@ -324,6 +356,7 @@ class TestRunLaunchctl:
         # Killed, as subprocess leaves a process it timed out: a failure to
         # whatever checks for success, and no answer to whatever asks.
         assert done.returncode < 0
+        assert (done.args, done.stdout) == (["/bin/launchctl", "bootstrap", "gui/0", "x.plist"], "")
         assert done.stderr == "no answer in 30 seconds"
 
 
@@ -600,8 +633,29 @@ class TestAwaitAnswer:
 
     def test_a_success_that_is_not_200_is_refused(self, answering):
         server = serve(answering, 202, DEX_ANSWER)
-        with pytest.raises(ValueError, match="HTTP 202"):
+        with pytest.raises(ValueError, match=f"^{re.escape(server.url)} answered HTTP 202"):
             launchd.await_answer(server.url)
+
+    def test_a_server_that_takes_the_request_and_never_answers_fails_at_the_deadline(self):
+        clock = Clock()
+        clock.now = 1000.0
+        refused: list[ValueError] = []
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            address = f"http://127.0.0.1:{listener.getsockname()[1]}/mcp"
+
+            def wait() -> None:
+                try:
+                    launchd.await_answer(address, timeout=1, clock=clock, sleep=clock.sleep)
+                except ValueError as e:
+                    refused.append(e)
+
+            thread = threading.Thread(target=wait, daemon=True)
+            thread.start()
+            thread.join(10)
+        assert not thread.is_alive()
+        assert "within 1 seconds (timed out)" in str(refused[0])
 
     def test_no_answer_is_waited_for_until_the_deadline(self):
         clock = Clock()
@@ -610,6 +664,7 @@ class TestAwaitAnswer:
             launchd.await_answer(address, timeout=2, clock=clock, sleep=clock.sleep)
         assert clock.slept == [0.5, 0.5, 0.5]
         assert "within 2 seconds" in str(refused.value)
+        assert "Connection refused" in str(refused.value)
 
     def test_no_answer_names_the_log_of_the_job_s_home(self, tmp_path):
         clock = Clock()
