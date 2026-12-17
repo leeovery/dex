@@ -5,12 +5,12 @@ server entry per client, so the owner can ask their dex from the desktop app's
 chat and from any Claude Code session on the machine. A client that is not
 installed is skipped, never asked about and never reported as a gap.
 
-The launcher is deliberately version-free, and identical for every client. A
-tag in a config would be a second pin: sync bumps every instance's
-``.dex-engine-pin`` while the config stays frozen at the day it was written,
-and nothing would say so. The command is an anchor instance's own ``bin/dex``
-instead, so that instance's pin stays the one version authority and the next
-launch runs whatever sync last pinned.
+The launcher is deliberately version-free, and the same command whichever
+client starts it. A tag in a config would be a second pin: sync bumps every
+instance's ``.dex-engine-pin`` while the config stays frozen at the day it was
+written, and nothing would say so. The command is an anchor instance's own
+``bin/dex`` instead, so that instance's pin stays the one version authority and
+the next launch runs whatever sync last pinned.
 
 The two clients are written by different means, and the difference is the
 point.
@@ -28,9 +28,17 @@ its config in process. That file carries live session and project state and is
 rewritten by every running session, so a read-modify-write from here can drop
 a concurrent write — the one place where this codebase's "one serialization
 boundary" loses to "another program owns this file and is writing to it right
-now". Reading it is still safe, and the gap check does exactly that. Its entry
-carries no PATH: Claude Code inherits a real user PATH, and freezing an
-install-day snapshot into the entry would be a downgrade, not insurance.
+now". Reading it is still safe, and the gap check does exactly that.
+
+On macOS, Claude Code's entry is a URL, not a command: one shared server,
+which a launchd job starts on the first connection, answers every session on
+the machine, so a machine runs one server for all of them rather than one per
+session. The job runs the anchor's shim, carries the installing shell's PATH
+for the desktop app's reason, and is the record of what is served; the entry
+is written only after the server has answered. Anywhere else the entry is the
+stdio command, carrying no PATH: Claude Code inherits a real user PATH, and
+freezing an install-day snapshot into the entry would be a downgrade, not
+insurance.
 
 One verified trap decides the write order: ``claude mcp add`` REFUSES a name
 that already exists — it never replaces. Since re-running this command with a
@@ -47,11 +55,13 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
+from typing import Protocol
 
 from dex_engine.atomic import write_text
 
+from . import launchd
 from .roster import build_roster
 
 __all__ = [
@@ -79,6 +89,15 @@ CLIENTS = ("desktop", "code")
 # asked outright rather than guessed at, because a guess writes a file the app
 # never reads and nothing says so.
 _MACOS_CONFIG = "Library/Application Support/Claude/claude_desktop_config.json"
+
+
+class AnswerCheck(Protocol):
+    """Waits for the shared server to answer at ``address``, raising ValueError if it does not."""
+
+    def __call__(self, address: str, *, home: Path | None) -> None:
+        """Wait; ``home`` holds the job, and so the server's log."""
+        ...
+
 
 # Claude Code's user-scope config. Written by `claude mcp add -s user` and only
 # ever read here; CLAUDE_CONFIG_DIR relocates it, which is also the test seam.
@@ -211,34 +230,113 @@ def connect(config: Path, *, anchor: Path, roots: Sequence[Path], path: str | No
     )
 
 
-def connect_code(*, anchor: Path, roots: Sequence[Path]) -> str:
+def connect_code(  # noqa: PLR0913 — the seams are the signature: label, port, home, launchctl, answer
+    *,
+    anchor: Path,
+    roots: Sequence[Path],
+    label: str = launchd.LABEL,
+    port: int = launchd.PORT,
+    home: Path | None = None,
+    launchctl: launchd.Launchctl = launchd.run_launchctl,
+    answer: AnswerCheck = launchd.await_answer,
+) -> str:
     """File the dex server in Claude Code's user scope, through its own CLI.
+
+    On macOS the entry is the shared server: a launchd job runs the anchor's
+    shim on demand, every session reaches it over HTTP, and the entry is
+    written only once the server has answered, so a server that cannot start
+    never replaces one that works. Anywhere else the entry is the stdio
+    launcher every session starts its own copy of.
 
     Args:
         anchor: The instance whose ``bin/dex`` Claude Code will run.
         roots: The instance roots to serve, absolute and resolved, in order.
+        label: The launchd job's label.
+        port: The loopback port the shared server answers on.
+        home: The home the job's plist and log go under; ``None`` is the real one.
+        launchctl: Runs ``launchctl``.
+        answer: Waits for the shared server to answer.
 
     Returns:
         The one-line summary.
 
     Raises:
-        ValueError: The CLI is missing, or refused. Its own stderr is the
+        ValueError: The shared server would not start or answer, in which
+            case the launchd job this found is put back — none, on a first
+            connect — and Claude Code is not written; or the
+            CLI is missing, or refused. The CLI's own stderr is its
             diagnostic — this adds nothing to a message the tool wrote about
             its own config.
     """
-    existing = _entry(code_config_path())
-    verb = "replaced" if existing is not None else "added"
-    # Remove before add: `add` refuses a name that already exists rather than
-    # replacing it, and re-running with a changed instance list is how the
-    # served set changes. The remove's exit code is ignored — "no such server"
-    # is an error to that CLI and exactly the state this wants.
-    _claude("remove", "-s", "user", SERVER, check=False)
-    _claude("add", "-s", "user", SERVER, "--", *_argv(anchor, roots))
+    verb = "replaced" if _entry(code_config_path()) is not None else "added"
+    if sys.platform != "darwin":
+        _file_code(SERVER, "--", *_argv(anchor, roots))
+        return (
+            f"Claude Code: {verb} the '{SERVER}' server in user scope — {_served(roots)}, "
+            f"launched through {_shim(anchor)}. New sessions pick it up; restart any that "
+            "are open."
+        )
+    address = launchd.url(port)
+    previous = launchd.saved(label, home)
+    try:
+        launchd.install(
+            anchor, roots, path=_path(), label=label, port=port, home=home, launchctl=launchctl
+        )
+        answer(address, home=home)
+    except (OSError, ValueError) as e:
+        undone = _put_back(previous, label=label, home=home, launchctl=launchctl)
+        raise ValueError(f"the shared dex server did not start ({e}) — {undone}") from None
+    _file_code("--transport", "http", SERVER, address)
     return (
-        f"Claude Code: {verb} the '{SERVER}' server in user scope — {_served(roots)}, "
-        f"launched through {_shim(anchor)}. New sessions pick it up; restart any that "
-        "are open."
+        f"Claude Code: {verb} the '{SERVER}' server in user scope — one shared server at "
+        f"{address} for {_served(roots)}, started on demand by launchd through "
+        f"{_shim(anchor)}. New sessions pick it up; restart any that are open."
     )
+
+
+def _put_back(
+    previous: bytes | None, *, label: str, home: Path | None, launchctl: launchd.Launchctl
+) -> str:
+    """Return the machine to the launchd job it had before this connect, and say so.
+
+    A re-run on a machine already switched had a working shared server, and
+    Claude Code's entry still points at it, so it goes back rather than away.
+    """
+    try:
+        launchd.restore(previous, label=label, home=home, launchctl=launchctl)
+    except (OSError, ValueError) as e:
+        if previous is None:
+            return f"removing its launchd job failed too ({e}); nothing was written to Claude Code"
+        return (
+            f"putting the previous launchd job back failed too ({e}); Claude Code's entry "
+            "was not changed"
+        )
+    if previous is None:
+        return "its launchd job was removed and nothing was written to Claude Code"
+    return (
+        "the previous shared server's launchd job was put back and loaded, and Claude Code's "
+        "entry was not changed"
+    )
+
+
+def _file_code(*add: str) -> None:
+    """Remove the dex entry from Claude Code's user scope, then add it as ``add`` says.
+
+    Remove before add: `add` refuses a name that already exists rather than
+    replacing it, and re-running with a changed instance list is how the
+    served set changes. The remove's exit code is ignored — "no such server"
+    is an error to that CLI and exactly the state this wants.
+    """
+    _claude("remove", "-s", "user", SERVER, check=False)
+    _claude("add", "-s", "user", *add)
+
+
+def _path() -> str:
+    """The installing shell's PATH, for a server that launchd or a GUI app spawns.
+
+    Either one hands its child launchd's bare PATH, where uvx does not exist.
+    """
+    return os.environ.get("PATH", os.defpath)
 
 
 def _claude(*args: str, check: bool = True) -> str:
@@ -391,11 +489,33 @@ def _gap(root: Path, config: Path | None) -> str | None:
     if servers is None:
         return None
     entry = servers.get(SERVER)
-    if entry is None:
-        return "unconnected"
+    return "unconnected" if entry is None else _entry_gap(root, entry)
+
+
+def _entry_gap(root: Path, entry: object) -> str | None:
+    """The gap one dex entry leaves: a stdio entry names its launcher, an HTTP one its job."""
+    if isinstance(entry, dict) and entry.get("type") == "http":
+        return _shared_gap(root, entry)
     if root.resolve() not in _served_roots(entry):
         return "unlisted"
     return None if _command(entry) else "broken"
+
+
+def _shared_gap(root: Path, entry: dict[str, object]) -> str | None:
+    """The gap for an HTTP entry, read from the launchd job that serves it.
+
+    The entry names only a URL, so what it serves and what it launches live in
+    the job's plist. An entry at any other URL is someone else's server.
+    """
+    if entry.get("url") != launchd.url():
+        return None
+    job = launchd.read_job()
+    if job is None:
+        # The served list went with the file, and nothing listens without it.
+        return "broken"
+    if root.resolve() not in _resolved(job.roots):
+        return "unlisted"
+    return None if _shim(job.anchor).is_file() else "broken"
 
 
 def _command(entry: object) -> bool:
@@ -407,7 +527,7 @@ def _command(entry: object) -> bool:
 
 
 def _served_roots(entry: object) -> set[Path]:
-    """The roots an entry serves, read back as :func:`server_entry` writes them.
+    """The roots a stdio entry serves, read back as :func:`server_entry` writes them.
 
     The value is whatever stands in a file another application owns, so its
     shape is checked rather than trusted — and an entry that cannot be read
@@ -418,11 +538,16 @@ def _served_roots(entry: object) -> set[Path]:
     args = entry.get("args")
     if not isinstance(args, list):
         return set()
-    return {
-        Path(value).resolve()
+    return _resolved(
+        value
         for flag, value in itertools.pairwise(args)
         if flag == "--instance" and isinstance(value, str)
-    }
+    )
+
+
+def _resolved(paths: Iterable[str | Path]) -> set[Path]:
+    """Each path resolved, so one directory spelled two ways is one root."""
+    return {Path(path).resolve() for path in paths}
 
 
 def _instance_roots(paths: Sequence[Path]) -> list[Path]:
@@ -507,9 +632,7 @@ def _write(client: str, *, anchor: Path, roots: Sequence[Path], config: Path | N
         config if config is not None else default_config_path(),
         anchor=anchor,
         roots=roots,
-        # Captured from the installing shell: a GUI-spawned server gets
-        # launchd's bare PATH, where uvx does not exist.
-        path=os.environ.get("PATH", os.defpath),
+        path=_path(),
     )
 
 

@@ -43,13 +43,21 @@ the engine stays unaware of which ones exist.
     `library.py` (the reads: search, fetch, page, and the map reads
     topics/entities/graph off `state/map.json`), `steering.py` (the
     words: instructions, footers, the dex-query prompt read from the
-    bundled skill), `server.py` (the tool and resource wiring), `cli.py`,
-    and `connect.py` (`dex-connect` — the one write into a chat
-    client's own config, for every client on the machine: the desktop
-    app's file merged in process, Claude Code's through `claude mcp`,
-    both launching through an anchor instance's shim so no second
-    version pin exists). Hands, not an agent — it never calls a model and
-    never judges relevance; the calling model does the searching.
+    bundled skill), `server.py` (the tool and resource wiring), `cli.py`
+    (the server speaks stdio to the client that started it or, launched
+    by launchd, streamable HTTP on loopback to every Claude Code session),
+    `launchd.py` (the one place that knows the launchd job behind that
+    shared server: its plist, loading and unloading it, putting back the
+    job a failed install replaced, the answer check, and reading back what
+    it serves), and `connect.py` (`dex-connect` —
+    the one write into a chat client's own config, for every client on
+    the machine: the desktop app's file merged in process, Claude Code's
+    through `claude mcp` — on macOS the shared server's URL, written once
+    its job is loaded and the server has answered, elsewhere the stdio
+    command — every server launching through an anchor instance's shim so
+    no second version pin exists). Hands, not an agent — it never calls a
+    model and never judges relevance; the calling model does the
+    searching.
   - `migrations/` — numbered state migrations, run by sync before anything
     touches state.
   - `directives/` — numbered directives: judgment work on an instance's
