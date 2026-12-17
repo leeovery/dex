@@ -326,8 +326,8 @@ launch — and falls back to the tag for a pin an older sync wrote:
 | `dex-directive` | the engine's directives, performed by the run after its pull: `list` the pending ones in order, `show <n>` one's instructions and any materials rendered for this instance (`--materials` prints those alone, byte for byte), `done <n>` to run its check and record it in `state/directives.jsonl` only when every condition holds |
 | `dex-render` | render a named report surface from a JSON payload as markdown, verbatim (state-bearing reports are never hand-drawn) |
 | `dex-new <name>` | scaffold a new instance from the engine's bundled template |
-| `dex-serve --instance <path>` | serve one or more instances to MCP clients over stdio: mechanical text search, item and wiki reads, the compiled-map reads (topics, entities, relation graph), instance-tagged and namespaced, plus capture into a named instance's inbox (repeat the flag per instance) |
-| `dex-connect --instance <path>` | file the `dex` server with this machine's chat clients — the Claude desktop app and Claude Code — so their sessions reach these instances (`--client`, `--anchor`, `--config`; repeat `--instance` per instance, and re-run to change the list) |
+| `dex-serve --instance <path>` | serve one or more instances to MCP clients — over stdio to the client that started it, or, started by launchd with `--launchd --anchor <path>`, over HTTP on `127.0.0.1:47811` to every Claude Code session on the machine: mechanical text search, item and wiki reads, the compiled-map reads (topics, entities, relation graph), instance-tagged and namespaced, plus capture into a named instance's inbox (repeat the flag per instance) |
+| `dex-connect --instance <path>` | file the `dex` server with this machine's chat clients — the Claude desktop app and Claude Code, which on macOS gets one shared server that launchd starts on demand — so their sessions reach these instances (`--client`, `--anchor`, `--config`; repeat `--instance` per instance, and re-run to change the list) |
 
 The pipeline is ledger-driven (`state/enrichment-ledger.jsonl` is the work
 queue, append-only, last-line-per-unit): drivers per source shape, one central
@@ -395,7 +395,9 @@ its general substance and dropping only content with nothing in it at all.
 Full protocol: `docs/capture.md`.
 
 Query surface: `dex-serve` is an MCP server — one process serving several
-instances, stateless between calls, every call a fresh read of disk. Seven
+instances, over stdio to the client that started it or, launched by launchd,
+over streamable HTTP on loopback to every Claude Code session on the machine;
+stateless between calls, every call a fresh read of disk. Seven
 tools — `search`, `fetch`, `page`, the three map reads (`topics`, `entities`,
 `graph` — the graph trimmed to a readable default, opened up by `around`,
 `min_weight` and `full`), and `capture` — hits tagged with the instance they
@@ -412,19 +414,27 @@ next-move line on each result, and a `dex-query` prompt read from the
 wheel-bundled skill template (`template.py`) so that procedure keeps a
 single home. `dex-connect` writes
 the client-side half, for every chat client on the machine: one
-`mcpServers.dex` entry per client, the same
-launcher in each — an anchor instance's `bin/dex`, so the anchor's pin stays
-the only version authority. The desktop app's copy is a merge into the JSON
-file it owns, carrying an `env.PATH` captured from the installing shell
-because a GUI-spawned child inherits launchd's bare PATH; Claude Code's is
-written by shelling out to `claude mcp` (remove, then add — an add onto an
-existing name refuses rather than replacing) and carries no PATH, since a session
-already has a real one. A client that is not installed is skipped, never
-guessed at, and a run that reached none of them fails rather than reporting
-success. Sync reads the same configs — read-only, silent wherever a client
-cannot be — and puts each gap on its report separately, so a session offers
-the connection rather than the owner having to know it exists. Setup:
-`docs/connect.md`.
+`mcpServers.dex` entry per client, every server launched through an anchor
+instance's `bin/dex`, so the anchor's pin stays the only version authority.
+The desktop app's copy is a merge into the JSON file it owns, carrying an
+`env.PATH` captured from the installing shell because a GUI-spawned child
+inherits launchd's bare PATH. Claude Code's is written by shelling out to
+`claude mcp` (remove, then add — an add onto an existing name refuses rather
+than replacing). On macOS it is the shared server's URL,
+`http://127.0.0.1:47811/mcp`: a launchd job (`serve/launchd.py`, label
+`com.github.leeovery.dex.serve`) holds the port and starts the anchor's
+`bin/dex serve --launchd` on the first connection, with the installing
+shell's PATH, so the machine runs one server for every session rather than
+one each. The entry is written only once that server has answered an MCP
+`initialize`; a job that will not load or answer is removed and Claude Code
+left as it was. Elsewhere Claude Code's entry is the stdio command, carrying
+no PATH, since a session already has a real one. A client that is not
+installed is skipped, never guessed at, and a run that reached none of them
+fails rather than reporting success. Sync reads the same configs — and, for
+the shared server, the job's plist, which holds what it serves and what it
+launches — read-only, silent wherever a client cannot be, and puts each gap
+on its report separately, so a session offers the connection rather than the
+owner having to know it exists. Setup: `docs/connect.md`.
 
 Instance layout: `CLAUDE.md` (the same in every instance, synced and
 engine-owned, left alone while git history does not hold it; imports the

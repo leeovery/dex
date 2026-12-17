@@ -16,7 +16,7 @@ repositories and the assertions read real history.
 import json
 import shutil
 import subprocess
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -261,3 +261,27 @@ def refusal(server: MCPServer, tool: str, arguments: dict[str, Any] | None = Non
     result = call(server, tool, arguments)
     assert result.is_error, result.structured_content
     return result.content[0].text
+
+
+class FakeLaunchctl:
+    """A launchctl that loads nothing: it logs each call and fails the subcommands it is told to.
+
+    Each call is appended to ``log`` as ``launchctl <args>``, so a test can
+    read it in order beside the other seams that write the same file.
+    ``bootout`` fails unless the job is ``loaded``, as the real one does: the
+    state of every first install.
+    """
+
+    def __init__(
+        self, log: Path, failing: dict[str, str] | None = None, *, loaded: bool = False
+    ) -> None:
+        self.log = log
+        self.failing = {} if loaded else {"bootout": "Boot-out failed: 3: No such process"}
+        self.failing.update(failing or {})
+
+    def __call__(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        with self.log.open("a", encoding="utf-8") as out:
+            out.write(" ".join(["launchctl", *args]) + "\n")
+        stderr = self.failing.get(args[0])
+        code = 0 if stderr is None else 1
+        return subprocess.CompletedProcess(["launchctl", *args], code, "", stderr or "")

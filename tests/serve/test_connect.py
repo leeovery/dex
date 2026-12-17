@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from dex_engine.serve import launchd
 from dex_engine.serve.connect import (
     CLIENTS,
     SERVER,
@@ -26,7 +27,7 @@ from dex_engine.serve.connect import (
     server_entry,
 )
 
-from .conftest import BOOKS, COFFEE
+from .conftest import BOOKS, COFFEE, FakeLaunchctl
 
 # A config with an unrelated server and unrelated app preferences: the shape a
 # fresh install grows into, and everything the merge must not touch.
@@ -61,8 +62,21 @@ def _nowhere_near_the_real_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("PATH", str(empty))
 
 
+@pytest.fixture(autouse=True)
+def _not_macos_unless_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Write Claude Code's stdio entry unless a test asks for macOS.
+
+    On macOS, connecting Claude Code loads a launchd job through the real
+    ``launchctl`` unless a fake is handed in, and a test that reached it would
+    unload the developer's own shared server. A test of the shared form sets
+    the platform itself and passes its fakes.
+    """
+    monkeypatch.setattr(sys, "platform", "linux")
+
+
 # What the real CLI does, including the two behaviours the write order exists
-# for, both verified against claude on 2026-08-31: `add` REFUSES a name that
+# for, both verified against claude on 2026-08-31, and the HTTP entry it files,
+# `{"type": "http", "url": …}`, verified on 2026-12-17: `add` REFUSES a name that
 # already exists rather than replacing it, and `remove` of a name that is not
 # there is itself an error. A stub that quietly replaced, or that removed
 # absent names happily, would let both bugs through.
@@ -75,6 +89,11 @@ with open(os.environ["CLAUDE_LOG"], "a") as log:
     log.write(" ".join(argv) + "\n")
 data = json.load(open(cfg)) if os.path.exists(cfg) else {}
 servers = data.setdefault("mcpServers", {})
+transport = "stdio"
+if "--transport" in argv:
+    at = argv.index("--transport")
+    transport = argv[at + 1]
+    del argv[at : at + 2]
 name = argv[4] if len(argv) > 4 else ""
 if argv[:2] == ["mcp", "remove"]:
     if name not in servers:
@@ -85,8 +104,11 @@ elif argv[:2] == ["mcp", "add"]:
     if name in servers:
         print(f"MCP server {name} already exists in user config", file=sys.stderr)
         sys.exit(1)
-    rest = argv[argv.index("--") + 1 :]
-    servers[name] = {"type": "stdio", "command": rest[0], "args": rest[1:]}
+    if transport == "http":
+        servers[name] = {"type": "http", "url": argv[5]}
+    else:
+        rest = argv[argv.index("--") + 1 :]
+        servers[name] = {"type": "stdio", "command": rest[0], "args": rest[1:]}
 else:
     print("unsupported", file=sys.stderr)
     sys.exit(2)
@@ -704,3 +726,210 @@ class TestPerClientGaps:
         # The surface fails a client it does not know, and this list is what
         # decides which ones reach it.
         assert set(CLIENTS) == {"desktop", "code"}
+
+
+class FakeAnswer:
+    """An answer check that logs the address it was asked about, and fails if told to."""
+
+    def __init__(self, log: Path, error: str | None = None) -> None:
+        self.log = log
+        self.error = error
+
+    def __call__(self, address: str) -> None:
+        with self.log.open("a", encoding="utf-8") as out:
+            out.write(f"answer {address}\n")
+        if self.error is not None:
+            raise ValueError(self.error)
+
+
+# A throwaway job, so nothing here could name the real one even by mistake.
+JOB = "com.example.dex-test"
+JOB_PORT = 47999
+JOB_URL = launchd.url(JOB_PORT)
+UID = os.getuid()
+
+
+@pytest.fixture
+def macos(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+
+def shared(
+    anchored: list[Path],
+    home: Path,
+    log: Path,
+    *,
+    launchctl: FakeLaunchctl | None = None,
+    answer: FakeAnswer | None = None,
+) -> str:
+    """Connect Claude Code to a throwaway job under ``home``, through fakes logging to ``log``."""
+    return connect_code(
+        anchor=anchored[0],
+        roots=anchored,
+        label=JOB,
+        port=JOB_PORT,
+        home=home,
+        launchctl=launchctl or FakeLaunchctl(log),
+        answer=answer or FakeAnswer(log),
+    )
+
+
+def stdio_already(anchored: list[Path]) -> dict:
+    """A machine connected before the shared server: Claude Code holding the stdio entry."""
+    before = {"type": "stdio", "command": str(anchored[0] / "bin" / "dex"), "args": ["serve"]}
+    code_config_path().write_text(json.dumps({"mcpServers": {SERVER: before}}), encoding="utf-8")
+    return before
+
+
+@pytest.mark.usefixtures("macos")
+class TestSharedWrite:
+    """Claude Code on macOS: the launchd job first, then its answer, and only then the entry."""
+
+    def test_the_server_answers_before_the_entry_is_written(self, claude_cli, anchored, tmp_path):
+        home = tmp_path / "job-home"
+        shared(anchored, home, claude_cli)
+        assert calls(claude_cli) == [
+            f"launchctl bootout gui/{UID}/{JOB}",
+            f"launchctl bootstrap gui/{UID} {launchd.plist_path(JOB, home)}",
+            f"answer {JOB_URL}",
+            f"mcp remove -s user {SERVER}",
+            f"mcp add -s user --transport http {SERVER} {JOB_URL}",
+        ]
+
+    def test_the_job_lands_under_the_given_home(self, claude_cli, anchored, tmp_path):
+        home = tmp_path / "job-home"
+        shared(anchored, home, claude_cli)
+        assert launchd.plist_path(JOB, home).read_bytes() == launchd.render(
+            anchored[0], anchored, path=os.environ["PATH"], label=JOB, port=JOB_PORT, home=home
+        )
+
+    def test_the_entry_is_the_shared_server_s_url(self, claude_cli, anchored, tmp_path):
+        shared(anchored, tmp_path / "job-home", claude_cli)
+        assert code_servers()[SERVER] == {"type": "http", "url": JOB_URL}
+
+    def test_a_stdio_entry_is_replaced(self, claude_cli, anchored, tmp_path):
+        stdio_already(anchored)
+        summary = shared(anchored, tmp_path / "job-home", claude_cli)
+        assert code_servers()[SERVER] == {"type": "http", "url": JOB_URL}
+        assert summary.startswith(f"Claude Code: replaced the '{SERVER}' server")
+
+    def test_the_summary_names_the_server_and_what_it_serves(self, claude_cli, anchored, tmp_path):
+        summary = shared(anchored, tmp_path / "job-home", claude_cli)
+        assert f"one shared server at {JOB_URL}" in summary
+        assert COFFEE in summary
+        assert BOOKS in summary
+        assert "restart any that are open" in summary
+
+    def test_a_server_that_never_answers_changes_nothing(self, claude_cli, anchored, tmp_path):
+        home = tmp_path / "job-home"
+        before = stdio_already(anchored)
+        with pytest.raises(ValueError, match="no answer within 60 seconds"):
+            shared(
+                anchored,
+                home,
+                claude_cli,
+                answer=FakeAnswer(claude_cli, error="no answer within 60 seconds"),
+            )
+        assert calls(claude_cli) == [
+            f"launchctl bootout gui/{UID}/{JOB}",
+            f"launchctl bootstrap gui/{UID} {launchd.plist_path(JOB, home)}",
+            f"answer {JOB_URL}",
+            f"launchctl bootout gui/{UID}/{JOB}",
+        ]
+        assert not launchd.plist_path(JOB, home).exists()
+        assert code_servers()[SERVER] == before
+
+    def test_a_job_launchd_refuses_changes_nothing(self, claude_cli, anchored, tmp_path):
+        home = tmp_path / "job-home"
+        before = stdio_already(anchored)
+        refusing = FakeLaunchctl(
+            claude_cli, {"bootstrap": "Bootstrap failed: 5: Input/output error"}
+        )
+        with pytest.raises(ValueError, match="Input/output error"):
+            shared(anchored, home, claude_cli, launchctl=refusing)
+        assert calls(claude_cli) == [
+            f"launchctl bootout gui/{UID}/{JOB}",
+            f"launchctl bootstrap gui/{UID} {launchd.plist_path(JOB, home)}",
+            f"launchctl bootout gui/{UID}/{JOB}",
+        ]
+        assert not launchd.plist_path(JOB, home).exists()
+        assert code_servers()[SERVER] == before
+
+    def test_a_plist_that_cannot_be_written_changes_nothing(self, claude_cli, anchored, tmp_path):
+        # A file where the LaunchAgents folder should be: the write fails
+        # before launchd is asked anything.
+        home = tmp_path / "job-home"
+        (home / "Library").mkdir(parents=True)
+        (home / "Library" / "LaunchAgents").write_text("", encoding="utf-8")
+        with pytest.raises(ValueError, match="did not start"):
+            shared(anchored, home, claude_cli)
+        assert calls(claude_cli) == [f"launchctl bootout gui/{UID}/{JOB}"]
+
+
+class TestOffMacos:
+    def test_no_job_is_loaded_and_the_stdio_entry_is_written(self, claude_cli, anchored, tmp_path):
+        home = tmp_path / "job-home"
+        shared(anchored, home, claude_cli)
+        assert calls(claude_cli) == [
+            f"mcp remove -s user {SERVER}",
+            (
+                f"mcp add -s user {SERVER} -- {anchored[0] / 'bin' / 'dex'} serve "
+                f"--instance {anchored[0]} --instance {anchored[1]}"
+            ),
+        ]
+        assert code_servers()[SERVER]["type"] == "stdio"
+        assert not launchd.plist_path(JOB, home).exists()
+
+
+def connect_shared(anchored: list[Path], log: Path, roots: list[Path] | None = None) -> None:
+    """Connect Claude Code to the real label and port under the test's HOME, through fakes.
+
+    The gap check reads the job a real connect writes, so these connects use
+    its defaults; the fakes keep launchd and the network out of it.
+    """
+    connect_code(
+        anchor=anchored[0],
+        roots=anchored if roots is None else roots,
+        launchctl=FakeLaunchctl(log),
+        answer=FakeAnswer(log),
+    )
+
+
+def code_gaps(root: Path, tmp_path: Path) -> list[dict[str, str]]:
+    """The gaps with no desktop app on the machine: Claude Code's alone."""
+    return connect_gaps(root, config=tmp_path / "absent.json")
+
+
+@pytest.mark.usefixtures("macos")
+class TestSharedGaps:
+    """The gap check on an HTTP entry: what it serves and launches is read from the job."""
+
+    def test_a_served_instance_has_no_gap(self, claude_cli, anchored, tmp_path):
+        connect_shared(anchored, claude_cli)
+        assert code_gaps(anchored[0], tmp_path) == []
+        assert code_gaps(anchored[1], tmp_path) == []
+
+    def test_an_instance_the_job_does_not_serve_is_unlisted(self, claude_cli, anchored, tmp_path):
+        connect_shared(anchored, claude_cli, roots=[anchored[0]])
+        assert code_gaps(anchored[1], tmp_path) == [{"client": "code", "gap": "unlisted"}]
+
+    def test_a_job_whose_plist_is_gone_is_broken(self, claude_cli, anchored, tmp_path):
+        connect_shared(anchored, claude_cli)
+        launchd.plist_path().unlink()
+        assert code_gaps(anchored[0], tmp_path) == [{"client": "code", "gap": "broken"}]
+
+    def test_a_job_whose_plist_cannot_be_read_is_broken(self, claude_cli, anchored, tmp_path):
+        connect_shared(anchored, claude_cli)
+        launchd.plist_path().write_text("not a plist", encoding="utf-8")
+        assert code_gaps(anchored[0], tmp_path) == [{"client": "code", "gap": "broken"}]
+
+    def test_a_job_whose_anchor_shim_is_gone_is_broken(self, claude_cli, anchored, tmp_path):
+        connect_shared(anchored, claude_cli)
+        (anchored[0] / "bin" / "dex").unlink()
+        assert code_gaps(anchored[1], tmp_path) == [{"client": "code", "gap": "broken"}]
+
+    @pytest.mark.usefixtures("claude_cli")
+    def test_an_http_entry_at_another_url_is_not_ours(self, anchored, tmp_path):
+        other = {"type": "http", "url": "http://127.0.0.1:9999/mcp"}
+        code_config_path().write_text(json.dumps({"mcpServers": {SERVER: other}}), encoding="utf-8")
+        assert code_gaps(anchored[0], tmp_path) == []
