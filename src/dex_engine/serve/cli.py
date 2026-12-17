@@ -54,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Parse, build the roster, serve until the client disconnects or the server falls idle."""
+    """Parse, build the roster, then serve: over stdio, or for launchd until the server exits."""
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.launchd and args.anchor is None:

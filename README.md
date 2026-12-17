@@ -326,7 +326,7 @@ launch — and falls back to the tag for a pin an older sync wrote:
 | `dex-directive` | the engine's directives, performed by the run after its pull: `list` the pending ones in order, `show <n>` one's instructions and any materials rendered for this instance (`--materials` prints those alone, byte for byte), `done <n>` to run its check and record it in `state/directives.jsonl` only when every condition holds |
 | `dex-render` | render a named report surface from a JSON payload as markdown, verbatim (state-bearing reports are never hand-drawn) |
 | `dex-new <name>` | scaffold a new instance from the engine's bundled template |
-| `dex-serve --instance <path>` | serve one or more instances to MCP clients over stdio: mechanical text search, item and wiki reads, the compiled-map reads (topics, entities, relation graph), instance-tagged and namespaced, plus capture into a named instance's inbox (repeat the flag per instance) |
+| `dex-serve --instance <path>` | serve one or more instances to MCP clients over stdio: mechanical text search, item and wiki reads, the compiled-map reads (topics, entities, relation graph), instance-tagged and namespaced, plus capture into a named instance's inbox (repeat the flag per instance); with `--launchd --anchor <path>`, the same over stateless HTTP on the socket a launchd job holds, exiting once nothing has been open for 15 minutes or once the anchor's pin moves |
 | `dex-connect --instance <path>` | file the `dex` server with this machine's chat clients — the Claude desktop app and Claude Code — so their sessions reach these instances (`--client`, `--anchor`, `--config`; repeat `--instance` per instance, and re-run to change the list) |
 
 The pipeline is ledger-driven (`state/enrichment-ledger.jsonl` is the work
@@ -395,7 +395,12 @@ its general substance and dropping only content with nothing in it at all.
 Full protocol: `docs/capture.md`.
 
 Query surface: `dex-serve` is an MCP server — one process serving several
-instances, stateless between calls, every call a fresh read of disk. Seven
+instances, stateless between calls, every call a fresh read of disk — over
+stdio, or, in its launchd mode (`serve/http.py`), over HTTP on the loopback
+socket launchd holds: launchd starts it on the first connection, and it exits
+once nothing has been open for 15 minutes (a session's open
+`subscriptions/listen` counts) or once the anchor's pin moves, giving open
+requests a second, so the next connection starts it at the anchor's release. Seven
 tools — `search`, `fetch`, `page`, the three map reads (`topics`, `entities`,
 `graph` — the graph trimmed to a readable default, opened up by `around`,
 `min_weight` and `full`), and `capture` — hits tagged with the instance they
