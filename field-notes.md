@@ -114,14 +114,19 @@ no longer true.
   it exits 113 before loading the label again.
 - Claude Code (2.1.351) holds a `subscriptions/listen` POST open for a
   session's whole life over streamable HTTP, and reopens it within about
-  2 s when the server goes, which relaunches a socket-activated server. An
-  idle timer that counts only arriving requests restarts the server every
-  spell while any session is open.
+  2 s when the server goes, which relaunches a socket-activated server.
 - uvicorn's graceful shutdown waits on open requests for as long as they
   stay open, unless `timeout_graceful_shutdown` is set: with one request
   open, SIGTERM took 9.6 s to exit without it (the rest of the request)
   and 1.2 s with it at 1. launchd starts no replacement while the old
   process lives.
+- A process exec'd from a uvx-built environment holds no lock on uv's
+  cache, so `uv cache prune` or `uv cache clean` deletes that environment
+  at once; under uvx the same command waits ("Cache is currently in-use")
+  until uvx exits. So an owner's prune while the shared dex server runs can
+  pull its environment from under it, and launchd's next connection
+  resolves and rebuilds it. Accepted, not fixed: holding uv's internal lock
+  would tie the server to uv's cache layout.
 
 ## Cowork (verified 2026-08-19)
 

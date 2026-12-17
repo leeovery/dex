@@ -533,7 +533,7 @@ class TestOneClientFailing:
             main(["--instance", str(anchored[0]), "--config", str(config)])
         assert entry(config)["command"] == str(anchored[0] / "bin" / "dex")
         assert capsys.readouterr().out.startswith("desktop app: added")
-        assert str(excinfo.value).startswith("dex-connect: code: failed — ")
+        assert str(excinfo.value).startswith("dex-connect: Claude Code: failed — ")
         assert "not logged in" in str(excinfo.value)
 
     @pytest.mark.usefixtures("claude_cli")
@@ -544,14 +544,14 @@ class TestOneClientFailing:
             main(["--instance", str(anchored[0]), "--config", str(broken)])
         assert SERVER in code_servers()
         assert capsys.readouterr().out.startswith("Claude Code: added")
-        assert str(excinfo.value).startswith("dex-connect: desktop: failed — ")
+        assert str(excinfo.value).startswith("dex-connect: desktop app: failed — ")
         assert broken.read_text(encoding="utf-8") == "{not json"
 
     def test_a_run_whose_only_client_failed_says_why(self, anchored, tmp_path, capsys):
         refusing_claude(tmp_path)
         with pytest.raises(SystemExit) as excinfo:
             main(["--instance", str(anchored[0]), "--client", "code"])
-        assert str(excinfo.value).startswith("dex-connect: code: failed — ")
+        assert str(excinfo.value).startswith("dex-connect: Claude Code: failed — ")
         assert capsys.readouterr().out == ""
 
     def test_the_written_lines_come_before_the_failures(self, config, anchored, tmp_path):
@@ -573,7 +573,7 @@ class TestOneClientFailing:
         assert done.returncode == 1
         lines = done.stdout.splitlines()
         assert lines[0].startswith("desktop app: added")
-        assert lines[1].startswith("dex-connect: code: failed — ")
+        assert lines[1].startswith("dex-connect: Claude Code: failed — ")
 
 
 class TestThePathWritten:

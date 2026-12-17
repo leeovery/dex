@@ -111,6 +111,9 @@ SERVER = "dex"
 # The clients this knows how to write, in the order a summary lists them.
 CLIENTS = ("desktop", "code")
 
+# Each client as the summary names it, whatever became of it.
+_NAMES = {"desktop": "desktop app", "code": "Claude Code"}
+
 # Verified on a device; the only location that is. Every other platform is
 # asked outright rather than guessed at, because a guess writes a file the app
 # never reads and nothing says so.
@@ -309,7 +312,7 @@ def connect(config: Path, *, anchor: Path, roots: Sequence[Path], path: str | No
     # owner's file that comes back, not a normalized one.
     write_text(config, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     return (
-        f"desktop app: {verb} the '{SERVER}' server in {config} — {_served(roots)}, "
+        f"{_NAMES['desktop']}: {verb} the '{SERVER}' server in {config} — {_served(roots)}, "
         f"launched through {_shim(anchor)}. Quit the app entirely (⌘Q) and relaunch it; "
         "it spawns the server at launch."
     )
@@ -357,7 +360,7 @@ def connect_code(  # noqa: PLR0913 — the seams are the signature: label, port,
     if sys.platform != "darwin":
         _file_code(SERVER, "--", *_argv(anchor, roots))
         return (
-            f"Claude Code: {verb} the '{SERVER}' server in user scope — {_served(roots)}, "
+            f"{_NAMES['code']}: {verb} the '{SERVER}' server in user scope — {_served(roots)}, "
             f"launched through {_shim(anchor)}. New sessions pick it up; restart any that "
             "are open."
         )
@@ -373,7 +376,7 @@ def connect_code(  # noqa: PLR0913 — the seams are the signature: label, port,
         raise ValueError(f"the shared dex server did not start ({e}) — {undone}") from None
     _file_code(*_http(address))
     return (
-        f"Claude Code: {verb} the '{SERVER}' server in user scope — one shared server at "
+        f"{_NAMES['code']}: {verb} the '{SERVER}' server in user scope — one shared server at "
         f"{address} for {_served(roots)}, started on demand by launchd through "
         f"{_shim(anchor)}. New sessions pick it up; restart any that are open."
     )
@@ -1211,7 +1214,7 @@ def main(argv: list[str] | None = None) -> None:
         try:
             written.append(_write(client, anchor=anchor, roots=roots, config=args.config))
         except (OSError, ValueError) as e:
-            failed.append(f"dex-connect: {client}: failed — {e}")
+            failed.append(f"dex-connect: {_NAMES[client]}: failed — {e}")
     if not written and not failed:
         # A run that reached no client wrote nothing, and a zero exit on
         # nothing is how an owner ends up believing they are connected.
