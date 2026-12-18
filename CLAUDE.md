@@ -564,6 +564,9 @@ This repo keeps a task list with Tick, in `.tick/`. Before reading or changing i
   from uv's shared cache. Nothing else needs copying or linking.
 - One full suite and one mutation audit at a time across the machine:
   implementers run only the tests of what they changed.
-- Tests never load a real launchd job or write the real Claude Code config.
+- Tests never load a real launchd job, write the real Claude Code config or
+  reach GitHub as the owner: `tests/conftest.py` runs every test but a live
+  check with `gh` signed out, so a path a test never meant to reach cannot
+  file a real issue.
   A hands-on rehearsal uses a throwaway launchd label, its own loopback port
   and a scratch `CLAUDE_CONFIG_DIR`, and removes the job after.
