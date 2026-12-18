@@ -2,6 +2,7 @@
 
 import datetime
 import json
+import shutil
 import subprocess
 
 import pytest
@@ -13,6 +14,7 @@ from dex_engine.pipeline.issues import (
     ErrorEvent,
     error_event,
     fingerprint,
+    gh_runner,
     issue_repo,
     report_errors,
 )
@@ -510,3 +512,13 @@ class TestIssueRepoOverride:
         assert gh.calls == []  # never reached the tracker
         assert outcome.filed == 0
         assert any("issue filing failed" in note for note in outcome.notes)
+
+
+class TestTheSuiteCannotReachGitHub:
+    """The suite's guard: a real ``gh`` run from a test is signed out."""
+
+    def test_the_real_gh_has_no_account_to_file_with(self) -> None:
+        if shutil.which("gh") is None:
+            pytest.skip("gh is not on PATH")
+        with pytest.raises(subprocess.CalledProcessError):
+            gh_runner(["auth", "token"])

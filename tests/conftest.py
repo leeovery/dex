@@ -41,6 +41,32 @@ from dex_engine.pipeline.types import (
 )
 from dex_engine.pipeline.urls import base_canonical
 
+# Every variable gh reads a token from, so none can sign a test in.
+_GH_TOKENS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+
+
+@pytest.fixture(scope="session")
+def _gh_signed_out(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return tmp_path_factory.mktemp("gh-signed-out")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_github(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, _gh_signed_out: Path
+) -> None:
+    """Every test but a live check runs with ``gh`` signed out and no token in reach.
+
+    The engine files its own failures as public issues through ``gh``, and a
+    path a test never meant to reach, a mutant or a fake left out, otherwise
+    files them for real: a mutation run filed three. An empty config folder
+    holds no account, so ``gh`` refuses before it reaches GitHub.
+    """
+    if request.node.get_closest_marker("live"):
+        return
+    monkeypatch.setenv("GH_CONFIG_DIR", str(_gh_signed_out))
+    for name in _GH_TOKENS:
+        monkeypatch.delenv(name, raising=False)
+
 
 @pytest.fixture
 def own_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
