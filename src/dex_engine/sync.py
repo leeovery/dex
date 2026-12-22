@@ -77,6 +77,7 @@ __all__ = [
     "Release",
     "ReleaseChannel",
     "ReleaseCheckError",
+    "SyncResult",
     "build_parser",
     "main",
     "read_pin",
@@ -92,6 +93,10 @@ REPO_URL = "https://github.com/leeovery/dex"
 # (faster-whisper's dependency) can trail a new CPython by months with no
 # wheels. instance/dex carries the same literal; a shim test holds them equal.
 ENGINE_PYTHON = "3.14"
+
+
+# What a bumped pin re-executes at the new tag unless the caller resumes itself.
+_RESUME = ("dex-sync",)
 
 
 class ReleaseCheckError(RuntimeError):
@@ -224,17 +229,18 @@ def _check_releases(channel: ReleaseChannel, notes: list[str]) -> list[Release] 
 # ---------------------------------------------------------------------------
 
 
-def _settle_pin(  # noqa: PLR0913 — pin settlement reads every seam: pin, tags, version, channel, echo
+def _settle_pin(  # noqa: PLR0913 — pin settlement reads every seam: pin, tags, version, channel, resume, echo
     root: Path,
     *,
     pin: str | None,
     tags: list[Release],
     running_version: str,
     channel: ReleaseChannel,
+    resume: tuple[str, ...],
     echo: Callable[[str], None],
     notes: list[str],
 ) -> bool:
-    """Settle the pin against the remote's releases; True means re-exec'd.
+    """Settle the pin against the remote's releases; True means re-exec'd as ``resume``.
 
     The pin is bumped *before* the re-exec, deliberately: if the exec fails,
     the pin already names the new tag and the next shim run lands there.
@@ -261,7 +267,7 @@ def _settle_pin(  # noqa: PLR0913 — pin settlement reads every seam: pin, tags
             echo, current=pin, latest_tag=latest.tag, major=latest.version[0] > pin_version[0]
         )
         write_pin(root, latest.tag, latest.commit)
-        channel.execute(_reexec_argv(channel.repo_url, latest.tag, previous=pin))
+        channel.execute(_reexec_argv(channel.repo_url, latest.tag, resume=resume, previous=pin))
         return True
     running = parse_version(running_version)
     if latest.version > running:
@@ -272,7 +278,7 @@ def _settle_pin(  # noqa: PLR0913 — pin settlement reads every seam: pin, tags
             major=latest.version[0] > running[0],
         )
         write_pin(root, latest.tag, latest.commit)
-        channel.execute(_reexec_argv(channel.repo_url, latest.tag, previous=None))
+        channel.execute(_reexec_argv(channel.repo_url, latest.tag, resume=resume, previous=None))
         return True
     own = next((release for release in tags if release.version == running), None)
     if own is not None:
@@ -319,8 +325,10 @@ def _announce(echo: Callable[[str], None], *, current: str, latest_tag: str, maj
     )
 
 
-def _reexec_argv(repo_url: str, tag: str, *, previous: str | None) -> list[str]:
-    argv = ["uvx", "--python", ENGINE_PYTHON, "--from", f"git+{repo_url}@{tag}", "dex-sync"]
+def _reexec_argv(
+    repo_url: str, tag: str, *, resume: tuple[str, ...], previous: str | None
+) -> list[str]:
+    argv = ["uvx", "--python", ENGINE_PYTHON, "--from", f"git+{repo_url}@{tag}", *resume]
     if previous is not None:
         argv += ["--previous-pin", previous]
     return argv
@@ -339,12 +347,14 @@ class Refresh:
     CLAUDE.md was left as it stands, and is ``None`` when sync wrote it or
     it was already current. ``instructions`` says whether any of those
     writes or removals touched what a session loads as its instructions:
-    CLAUDE.md, the contract, or a synced skill.
+    CLAUDE.md, the contract, or a synced skill. ``rewritten`` is the paths
+    of those written, so it is empty where the only change was a removal.
     """
 
     changed: list[str]
     held: str | None = None
     instructions: bool = False
+    rewritten: tuple[str, ...] = ()
 
 
 def _git_uncommitted(path: Path) -> str | None:
@@ -379,6 +389,11 @@ def _git_uncommitted(path: Path) -> str | None:
         said = done.stderr.decode("utf-8", "replace").strip().partition("\n")[0]
         return f"git cannot say whether it is committed ({said or f'exit {done.returncode}'})"
     return "it has uncommitted changes" if done.stdout.strip() else None
+
+
+def _is_removal(change: str) -> bool:
+    """Whether one of a refresh's change descriptions is a removal, not a written path."""
+    return change.startswith("removed ")
 
 
 def _write_if_changed(root: Path, dest: Path, content: str, changed: list[str]) -> None:
@@ -493,8 +508,8 @@ def sync(
 
     Returns:
         The refresh: why CLAUDE.md was left as it stands, when it was,
-        whether the instructions a session loads changed, and the change
-        descriptions. Those are paths (relative to ``root``) that were
+        whether the instructions a session loads changed and which of them
+        were written, and the change descriptions. Those are paths (relative to ``root``) that were
         written because they differed, plus ``removed <path>`` entries for
         retired skills, for files a synced ``dex-*`` skill no longer
         carries, and for entries cleared because the template's shape
@@ -510,6 +525,7 @@ def sync(
     changed: list[str] = []
     held = _refresh_instructions(root, tpl, changed, uncommitted)
     instructions = bool(changed)
+    rewritten = tuple(change for change in changed if not _is_removal(change))
     _write_if_changed(
         root, root / "bin" / "dex", (tpl / "dex").read_text(encoding="utf-8"), changed
     )
@@ -520,7 +536,7 @@ def sync(
         (tpl / "gitattributes").read_text(encoding="utf-8"),
         changed,
     )
-    return Refresh(changed=changed, held=held, instructions=instructions)
+    return Refresh(changed=changed, held=held, instructions=instructions, rewritten=rewritten)
 
 
 def _refresh_instructions(
@@ -612,6 +628,42 @@ def _remove_retired_skills(root: Path, template_skills: set[str], changed: list[
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SyncResult:
+    """What one sync did and found, with the report that says so.
+
+    Attributes:
+        report: The rendered sync report.
+        pin: The release the instance is pinned at, or ``None`` unpinned.
+        previous_pin: The pin the re-execution moved from, or ``None`` when
+            this sync did not follow one.
+        applied: The migrations this sync applied, each with what it
+            skipped and found odd.
+        directives: The directives still to be performed, in order.
+        instructions_changed: Whether anything a session loads as its
+            instructions was written or removed.
+        instructions: Those written, as paths relative to the root.
+        lens_note: Why ``lens.md`` reads as general knowledge, when it is
+            there and does.
+        connect_gaps: What stands between the instance and each client's chat.
+        switch: What moving Claude Code onto the shared server did, or
+            ``None`` where there was nothing to say.
+        notes: Everything else the report says, a line each.
+    """
+
+    report: str
+    pin: str | None
+    previous_pin: str | None
+    applied: tuple[AppliedMigration, ...]
+    directives: tuple[Directive, ...]
+    instructions_changed: bool
+    instructions: tuple[str, ...]
+    lens_note: str | None
+    connect_gaps: tuple[dict[str, str], ...]
+    switch: Switch | None
+    notes: tuple[str, ...]
+
+
 def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version, channel, echo, template, git, switch, gh
     instance: Instance,
     *,
@@ -622,12 +674,13 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
     echo: Callable[[str], None],
     template: Traversable | None = None,
     previous_pin: str | None = None,
+    resume: tuple[str, ...] = _RESUME,
     migrate: Callable[[Path], list[AppliedMigration]] | None = None,
     shipped: Sequence[Directive] | None = None,
     uncommitted: Callable[[Path], str | None] = _git_uncommitted,
     switch: Switcher = switch_code,
     gh: issues.GhRunner = issues.gh_runner,
-) -> str | None:
+) -> SyncResult | None:
     """Run the sync flow (pin check → migrations → template → switch → report) at ``instance.root``.
 
     Args:
@@ -643,6 +696,9 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
             The lens check reads the seed's placeholder lines from it too.
         previous_pin: Set by the re-exec after a pin bump (via
             ``--previous-pin``) so the report can show the transition.
+        resume: The entry point the re-exec runs at the new tag, and its
+            arguments. ``--previous-pin`` and the old pin follow them
+            whenever there was one, so whatever resumes must take it.
         migrate: Migration-runner override for tests; ``None`` runs the
             shipped migrations via :func:`dex_engine.migrations.run_pending`.
         shipped: Directive-set override for tests; ``None`` reads the
@@ -655,7 +711,7 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
         gh: The ``gh`` seam a failed switch is filed through.
 
     Returns:
-        The rendered sync report, or ``None`` when this process re-exec'd
+        What the sync did, with its rendered report, or ``None`` when this process re-exec'd
         onto a newer tag (only observable through a fake ``execute`` seam —
         the production seam never returns).
 
@@ -677,6 +733,7 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
         tags=tags,
         running_version=running_version,
         channel=channel,
+        resume=resume,
         echo=echo,
         notes=notes,
     ):
@@ -689,7 +746,7 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
     tpl = template if template is not None else bundled_template()
     refresh = sync(root, template=tpl, uncommitted=uncommitted)
     notes.extend(
-        rel if rel.startswith("removed ") else f"refreshed: {rel}" for rel in refresh.changed
+        change if _is_removal(change) else f"refreshed: {change}" for change in refresh.changed
     )
     if refresh.held is not None:
         notes.append(refresh.held)
@@ -701,19 +758,34 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
             switched.reason, error=switched.error, engine_version=running_version
         )
         notes.extend(_file_switch(instance, failure, version=running_version, today=today, gh=gh))
+    settled = read_pin(root)
+    lens_note = read_lens(instance, tpl).note
+    gaps = connect_gaps(root)
     payload = _report_payload(
-        pin=read_pin(root),
+        pin=settled,
         previous=previous_pin,
         applied=applied,
         waiting=waiting,
         machinery_changes=len(refresh.changed),
         instructions_changed=refresh.instructions,
-        lens=read_lens(instance, tpl).note,
+        lens=lens_note,
         switch=switched,
-        connect=connect_gaps(root),
+        connect=gaps,
         notes=notes,
     )
-    return surfaces.render("sync-report", payload)
+    return SyncResult(
+        report=surfaces.render("sync-report", payload),
+        pin=settled,
+        previous_pin=previous_pin,
+        applied=tuple(applied),
+        directives=tuple(waiting),
+        instructions_changed=refresh.instructions,
+        instructions=refresh.rewritten,
+        lens_note=lens_note,
+        connect_gaps=tuple(gaps),
+        switch=switched,
+        notes=tuple(notes),
+    )
 
 
 def _file_switch(
@@ -842,7 +914,7 @@ def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     instance = Instance(root=Path.cwd())
     try:
-        report = run_sync(
+        result = run_sync(
             instance,
             running_version=engine_version(),
             today=datetime.date.today,
@@ -853,7 +925,8 @@ def main(argv: list[str] | None = None) -> None:
         )
     except (OSError, ValueError, RuntimeError) as e:
         sys.exit(f"dex-sync: {e}")
-    if report is not None:
+    if result is not None:
+        report = result.report
         sys.stdout.write(report if report.endswith("\n") else report + "\n")
 
 

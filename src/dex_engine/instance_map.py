@@ -42,6 +42,7 @@ nothing: lint is what reports broken files.
 """
 
 import argparse
+import dataclasses
 import datetime
 import json
 import sys
@@ -62,6 +63,7 @@ __all__ = [
     "load_taxonomy",
     "main",
     "recompile",
+    "rendered_artifacts",
     "serialize_map",
     "write_map",
 ]
@@ -73,13 +75,19 @@ UNCATEGORIZED = "uncategorized-shares"
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CompiledMap:
-    """One compiled map: the JSON payload, the rendered index, and the summary counts."""
+    """One compiled map: the JSON payload, the rendered index, and the summary counts.
+
+    ``changed`` names the artifacts, relative to the instance root, whose
+    bytes the write changed: empty when none did, or when nothing was
+    written.
+    """
 
     payload: dict[str, object]
     index: str
     topics: int
     entities: int
     edges: int
+    changed: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -169,6 +177,22 @@ def serialize_map(payload: dict[str, object]) -> str:
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
 
+def rendered_artifacts(instance: Instance, compiled: CompiledMap) -> tuple[tuple[Path, str], ...]:
+    """Each file the compile is stored as, with the text it should hold."""
+    return (
+        (instance.map_path, serialize_map(compiled.payload)),
+        (instance.index_path, compiled.index),
+    )
+
+
+def _holds(path: Path, text: str) -> bool:
+    """Whether ``path`` already holds ``text``; a file that cannot be read does not."""
+    try:
+        return path.read_bytes() == text.encode("utf-8")
+    except OSError:
+        return False
+
+
 def write_map(instance: Instance) -> CompiledMap:
     """Compile and write ``state/map.json`` and ``wiki/index.md``, each atomically.
 
@@ -176,18 +200,20 @@ def write_map(instance: Instance) -> CompiledMap:
         instance: The instance.
 
     Returns:
-        The compiled map, as written.
+        The compiled map, as written, naming the files the write changed.
 
     Raises:
         ValueError: A malformed input file (:func:`compile_map`); nothing
             is written, and both existing artifacts stand untouched.
     """
     compiled = compile_map(instance)
-    instance.map_path.parent.mkdir(exist_ok=True)
-    atomic.write_text(instance.map_path, serialize_map(compiled.payload))
-    instance.wiki_dir.mkdir(exist_ok=True)
-    atomic.write_text(instance.index_path, compiled.index)
-    return compiled
+    changed: list[str] = []
+    for path, text in rendered_artifacts(instance, compiled):
+        if not _holds(path, text):
+            changed.append(str(path.relative_to(instance.root)))
+        path.parent.mkdir(exist_ok=True)
+        atomic.write_text(path, text)
+    return dataclasses.replace(compiled, changed=tuple(changed))
 
 
 def recompile(instance: Instance, summary: str) -> CompiledMap:

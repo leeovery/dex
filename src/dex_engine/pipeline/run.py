@@ -69,6 +69,19 @@ from .enrichment import (
 )
 from .ownership import renamed_to, unit_owners, work_identity
 from .registry import default_drivers, driver_for
+from .results import (
+    CognitiveJob,
+    IncompleteItem,
+    OutstandingUnits,
+    ParkedUnit,
+    RunPayload,
+    RunResult,
+    StatusPayload,
+    StatusResult,
+    UnchangedItem,
+    UndescribedItem,
+    WriteupItem,
+)
 from .transcribe import (
     TRANSCRIBE_RUN_CAP,
     Acquired,
@@ -136,8 +149,11 @@ __all__ = [
     "record_pass",
     "refresh_item_frontmatter",
     "run",
+    "run_result",
     "run_transcribe",
     "status_report",
+    "status_result",
+    "transcribe_result",
     "undescribed_media",
 ]
 
@@ -662,7 +678,7 @@ class _Drain:
     # Items carrying media no session has described — derived on demand
     # like the two listings above, and owed by any item however finished
     # its units are (:func:`undescribed_media`).
-    undescribed_items: list[dict[str, object]] = field(default_factory=list)
+    undescribed_items: list[UndescribedItem] = field(default_factory=list)
     # Items this run wrote an outcome for — the report's incompleteness
     # section covers exactly these (an item nothing happened to this run has
     # nothing new to say; `enrich status` holds the standing view).
@@ -688,7 +704,7 @@ class _Drain:
     # ended the run: tallying every write had the header count it twice,
     # once as the waiting nothing was left in.
     counted: dict[str, Status] = field(default_factory=dict)
-    parked: list[dict[str, object]] = field(default_factory=list)
+    parked: list[ParkedUnit] = field(default_factory=list)
     outcomes: dict[str, _ItemOutcome] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
     # Error outcomes captured at the catch site for the issue filer —
@@ -2717,7 +2733,7 @@ class _Drain:
             if row is not None:
                 self.undescribed_items.append(row)
 
-    def report_payload(self) -> dict[str, object]:
+    def report_payload(self) -> RunPayload:
         reasons = {
             item_id: outcome.reason()
             for item_id, outcome in self.outcomes.items()
@@ -2725,7 +2741,9 @@ class _Drain:
         }
         for item_id in self.page_lost_items:
             reasons[item_id] = "; ".join(filter(None, (reasons.get(item_id), _PAGE_LOST)))
-        items = [{"id": item_id, "reason": reason} for item_id, reason in sorted(reasons.items())]
+        items: list[WriteupItem] = [
+            {"id": item_id, "reason": reason} for item_id, reason in sorted(reasons.items())
+        ]
         items += [
             {"id": item_id, "reason": "no-source item — awaiting description + digest"}
             for item_id in self.no_source_items
@@ -2739,12 +2757,12 @@ class _Drain:
             }
             for item_id in self.closed_unenriched_items
         ]
-        payload: dict[str, object] = {
-            "counts": dict(Counter(status.value for status in self.counted.values())),
+        payload: RunPayload = {
+            "counts": dict(Counter(self.counted.values())),
             "items": items,
             "parked": self.parked,
         }
-        unchanged = [
+        unchanged: list[UnchangedItem] = [
             {"id": item_id, "count": outcome.unchanged}
             for item_id, outcome in sorted(self.outcomes.items())
             if outcome.unchanged
@@ -2763,7 +2781,7 @@ class _Drain:
             payload["notes"] = list(self.notes)
         return payload
 
-    def _incomplete_items(self) -> list[dict[str, object]]:
+    def _incomplete_items(self) -> list[IncompleteItem]:
         """Why each touched item is still raw — the shape of what is missing.
 
         An item is one unit of knowledge, and none of it advances to digest
@@ -2781,7 +2799,7 @@ class _Drain:
         so the shape here and the ``raw`` its frontmatter derives are read
         off the same two answers.
         """
-        rows: list[dict[str, object]] = []
+        rows: list[IncompleteItem] = []
         owed = self.owed()
         for item_id in sorted(self.touched):
             units = [
@@ -2792,26 +2810,21 @@ class _Drain:
             outstanding = [entry for entry in units if entry.hash in owed]
             if not outstanding:
                 continue
-            groups: dict[tuple[str, str | None], int] = {}
-            for entry in outstanding:
-                key = (entry.status.value, entry.needs.value if entry.needs else None)
-                groups[key] = groups.get(key, 0) + 1
+            groups = Counter((entry.status, entry.needs) for entry in outstanding)
             rows.append(
                 {
                     "item": item_id,
                     "landed": len(units) - len(outstanding),
                     "total": len(units),
                     "outstanding": [
-                        {"status": status, "count": count}
-                        if needs is None
-                        else {"status": status, "needs": needs, "count": count}
+                        _outstanding_units(status, needs, count)
                         for (status, needs), count in groups.items()
                     ],
                 }
             )
         return rows
 
-    def _cognitive_jobs(self) -> list[dict[str, str]]:
+    def _cognitive_jobs(self) -> list[CognitiveJob]:
         """Waiting jobs that resolve to the cognitive floor.
 
         Listed on the report for the session — never drained by the run.
@@ -2824,12 +2837,18 @@ class _Drain:
         while ``enrich status`` names the live one.
         """
         return [
-            {"item": self.owner_of(entry), "url": entry.url, "need": entry.needs.value}
+            {"item": self.owner_of(entry), "url": entry.url, "need": entry.needs}
             for entry in self.entries.values()
             if entry.status is Status.WAITING
             and entry.needs is not None
             and is_cognitive_park(entry, self.ctx)
         ]
+
+
+def _outstanding_units(status: Status, needs: Need | None, count: int) -> OutstandingUnits:
+    if needs is None:
+        return {"status": status, "count": count}
+    return {"status": status, "needs": needs, "count": count}
 
 
 def _utc_minute(instant: datetime.datetime) -> str:
@@ -2879,7 +2898,7 @@ def _backoff_note(held: Sequence[datetime.datetime]) -> str | None:
     return f"{len(held)} blocked units wait out their backoff — the next falls due {earliest}"
 
 
-def _parked_row(entry: LedgerEntry, item_id: str, ctx: RunContext) -> dict[str, object]:
+def _parked_row(entry: LedgerEntry, item_id: str, ctx: RunContext) -> ParkedUnit:
     """One parked entry as both report surfaces read it.
 
     The run report says what THIS run parked and the standing view says
@@ -2922,14 +2941,14 @@ def _parked_row(entry: LedgerEntry, item_id: str, ctx: RunContext) -> dict[str, 
         return {
             "item": item_id,
             "url": entry.url,
-            "status": entry.status.value,
+            "status": entry.status,
             "reason": "media_fetch is `none` — stays parked until it is turned back on",
             "resting": True,
         }
-    row: dict[str, object] = {
+    row: ParkedUnit = {
         "item": item_id,
         "url": entry.url,
-        "status": entry.status.value,
+        "status": entry.status,
         "reason": entry.reason
         or entry.error
         or (f"waiting on {entry.needs}" if entry.needs else "no reason recorded"),
@@ -3270,7 +3289,7 @@ def _derived_status(files: list[str], units: list[LedgerEntry], owed: Collection
 # ---------------------------------------------------------------------------
 
 
-def _finish(drain: _Drain) -> str:
+def _finish(drain: _Drain) -> RunResult:
     """File this run's errors upstream, then render the enrich-report.
 
     The filer runs after the drain — it fires only on ``status: error``
@@ -3306,10 +3325,26 @@ def _finish(drain: _Drain) -> str:
     if outcome.filed:
         payload["issues_filed"] = outcome.filed
     drain.close_ledger()
-    return surfaces.render("enrich-report", payload)
+    return RunResult(
+        report=surfaces.render("enrich-report", payload),
+        counts=payload["counts"],
+        items=tuple(payload["items"]),
+        parked=tuple(payload["parked"]),
+        incomplete=tuple(payload.get("incomplete", ())),
+        cognitive=tuple(payload.get("cognitive", ())),
+        undescribed=tuple(payload.get("undescribed_media", ())),
+        unchanged=tuple(payload.get("unchanged", ())),
+        notes=tuple(payload.get("notes", ())),
+        issues_filed=outcome.filed,
+    )
 
 
 def run(ctx: RunContext, *, limit: int | None = None) -> str:
+    """One full run's rendered enrich-report (:func:`run_result`)."""
+    return run_result(ctx, limit=limit).report
+
+
+def run_result(ctx: RunContext, *, limit: int | None = None) -> RunResult:
     """One full run: seed from the corpus, drain, report.
 
     Big rerun cohorts pace themselves: fresh work drains first, then at
@@ -3322,7 +3357,7 @@ def run(ctx: RunContext, *, limit: int | None = None) -> str:
             cap still binds the rerun slice within it).
 
     Returns:
-        The rendered enrich-report.
+        What the run did and left owed, with its enrich-report.
     """
     drain = _Drain(ctx=ctx)
     drain.seed_from_corpus()
@@ -3333,6 +3368,11 @@ def run(ctx: RunContext, *, limit: int | None = None) -> str:
 
 
 def run_transcribe(ctx: RunContext, *, limit: int = TRANSCRIBE_RUN_CAP) -> str:
+    """The transcription drain's rendered enrich-report (:func:`transcribe_result`)."""
+    return transcribe_result(ctx, limit=limit).report
+
+
+def transcribe_result(ctx: RunContext, *, limit: int = TRANSCRIBE_RUN_CAP) -> RunResult:
     """Drain the waiting/transcribe cohort through the capability.
 
     Args:
@@ -3343,7 +3383,7 @@ def run_transcribe(ctx: RunContext, *, limit: int = TRANSCRIBE_RUN_CAP) -> str:
             Failed acquisitions and provider-missing passes don't burn it.
 
     Returns:
-        The rendered enrich-report for the drained units.
+        What the drain did and left owed, with its enrich-report.
     """
     drain = _Drain(ctx=ctx)
     # The dedicated verb is bounded by --limit alone — wired through the
@@ -3403,7 +3443,7 @@ def fetch_urls(
         if unit_hash is not None:
             targets.add(unit_hash)
     drain.drain(only=targets)
-    return _finish(drain)
+    return _finish(drain).report
 
 
 def _resolve_parent(drain: _Drain, item_id: str, parent: str | None) -> LedgerEntry:
@@ -3542,23 +3582,28 @@ def _admit_held(drain: _Drain, item_id: str, url: str, held: LedgerEntry) -> str
 
 
 def status_report(ctx: RunContext, *, item_id: str | None = None) -> str:
-    """Ledger summary, parked standing view, digest backstop, capabilities.
+    """The standing view's rendered report (:func:`status_result`).
 
     With ``item_id``, renders that item's ledger view instead: every unit
     the item owns, with status, provenance, and outputs. "What was fetched
     for this item" is a ledger query — promoted URLs never live in corpus
     frontmatter.
     """
-    entries = ledger.load(ctx.instance.ledger_path)
     if item_id is not None:
-        return _item_status(ctx, entries, item_id)
-    counts: dict[str, int] = {}
-    waiting: dict[str, int] = {}
+        return _item_status(ctx, ledger.load(ctx.instance.ledger_path), item_id)
+    return status_result(ctx).report
+
+
+def status_result(ctx: RunContext) -> StatusResult:
+    """Ledger summary, parked standing view, digest backstop, capabilities."""
+    entries = ledger.load(ctx.instance.ledger_path)
+    counts: dict[Status, int] = {}
+    waiting: dict[Need, int] = {}
     for entry in entries.values():
-        counts[entry.status.value] = counts.get(entry.status.value, 0) + 1
+        counts[entry.status] = counts.get(entry.status, 0) + 1
         if entry.status is Status.WAITING and entry.needs is not None:
-            waiting[entry.needs.value] = waiting.get(entry.needs.value, 0) + 1
-    payload: dict[str, object] = {"counts": counts}
+            waiting[entry.needs] = waiting.get(entry.needs, 0) + 1
+    payload: StatusPayload = {"counts": counts}
     if waiting:
         payload["waiting"] = waiting
     parked = _parked_units(ctx, entries)
@@ -3573,10 +3618,17 @@ def status_report(ctx: RunContext, *, item_id: str | None = None) -> str:
     report = surfaces.render("status", payload)
     if ctx.capabilities is not None:
         report += "\n" + surfaces.render("capability-report", ctx.capabilities.report_payload())
-    return report
+    return StatusResult(
+        report=report,
+        counts=counts,
+        waiting=waiting,
+        parked=tuple(parked),
+        undescribed=tuple(undescribed),
+        orphans=tuple(orphans),
+    )
 
 
-def _parked_units(ctx: RunContext, entries: dict[str, LedgerEntry]) -> list[dict[str, object]]:
+def _parked_units(ctx: RunContext, entries: dict[str, LedgerEntry]) -> list[ParkedUnit]:
     """Every unit parked right now — what outlived the run that parked it.
 
     The session-end invariant is that the only entries surviving a
@@ -3605,7 +3657,7 @@ def _parked_units(ctx: RunContext, entries: dict[str, LedgerEntry]) -> list[dict
         for entry in entries.values()
         if entry.status in PARKED
     ]
-    rows.sort(key=lambda row: (str(row["item"]), str(row["url"])))
+    rows.sort(key=lambda row: (row["item"], row["url"]))
     return rows
 
 
@@ -3793,7 +3845,7 @@ def digested_items(instance: Instance, live: set[str]) -> set[str]:
 
 def undescribed_media(
     instance: Instance, item_id: str, media: Sequence[str]
-) -> dict[str, object] | None:
+) -> UndescribedItem | None:
     """One item's describe row — its media against its descriptions — or None.
 
     What counts is what the item carries that has not entered the knowledge
@@ -3837,7 +3889,7 @@ def undescribed_media(
     return {"item": item_id, "binaries": binaries, "described": described}
 
 
-def items_owing_descriptions(instance: Instance) -> list[dict[str, object]]:
+def items_owing_descriptions(instance: Instance) -> list[UndescribedItem]:
     """Every live item carrying media nobody has described yet, by id.
 
     The standing reading behind the run report's describe queue, the

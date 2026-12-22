@@ -43,6 +43,7 @@ from dex_engine.pipeline.enrichment import (
     youtube_body,
 )
 from dex_engine.pipeline.ownership import unit_owners, work_identity
+from dex_engine.pipeline.results import RunResult
 from dex_engine.pipeline.run import (
     _SHOWN_ID_MAX,
     _SNIFF_PREFIX_BYTES,
@@ -5619,6 +5620,132 @@ class TestIssueFiling:
         report = run_mod.run(self._crashing_ctx(instance, FakeGh()))
         assert "issue filing failed" in report
         assert "## Enrich run" in report  # the report itself survived
+
+
+class TestResults:
+    """What the run, the transcription drain and the standing view found, as data."""
+
+    VIDEO = "https://example.test/video"
+    SCAN = "https://example.test/scan"
+    GATED = "https://example.test/gated"
+    BROKEN = "https://example.test/broken"
+
+    def mixed(self, instance: Instance) -> RunContext:
+        """One item landing a page and owing four more, one untouched by any source."""
+        write_item(instance, urls=[URL, self.VIDEO, self.SCAN, self.GATED, self.BROKEN])
+        write_item(instance, PHOTO_ITEM, urls=[], kinds=["image"], media=["media/x/photo.png"])
+        photo = instance.root / "media" / "x" / "photo.png"
+        photo.parent.mkdir(parents=True)
+        photo.write_bytes(PNG_BYTES)
+
+        def fetch(unit: WorkUnit) -> Outcome:
+            match unit.url:
+                case self.VIDEO:
+                    return NeedsCapability(need=Need.TRANSCRIBE, reason="no captions")
+                case self.SCAN:
+                    return NeedsCapability(need=Need.OCR, reason="a scan")
+                case self.GATED:
+                    return Unusable(evidence="paywalled")
+                case self.BROKEN:
+                    raise RuntimeError("engine bug")
+                case _:
+                    return Content(meta={"title": "t"}, body="substantial body " * 30)
+
+        return make_ctx(
+            instance,
+            FakeDriver(fetch_fn=fetch),
+            capabilities=Capabilities.build(Config()),
+            gh=FakeGh(),
+        )
+
+    def test_a_run_holds_every_row_its_report_shows(self, instance):
+        result = run_mod.run_result(self.mixed(instance))
+        assert result.counts == {
+            Status.DONE: 1,
+            Status.WAITING: 2,
+            Status.MANUAL: 1,
+            Status.ERROR: 1,
+        }
+        assert result.items == (
+            {"id": ITEM, "reason": "1 new enrichment file"},
+            {"id": PHOTO_ITEM, "reason": "no-source item — awaiting description + digest"},
+        )
+        assert {row["url"]: row["status"] for row in result.parked} == {
+            self.VIDEO: Status.WAITING,
+            self.SCAN: Status.WAITING,
+            self.GATED: Status.MANUAL,
+            self.BROKEN: Status.ERROR,
+        }
+        [incomplete] = result.incomplete
+        assert (incomplete["item"], incomplete["landed"], incomplete["total"]) == (ITEM, 1, 5)
+        assert {"status": Status.WAITING, "needs": Need.OCR, "count": 1} in (
+            incomplete["outstanding"]
+        )
+        assert {"status": Status.MANUAL, "count": 1} in incomplete["outstanding"]
+        assert result.cognitive == ({"item": ITEM, "url": self.SCAN, "need": Need.OCR},)
+        assert result.undescribed == ({"item": PHOTO_ITEM, "binaries": 1, "described": 0},)
+        assert result.unchanged == ()
+        assert result.issues_filed == 1
+        assert result.report.startswith("## Enrich run — 5 units processed\n")
+
+    def test_a_run_with_nothing_to_do_holds_nothing(self, instance):
+        result = run_mod.run_result(make_ctx(instance, FakeDriver()))
+        assert result == RunResult(
+            report=result.report,
+            counts={},
+            items=(),
+            parked=(),
+            incomplete=(),
+            cognitive=(),
+            undescribed=(),
+            unchanged=(),
+            notes=(),
+            issues_filed=0,
+        )
+
+    def test_a_refetch_to_the_same_bytes_is_unchanged_and_no_item_to_write_up(self, instance):
+        write_item(instance)
+        ctx = make_ctx(instance, FakeDriver())
+        run_mod.run(ctx)
+        ledger.append(
+            instance.ledger_path,
+            dataclasses.replace(
+                entry_for(ctx), status=Status.QUEUED, path=None, title=None, rerun=True
+            ),
+        )
+        result = run_mod.run_result(ctx)
+        assert result.unchanged == ({"id": ITEM, "count": 1},)
+        assert result.items == ()
+
+    def test_a_transcription_drain_holds_its_own_notes(self, instance):
+        result = run_mod.transcribe_result(make_ctx(instance, FakeDriver()))
+        [note] = result.notes
+        assert note.startswith("no transcription provider available")
+        assert note in result.report
+
+    def test_the_standing_view_holds_what_outlived_the_run(self, instance):
+        ctx = self.mixed(instance)
+        run_mod.run(ctx)
+        result = run_mod.status_result(ctx)
+        assert result.counts == {
+            Status.DONE: 1,
+            Status.WAITING: 2,
+            Status.MANUAL: 1,
+            Status.ERROR: 1,
+        }
+        assert result.waiting == {Need.TRANSCRIBE: 1, Need.OCR: 1}
+        assert [row["url"] for row in result.parked] == sorted(
+            [self.VIDEO, self.SCAN, self.GATED, self.BROKEN]
+        )
+        assert result.undescribed == ({"item": PHOTO_ITEM, "binaries": 1, "described": 0},)
+        assert result.orphans == ()
+        assert result.report == run_mod.status_report(ctx)
+
+    def test_the_standing_view_names_the_digest_orphans(self, instance):
+        write_item(instance)
+        ctx = make_ctx(instance, FakeDriver())
+        run_mod.run(ctx)
+        assert run_mod.status_result(ctx).orphans == (ITEM,)
 
 
 class TestNoSourceItems:
