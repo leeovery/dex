@@ -3,8 +3,10 @@
 One markdown file per item (a shared resource, a capture, or a pasted chunk of
 knowledge). Body is the original message or note text, verbatim — including
 surrounding commentary, which is often the most valuable part (why it mattered
-to the person who saved it). Items are created by `bin/dex enrich item new`,
-never freehand — code writes frontmatter, prose stays yours. Frontmatter:
+to the person who saved it). `bin/dex run` creates an item from every
+capture, and `bin/dex enrich item new` from one it could not; never freehand,
+because code computes the id and writes the frontmatter, so a malformed item
+cannot exist. Frontmatter:
 
 ```yaml
 ---
@@ -40,6 +42,13 @@ media:                                      # media captures and materialized ba
   `inbox/<capture-filename>` when the dex-capture skill files its own.
   Media filed under the older rule (sha1 of `media/<filename>`) keeps its
   directory.
+- The id, slug included, is fixed at creation, before anything is fetched, so
+  a page's or a video's title never shapes it. A title learned later is no
+  reason to rename: the better name belongs in the digest and on the pages
+  that cite the item.
+- The body is the owner's note, verbatim, and stays that way. What a linked
+  video is or how a thread relates is interpretation, and belongs in the
+  digest.
 - `kinds` — pattern-only detection at creation, **provisional forever**: the
   enrichment ledger is authoritative for what a URL actually was. `text` when
   the body itself is the knowledge; `image`/`file` when the item's primary
@@ -53,10 +62,20 @@ media:                                      # media captures and materialized ba
   listing from the files under `enrichment/<id>/`, the status from the
   ledger — `enriched` only once every unit the item owns has landed (or is
   confirmed gone or deliberately skipped), `raw` while any is still owed.
+  A rerun (a landed unit fetched again, by a migration's reseed or by
+  `enrich fetch` on the item's own landed URL) is not owed while its earlier
+  landing still stands on disk, so the item keeps its status while the rerun
+  drains or retries; a retry of a unit that never landed is fresh work.
   An item with no units derives its status from the enrichment directory
-  instead (`raw` while it is empty, `enriched` once anything is there);
-  owed description and digest are the run report's and the digest
-  backstop's to carry, never the status's.
+  instead (`raw` while it is empty, `enriched` once anything is there). So a
+  text-only share stays `raw` even after its digest lands, and a media
+  capture flips to `enriched` when its description file lands, digest or
+  not: an owed description or digest is the run's list to carry, never the
+  status's.
+  `enrichment: []` on an `enriched` item is not a fault: a URL two captures
+  share is fetched once, its output lands under whichever item hit first,
+  and the listing names only the item's own directory. `bin/dex enrich
+  status --item <id>` is where the shared unit shows.
   After creation these are the ONLY two frontmatter fields that ever change.
 - `urls` is immutable capture provenance. Harvest-promoted URLs are ledger
   entries (`via: harvest`), never frontmatter edits.

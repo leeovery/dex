@@ -309,7 +309,7 @@ its `dex-serve`:
 
 | command | does |
 |---|---|
-| `dex-run` | the code's part of a run, in one command: sync (committed), the pull, staged files, an item for every capture, one `enrich run`, the map, the health check when seven days have passed (`--check` asks for one now), then commit and push — ending with the jobs that need reading and deciding, or a line saying nothing is left; leftovers, a conflict, a migration's anomalies or a pending directive end it there, as the only job; one pass at a time in an instance |
+| `dex-run` | the code's part of a run, in one command: sync (committed), the pull, staged files, an item for every capture, one `enrich run`, the map, the health check when seven days have passed (`--check` asks for one now), then commit and push — ending with the jobs that need reading and deciding, or a line saying nothing is left; the wrong branch, leftovers, a migration's anomalies, a conflict, a state file that will not read or a pending directive end it there, as the only job; `--done`, once the session has worked the list, commits that work, checks each job and makes the whole pass again; one pass at a time in an instance |
 | `dex-enrich run` | drain the ledger work queue, fetching behind every corpus URL and file (captions, articles with Wayback fallback, GitHub, papers, X thread walk-up, podcast audio to transcript, Instagram posts with their media, document extraction) and report the session's cognitive work list |
 | `dex-enrich status` | ledger summary, waiting cohorts, interrupted-session backstop, capability report (`--item <id>` for one item's ledger view) |
 | `dex-enrich transcribe` | drain the waiting transcription cohort (whisper local floor or OpenAI-compatible API; `--limit`, `--model`) |
@@ -327,8 +327,8 @@ its `dex-serve`:
 | `dex-exclude <json>` | permanently drop items that yield nothing through the instance's lens, with their media, enrichment, digest, pass records and ledger entries, surviving re-normalization |
 | `dex-issue` | file one session-observed engine defect upstream from a JSON payload — mechanics only, refused whole on any content leak; the local record lands in `state/issue-reports.jsonl` |
 | `dex-inbox` | materialize staged binary captures: release asset to `media/<id>/` (LFS), asset deleted (`ensure` creates the standing inbox release) |
-| `dex-sync` | pin check and engine upgrade, migrations, machinery refresh, moving a connected Mac's Claude Code onto the shared dex server, sync report (pending directives included, a lens note when `lens.md` still holds the seed's placeholders or cannot be read, and a closing line that ends the run in progress when the refresh changed CLAUDE.md, the contract or a skill): step 0 of every run |
-| `dex-directive` | the engine's directives, performed by the run after its pull: `list` the pending ones in order, `show <n>` one's instructions and any materials rendered for this instance (`--materials` prints those alone, byte for byte), `done <n>` to run its check and record it in `state/directives.jsonl` only when every condition holds |
+| `dex-sync` | pin check and engine upgrade, migrations, machinery refresh, moving a connected Mac's Claude Code onto the shared dex server, sync report (pending directives included, a lens note when `lens.md` still holds the seed's placeholders or cannot be read, and a closing line that ends the run in progress when the refresh changed CLAUDE.md, the contract or a skill); the first thing `dex-run` does, which goes on afterwards and names the files to read again |
+| `dex-directive` | the engine's directives, handed over by the run after its pull, one at a time: `list` the pending ones in order, `show <n>` one's instructions and any materials rendered for this instance (`--materials` prints those alone, byte for byte), `done <n>` to run its check and record it in `state/directives.jsonl` only when every condition holds |
 | `dex-render` | render a named report surface from a JSON payload as markdown, verbatim (state-bearing reports are never hand-drawn) |
 | `dex-new <name>` | scaffold a new instance from the engine's bundled template |
 | `dex-serve --instance <path>` | serve one or more instances to MCP clients — over stdio to the client that started it, or, started by launchd with `--launchd --anchor <path>`, over stateless HTTP on `127.0.0.1:47811` to every Claude Code session on the machine, exiting once nothing has been open for 15 minutes or once the anchor's pin moves: mechanical text search, item and wiki reads, the compiled-map reads (topics, entities, relation graph), instance-tagged and namespaced, plus capture into a named instance's inbox (repeat the flag per instance) |
@@ -342,30 +342,36 @@ silent video from any transcriber, and document extraction), and an issue filer
 that reports engine bugs upstream, sanitized by construction, so that every
 instance heals through releases and sync.
 
-Every run completes end-to-end inside one Claude session. The run report is the
-session's work list, and the same session finishes the cognitive steps for
-everything on it. There is no headless daemon and no handoff. Entries that
-survive a session are `waiting`, `blocked`, `error` or `manual`, each parked for
-a stated reason and each printed on the report.
+Every run completes end-to-end inside one Claude session. `dex-run` does what
+needs no judgment and prints either that nothing is left, which ends a quiet run
+in one command, or a list of jobs, each naming the reference that says how it is
+done. The session works the list and runs `dex-run --done`, which commits the
+work, checks each job was finished and makes another pass, until nothing is
+left. A job that three sessions hand back unfinished is filed as an engine issue
+by its kind alone, and set aside until something about it changes. There is no
+headless daemon and no handoff. Entries that survive a session are `waiting`,
+`blocked`, `error` or `manual`: the first three wait on something the report
+names, and the last on judgment, listed until a session has looked at it.
 
 Directives are the engine's other way into an instance. A migration is
 mechanical by rule and never transforms content, so work on an instance's own
 files that needs judgment ships as a directive instead, numbered in a sequence
 of its own beside the migrations, with an intent, markdown instructions, a
 check written in code, and where it needs them, materials the engine renders
-for the instance, such as a template filled in with its name. Sync lists the
-ones an instance has not completed, and
-the run performs them after its pull and before the inbox, unattended and in
-order, one commit each. Until they are done, the content commands
+for the instance, such as a template filled in with its name. The run hands
+over the ones an instance has not completed after its pull and before the
+inbox, and its session performs them, unattended and in order, one commit each. Until they are done, the content commands
 (`dex-inbox`, `dex-normalize`, `dex-enrich`, `dex-exclude`) refuse and point
 at `dex-directive list`, save a `dex-enrich` verb the pending directive names
 for its own work, and each directive command's output names the step
 after it, so a session holding instructions older than the engine it just
-synced still performs the directives before it touches any content. A sync
-that changes the instructions a run began with (CLAUDE.md, the contract or a
-skill) ends that run on its report instead, once the sync is committed and
-pushed, and the next run performs the directives under the new instructions,
-with nothing asked of you.
+synced still performs the directives before it touches any content. When the
+sync inside `dex-run` changes the instructions the session began with
+(CLAUDE.md, the contract or a skill), the report names the files to read again
+and the run goes on under them. `dex-sync` run by itself closes its report by
+ending a run in progress, once the sync is committed and pushed, which is how a
+session still holding instructions that type each command hands over to the next
+run, with nothing asked of you.
 `dex-directive done` records a directive in
 `state/directives.jsonl` only when its check passes, so a session that ran out
 of time or misread the instructions cannot mark the work done, and a directive

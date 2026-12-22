@@ -58,13 +58,13 @@ REFUSED_NEXT = """\
 The next run performs directive {number} again with nothing needed from the owner, so never \
 ask them to change a permission or run anything by hand. Leave nothing of this attempt behind:
 1. Restore the working tree to HEAD with `git reset --hard HEAD`, then remove the files \
-this attempt created with `git clean -fd`. Both are safe here because the run's guard left \
-the tree clean before any directive began, so every untracked file is this attempt's own, \
+this attempt created with `git clean -fd`. Both are safe here because a run hands a directive \
+over only with nothing uncommitted in the tree, so every untracked file is this attempt's own, \
 and `git clean -fd` leaves ignored files such as `cache/` and `.env` alone. Residue left in \
-the tree trips the next run's guard.
+the tree stops the next run.
 2. Perform no further directive this run, since a later one may build on this one.
-3. File the engine defect with `bin/dex issue`, per the "Engine defects" rubric in \
-`.claude/skills/dex-run/references/processing.md`, whatever stopped the directive, a command \
+3. File the engine defect with `bin/dex issue`, per the rubric in \
+`.claude/skills/dex-run/references/engine-defects.md`, whatever stopped the directive, a command \
 this session's permissions refused included: a directive must complete in an unattended run, \
 so one that did not is the engine's to fix, and the issue is how its maintainer hears of it. \
 Use "verb": "directive", "expected": "directive {number} completes and passes its own check" \
@@ -72,8 +72,9 @@ and "observed": "directive {number} did not complete on this instance", worded e
 because the same wording on every later run is what dedups the report to one issue. Put what \
 the check reported and what stopped the directive, in abstract terms, in `steps`, and the \
 concrete detail in `note`.
-4. Continue the run without content work: the content commands refuse while directive \
-{number} is pending, so go on to the steps that need none of them."""
+4. Commit `state/issue-reports.jsonl` if filing it added a line there, then run \
+`bin/dex run --done`, which pushes it. It lists directive {number} again, because content waits \
+for it: leave it to the next run, and end this one with its closing report."""
 
 
 def list_pending(instance: Instance, shipped: Sequence[Directive]) -> str:
