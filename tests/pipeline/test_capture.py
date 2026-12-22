@@ -136,8 +136,7 @@ class TestNoteOnly:
         )
         out = new(instance, path)
         # Nothing to fetch — the confirmation must not promise a fetch.
-        assert "fetches its sources" not in out
-        assert "describe/digest" in out
+        assert out.endswith(" — `bin/dex run --done` commits it and lists it for writing up")
         item = only_item(instance)
         assert item.kinds == ["text"]
         assert item.urls == []
@@ -199,8 +198,11 @@ class TestMediaPath:
             "20260818-101530.md",
             "---\nmedia: somewhere/else.jpg\n---\n\nnote\n",
         )
-        with pytest.raises(ValueError, match="dex inbox"):
+        with pytest.raises(ValueError, match="must name the file where media/ holds it") as refused:
             new(instance, path)
+        assert "names 'somewhere/else.jpg'" in str(refused.value)
+        # The inbox has nothing to bring in for it.
+        assert "dex inbox" not in str(refused.value)
 
     def test_a_still_staged_asset_is_refused_never_silently_dropped(self, instance):
         # asset:/name: frontmatter means `dex inbox` has not run yet.
@@ -351,7 +353,7 @@ class TestWriteCapture:
     def test_a_note_only_capture_round_trips_as_a_text_item(self, instance):
         path = write_capture(instance, url="", note="a standalone observation", now=NOW)
         out = new(instance, path)
-        assert "describe/digest" in out
+        assert "commits it and lists it" in out
         item = only_item(instance)
         assert item.kinds == ["text"]
         assert item.urls == []

@@ -1516,7 +1516,8 @@ def _render_run_report(payload: Mapping[str, object]) -> str:
         [
             kernel.heading(_run_head(count, failed=failed)),
             *_run_section(
-                "Read these again: sync replaced them", _str_list_at(surface, payload, "reread")
+                "Sync replaced these: read again any you have read",
+                _str_list_at(surface, payload, "reread"),
             ),
             *(block for _, blocks in jobs for block in blocks),
             *_run_section("What the pass did", did),

@@ -1737,7 +1737,7 @@ class TestRunReport:
         assert render("run-report", RUN_PAYLOAD) == (
             "## Run — failed, 2 jobs for you\n"
             "\n"
-            "### Read these again: sync replaced them\n"
+            "### Sync replaced these: read again any you have read\n"
             "\n"
             "- CLAUDE.md\n"
             "\n"

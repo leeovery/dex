@@ -237,9 +237,9 @@ def create_item(  # noqa: PLR0913 — every input is injected, none ambient
         match = _MEDIA_RE.match(media)
         if match is None:
             raise ValueError(
-                f"{capture_path.name}: media pointer {media!r} is not a "
-                "media/<id>/<name> path — run `dex inbox` first (it materializes "
-                "staged assets and rewrites the pointer)"
+                f"{capture_path.name}: its `media:` line names {media!r}, which is not a "
+                "media/<id>/<name> path — it must name the file where media/ holds it, <id> "
+                "being the six hex digits of its directory"
             )
         shortid = match.group(1)  # the id was fixed at materialization
         media_list = [media]
@@ -300,11 +300,11 @@ def item_new(  # noqa: PLR0913 — every input is injected, none ambient
     )
     rel = item_path(instance, item.id).relative_to(instance.root)
     if item.urls or Kind.FILE.value in item.kinds:
-        return f"created {rel} — `dex enrich run` fetches its sources"
-    return (
-        f"created {rel} — no fetchable sources; describe/digest it in this session "
-        "(the run report lists it as a no-source item until digested)"
-    )
+        return (
+            f"created {rel} — `bin/dex run --done` commits it, fetches its sources and lists it "
+            "for writing up"
+        )
+    return f"created {rel} — `bin/dex run --done` commits it and lists it for writing up"
 
 
 def _url_kind(drivers: Sequence[SourceDriver]) -> Callable[[str], str]:

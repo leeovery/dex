@@ -715,9 +715,9 @@ class TestSync:
         dex.write(".claude/dex-contract.md", "An older contract.\n")
         dex.commit("an older engine's contract")
         result = dex.run()
-        assert "### Read these again: sync replaced them\n\n- .claude/dex-contract.md\n" in (
-            result.report
-        )
+        assert (
+            "### Sync replaced these: read again any you have read\n\n- .claude/dex-contract.md\n"
+        ) in result.report
 
     def test_what_a_migration_left_stops_every_pass_until_closed(self, dex):
         dex.applied = [
@@ -761,6 +761,7 @@ class TestPull:
         result = dex.run()
         [job] = result.jobs
         assert (job.kind, job.rows) == (JobKind.CONFLICT, ({"name": PAGE},))
+        assert "\n- leave the merge for `bin/dex run --done`, which commits it " in result.report
         assert dex.said[-1] == "Pulling"
         assert Git(dex.root).merging()
 

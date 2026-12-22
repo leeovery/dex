@@ -187,6 +187,45 @@ class TestPermittedVerbs:
         assert tree(instance.root) == before
 
 
+PLACE_ARGV = ["place", "--file", "cache/placement.json"]
+SETTLING = [DIGEST_ARGV, PLACE_ARGV]
+
+
+class TestWhileAMergeIsInProgress:
+    """A directive waits for the merge, so what settles its conflict cannot wait for a directive."""
+
+    @pytest.fixture
+    def merging(self, instance, monkeypatch, own_git) -> Instance:
+        root = instance.root
+        furnish(instance)
+        own_git(root, "init", "-q", "-b", "main")
+        own_git(root, "add", "-A")
+        own_git(root, "commit", "-q", "-m", "first")
+        own_git(root, "checkout", "-q", "-b", "laptop")
+        own_git(root, "commit", "-q", "--allow-empty", "-m", "theirs")
+        own_git(root, "checkout", "-q", "main")
+        own_git(root, "merge", "-q", "--no-commit", "--no-ff", "laptop")
+        use(monkeypatch, instance, SHIPPED)
+        return instance
+
+    @pytest.mark.parametrize("argv", SETTLING)
+    def test_a_verb_that_settles_a_conflict_writes(self, merging, argv):
+        before = tree(merging.root)
+        assert outcome(enrich.main, argv) is None
+        assert tree(merging.root) != before
+
+    @pytest.mark.parametrize("argv", [argv for argv in ENRICH_ARGVS if argv not in SETTLING])
+    def test_every_other_verb_still_refuses(self, merging, argv):
+        before = tree(merging.root)
+        assert outcome(enrich.main, argv) == f"dex-enrich: {gate_line(merging.root)}"
+        assert tree(merging.root) == before
+
+    @pytest.mark.parametrize("argv", SETTLING)
+    def test_it_refuses_again_once_the_merge_is_finished(self, merging, own_git, argv):
+        own_git(merging.root, "commit", "-q", "-m", "merged")
+        assert outcome(enrich.main, argv) == f"dex-enrich: {gate_line(merging.root)}"
+
+
 class TestUngatedCommands:
     """Every other command runs as usual while a directive is pending."""
 

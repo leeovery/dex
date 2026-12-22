@@ -2,10 +2,12 @@
 
 import dataclasses
 import datetime
+import json
 from subprocess import CalledProcessError
 
 import pytest
 
+from dex_engine import enrich
 from dex_engine.directives import append_done
 from dex_engine.directives import log_path as directives_log
 from dex_engine.exclude import run_exclude
@@ -99,6 +101,13 @@ def page(dex: World) -> tuple[World, str]:
 def follow(dex: World, item: str) -> None:
     """Fetch a link the item's page led its session to."""
     fetch_urls(dex.seams().context(), item, [TERMS])
+
+
+def define(dex: World, topic: str) -> None:
+    """Give the taxonomy a topic, as a session does."""
+    payload = dex.instance.cache_dir / "placement.json"
+    payload.write_text(json.dumps({"topics": [{"name": topic, "description": "A topic."}]}))
+    enrich.main(["place", "--file", str(payload)])
 
 
 class TestAWriteUp:
@@ -496,6 +505,32 @@ class TestAConflict:
         dex.write(PAGE, f"Ours, and how git words one:\n\n{quote}")
         assert dex.done().jobs == ()
         assert dex.pushed()
+
+    def test_one_in_the_taxonomy_is_settled_through_its_verb_before_a_directive(
+        self, written, phone, monkeypatch, own_git
+    ):
+        """The conflict stops the pass first, and the verbs refuse while a directive waits."""
+        dex, item = written
+        dex.write_up(item)
+        assert dex.done().jobs == ()
+        payload = {"topics": {"renewals": {"items": []}}, "entities": {}}
+        phone.push("state/taxonomy.json", json.dumps(payload))
+        monkeypatch.setattr("dex_engine.directives.discover", lambda: dex.shipped)
+        monkeypatch.chdir(dex.root)
+        define(dex, "invoices")
+        dex.commit("ours", push=False)
+        dex.shipped = [make_directive(3)]
+        assert JobKind.CONFLICT in kinds(dex.run())
+        own_git(dex.root, "checkout", "--ours", "--", "state/taxonomy.json")
+        define(dex, "renewals")
+        assert kinds(dex.done()) == [JobKind.DIRECTIVE]
+        assert dex.pushed()
+        assert dex.dirty == ""
+        assert json.loads((dex.root / "state/taxonomy.json").read_text())["topics"].keys() == {
+            "invoices",
+            "renewals",
+            "uncategorized-shares",
+        }
 
     def test_one_committed_with_its_markers_is_given_out_again(self, dex, phone, own_git):
         self.conflicting(dex, phone, PAGE)

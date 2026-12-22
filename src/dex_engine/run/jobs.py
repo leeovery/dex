@@ -277,8 +277,7 @@ def conflict(
         missing=(Missing.MERGE,),
         stands=True,
         notes=(
-            "the merge is still in progress, and `bin/dex run --done` commits it once every file "
-            "is settled on disk"
+            "leave the merge for `bin/dex run --done`, which commits it once no file is in conflict"
             if merging
             else "the merge was committed with these still in conflict",
         ),

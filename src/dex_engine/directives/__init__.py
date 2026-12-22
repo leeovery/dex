@@ -36,7 +36,9 @@ an instance, which is born in the shape directives exist to reach.
 
 While any directive is pending, the content commands refuse through
 :func:`refuse_while_pending`, so no content is processed before the
-instance reaches the shape the directives exist to give it.
+instance reaches the shape the directives exist to give it. The verbs that
+settle a merge's conflict run even so: no directive can be performed until
+the merge is finished.
 
 Authoring rules. A directive does one job over one source and accounts for
 all of it. It is instance-blind: it never names an instance, an owner or a
@@ -62,6 +64,7 @@ from importlib import import_module, resources
 from pathlib import Path
 
 from dex_engine import numbered_log
+from dex_engine.gitread import git_output
 from dex_engine.render.kernel import plural
 
 __all__ = [
@@ -235,6 +238,10 @@ def pending(root: Path, shipped: Sequence[Directive] | None = None) -> list[Dire
     )
 
 
+# The writers of the taxonomy and the entity members, and of the digests.
+_SETTLES_A_CONFLICT = frozenset({"place", "item digest"})
+
+
 def refuse_while_pending(
     root: Path, shipped: Sequence[Directive] | None = None, *, verb: str | None = None
 ) -> None:
@@ -244,7 +251,8 @@ def refuse_while_pending(
     engine's own word, so a session holding instructions older than the
     engine it just synced still meets the directives before any content.
     A ``dex-enrich`` verb every pending directive permits is the directive's
-    own work, and runs.
+    own work, and runs. So does one that settles a conflict in a file it
+    alone writes, while a merge is in progress.
 
     Args:
         root: The instance root.
@@ -259,10 +267,15 @@ def refuse_while_pending(
         DirectiveError: The log is corrupt, or discovery met a packaging bug.
     """
     waiting = pending(root, shipped)
-    if waiting and not (verb is not None and all(verb in d.permits for d in waiting)):
-        raise DirectivesPendingError(
-            PENDING_REFUSAL.format(count=plural(len(waiting), "directive"))
-        )
+    if not waiting or all(verb in directive.permits for directive in waiting):
+        return
+    if verb in _SETTLES_A_CONFLICT and _merging(root):
+        return
+    raise DirectivesPendingError(PENDING_REFUSAL.format(count=plural(len(waiting), "directive")))
+
+
+def _merging(root: Path) -> bool:
+    return git_output(root, ["rev-parse", "--quiet", "--verify", "MERGE_HEAD"]) is not None
 
 
 def record_shipped(
