@@ -98,16 +98,25 @@ is in conflict. Per kind of file:
   sides' lines and take the markers out.
 - `state/taxonomy.json` and `state/entity-members.json` merge by judgment:
   the union of both sides' topics, entities and member lists. The verb is the
-  writer, so keep either side whole (`git checkout --ours -- <file>`), read
-  the other (`git show MERGE_HEAD:<file>`), and move its missing definitions
-  and memberships in through a `bin/dex enrich place` payload.
+  writer, so first keep one side whole (`git checkout --ours -- <file>`).
+  That is only the first half: the file has no markers left, and everything
+  the other machine filed is missing from it. Read the other side (`git show
+  MERGE_HEAD:<file>`) and move every definition and membership this one lacks
+  in through a `bin/dex enrich place` payload. Neither file is settled until
+  the other side's are in.
 - `state/digests/<id>.md` is derived again, never spliced by hand: read both
   sides, write the merged judgment as the payload, and run
   `bin/dex enrich item digest --file cache/digest.json`.
 - `wiki/*` is a build artifact: write each conflicted page whole from the
   merged digests and taxonomy, never around the markers. `wiki/index.md` and
   `state/map.json` are compiled, so once everything else is settled,
-  `bin/dex map` writes both.
+  `bin/dex map` writes both. The next two are not built from anything.
+- `wiki/log.md` merges as a union by itself, like the state logs. If it holds
+  markers, keep both sides' lines, in date order.
+- `wiki/pins.md` holds the owner's corrections, which exist nowhere else: keep
+  both sides'. Where the two say different things about one claim, keep the
+  later one, which `git log -p -- wiki/pins.md` and the same on `MERGE_HEAD`
+  date.
 - A corpus file is two machines' engines deriving different `status` or
   `enrichment:` fields. The body is verbatim forever and the same on both
   sides, so keep either side's frontmatter: the next pass derives it again.

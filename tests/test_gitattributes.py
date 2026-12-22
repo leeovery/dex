@@ -98,3 +98,37 @@ class TestEnrichmentShapes:
         # two machines excluding between syncs must merge, not conflict.
         values = check_attr(tmp_path, "merge", ["state/exclusions.tsv"])
         assert values == {"state/exclusions.tsv": "union"}
+
+    def test_the_ops_log_merges_as_a_union(self, check_attr, tmp_path):
+        paths = ["wiki/log.md", "wiki/pins.md", "wiki/topics/roasting.md"]
+        assert check_attr(tmp_path, "merge", paths) == {
+            "wiki/log.md": "union",
+            # A correction and a page can contradict the other side's, which
+            # a union would hide.
+            "wiki/pins.md": "unspecified",
+            "wiki/topics/roasting.md": "unspecified",
+        }
+
+    def test_two_machines_log_lines_never_conflict(self, tmp_path, own_git):
+        log = tmp_path / "wiki" / "log.md"
+        log.parent.mkdir()
+        ours = "## [2026-12-22] lint | nothing to repair\n"
+        theirs = "## [2026-12-21] ingest | resting a roast chicken\n"
+
+        def committed(text: str) -> None:
+            log.write_text(text)
+            own_git(tmp_path, "add", "-A")
+            own_git(tmp_path, "commit", "-q", "-m", "log")
+
+        own_git(tmp_path, "init", "-q", "-b", "main")
+        (tmp_path / ".gitattributes").write_text(TEMPLATE.read_text(encoding="utf-8"))
+        committed("# Ops log\n")
+        own_git(tmp_path, "switch", "-q", "-c", "other")
+        committed(f"# Ops log\n\n{theirs}")
+        own_git(tmp_path, "switch", "-q", "main")
+        committed(f"# Ops log\n\n{ours}")
+        own_git(tmp_path, "merge", "-q", "--no-edit", "other")
+        merged = log.read_text()
+        assert "<<<<<<<" not in merged
+        assert merged.count(ours) == 1
+        assert merged.count(theirs) == 1
