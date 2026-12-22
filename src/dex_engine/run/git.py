@@ -20,10 +20,12 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
+from functools import cache
 from pathlib import Path, PurePosixPath
 
 from dex_engine.gitread import git_output
@@ -130,31 +132,24 @@ class _Upstream:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class _Write:
-    """One path a merge writes: the index entry it has and gets, ``None`` for no file.
-
-    An entry is git's ``<mode> <blob>``.
-    """
-
-    path: str
-    before: str | None
-    after: str | None
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
 class _Plan:
-    """A merge worked out before it is run: what it will write, and what was there.
+    """A merge worked out before the tree or the index is touched.
 
-    ``writes`` is ``None`` from a git too old to say. ``already`` are the
-    paths uncommitted beforehand, ``absent`` those written that had no file on
-    disk, and ``set_aside`` maps where each file moved out of the merge's way
-    was to where it is.
+    ``commit`` is what HEAD is to move to, ``None`` for a merge that
+    conflicts, and ``tree`` what the merge puts on disk, ``None`` from a git
+    too old to say. Of the paths that changes, ``kept`` hold a file of
+    someone's already and ``gone`` hold nothing. ``aside`` maps where each
+    ignored file in the way goes to where it was.
     """
 
-    writes: tuple[_Write, ...] | None
-    already: frozenset[str]
-    absent: frozenset[str]
-    set_aside: dict[str, str]
+    head: str
+    theirs: str
+    message: str
+    commit: str | None
+    tree: str | None
+    kept: frozenset[str]
+    gone: frozenset[str]
+    aside: Mapping[str, str]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -193,9 +188,12 @@ _REFUSED = re.compile(r"^!\t.*\t\[(rejected|remote rejected)\](?: \((.*)\))?$", 
 _OVERTAKEN = ("incorrect old value", "cannot lock ref")
 
 _LINK_MODE = "160000"
-# What the index takes as an instruction to drop a path.
-_NO_ENTRY = f"0 {'0' * 40}"
+_NO_FILE = ("000000", _LINK_MODE)
 _SET_ASIDE = "cache/set-aside"
+_MERGE_TRIES = 3
+# Git's exit for a command line it does not know: what a git before 2.38 makes
+# of `merge-tree --write-tree`.
+_USAGE = 129
 
 _COMMITTED = re.compile(r"^\[.*? ([0-9a-f]{40})\] ", re.MULTILINE)
 _IDENTITY = re.compile(r"(.*) <(.*)> (\d+ [+-]\d+)")
@@ -355,8 +353,16 @@ class Git:
         else:
             printed = self._must(commit)
         # Git's own report of the commit: the tip may be another process's by now.
-        made = _COMMITTED.search(printed)
-        return self._head() if made is None else self._signed(made[1])
+        reported = _COMMITTED.search(printed)
+        if reported is None:
+            return self._head()
+        made = reported[1]
+        signed = self._signed(made)
+        # Only while the tip is still this commit: another process may have
+        # committed on top of it.
+        if signed != made and self._moved_head(made, signed, "commit: sign"):
+            return signed
+        return made
 
     def _stage(self, present: Collection[str], gone: Collection[str]) -> None:
         """Stage each path as it is on disk, and each one gone as deleted."""
@@ -375,7 +381,7 @@ class Git:
         }
 
     def _signed(self, commit: str) -> str:
-        """``commit``, just made here, signed if the owner's config asks and signing works.
+        """A signed copy of ``commit``, or itself if the owner doesn't sign or signing fails.
 
         Signed after it is made rather than as it is, so that a key that is
         locked, or an agent waiting for someone, costs a minute and leaves
@@ -389,18 +395,18 @@ class Git:
         tree = next(value for name, value in fields if name == "tree")
         parents = [arg for name, value in fields if name == "parent" for arg in ("-p", value)]
         try:
-            signed = self._must(
+            return self._must(
                 ["commit-tree", "-S", *parents, tree],
                 stdin=message,
                 limit=_SIGN_LIMIT,
                 env=_identities(fields),
             ).strip()
-            # Only while the tip is still this commit: another process may
-            # have committed on top of it.
-            self._must(["update-ref", "-m", "commit: sign", "HEAD", signed, commit])
         except GitError:
             return commit
-        return signed
+
+    def _moved_head(self, was: str, to: str, why: str) -> bool:
+        """Move HEAD from one commit to another, and say if it was still there to move."""
+        return self._git(["update-ref", "-m", why, "HEAD", to, was]).code == 0
 
     # -- merges --------------------------------------------------------------
 
@@ -437,15 +443,11 @@ class Git:
 
     def _refuse_unsettled(self, settled: Collection[str]) -> None:
         unmerged = [path for path in self.unmerged() if path not in settled]
-        # The paths this merge left in conflict that were staged since.
-        entries = _nul_split(self._must(["ls-files", "-z", "--resolve-undo"]))
-        staged = dict.fromkeys(entry.partition("\t")[2] for entry in entries)
-        marked = [path for path in settled if self._marked_by_us(path, _text(self._root / path))]
-        marked += [
-            path
-            for path in staged
-            if path not in settled and self._marked_by_us(path, self._blob(f":0:{path}"))
-        ]
+        marked = []
+        for path, quoted in self._quoted().items():
+            content = _text(self._root / path) if path in settled else self._blob(f":0:{path}")
+            if not _blocks(content) <= quoted:
+                marked.append(path)
         problems = [
             f"{problem}: {', '.join(paths)}"
             for problem, paths in (
@@ -457,12 +459,20 @@ class Git:
         if problems:
             raise GitError("commit", "; ".join(problems))
 
-    def _marked_by_us(self, path: str, content: bytes) -> bool:
-        """Whether ``content`` holds a conflict that neither side's version of ``path`` quoted."""
-        found = _blocks(content)
-        return bool(found) and not found <= (
-            _blocks(self._blob(f"HEAD:{path}")) | _blocks(self._blob(f"MERGE_HEAD:{path}"))
-        )
+    def _quoted(self) -> dict[str, set[bytes]]:
+        """Each path the merge left in conflict, staged since or not, with the conflicts it quotes.
+
+        Those are the ones already in either side's page, whatever it was
+        called there.
+        """
+        quoted: dict[str, set[bytes]] = {}
+        for line in _nul_split(self._must(["ls-files", "-z", "--unmerged", "--resolve-undo"])):
+            entry, _, path = line.partition("\t")
+            _, blob, stage = entry.split()
+            sides = quoted.setdefault(path, set())
+            if stage in {"2", "3"}:
+                sides |= _blocks(self._blob(blob))
+        return quoted
 
     def _blob(self, name: str) -> bytes:
         """The blob ``name`` names, empty when there is none."""
@@ -482,245 +492,268 @@ class Git:
     def merge(self) -> Merge:
         """Merge what was last fetched of the branch's upstream, whatever the owner's config says.
 
-        Git takes a file it ignores for one nobody wants, so one the merge
-        has a different file for is moved aside first, and reported.
+        The merge is made away from the tree, which only ever moves forward to
+        it, whole or not at all. One that conflicts is run in the tree, and
+        left there for :meth:`finish_merge`. Git takes a file it ignores for
+        one nobody wants, so one the merge has a different file for is moved
+        aside first, and reported.
 
         Raises:
-            GitError: Git could not merge, as when a file with uncommitted
-                changes is in the way or a merge commit is refused. What it
-                had written by then is put back, and what was set aside
-                returned. A file that is neither what was committed here nor
-                what the merge writes is someone's work, or one git was half
-                way through: it is left, and named.
+            GitError: A merge is in progress, a path is unmerged,
+                :meth:`check_branch` refuses, or git could not merge, as when
+                a file with uncommitted changes is in the way. The tree is
+                then as it was, but for a file that is neither what was
+                committed here nor what the merge writes: that is someone's
+                work, or one git was half way through, and is named.
         """
+        aside: list[str] = []
+        for _ in range(_MERGE_TRIES):
+            plan = self._plan()
+            aside += plan.aside if plan else ()
+            merge = self._carry_out(plan) if plan else Merge(outcome=MergeOutcome.CURRENT)
+            if merge:
+                there = (place for place in aside if os.path.lexists(self._root / place))
+                return replace(merge, set_aside=tuple(there))
+        raise GitError("merge", "another commit landed here each time it was about to go in")
+
+    def _plan(self) -> _Plan | None:
+        """Work out the merge of the upstream, or ``None`` when HEAD holds it already."""
         tracking = self._upstream().tracking
-        theirs = self._commit_at(tracking)
-        if theirs is None or self._holds(theirs):
-            return Merge(outcome=MergeOutcome.CURRENT)
-        if self._commit_at("HEAD") is None:
-            raise GitError("merge", "there is no commit here yet to merge into")
+        changes = self.changes()
         if self.merging():
             raise GitError("merge", "an earlier merge is not finished")
-        plan = self._plan(theirs)
-        try:
-            self._set_aside(plan)
-            said = self._try_merge(theirs, tracking.removeprefix("refs/remotes/"))
-        except BaseException:
-            with contextlib.suppress(GitError, OSError):
-                # A merge that stopped in conflict had finished writing.
-                if not self._new_conflicts(plan):
-                    self._put_back(plan)
-            raise
-        aside = tuple(plan.set_aside.values())
-        if self._holds(theirs):
-            self._sign_merge(theirs)
-            return Merge(outcome=MergeOutcome.MERGED, set_aside=aside)
-        conflicts = self._new_conflicts(plan)
-        if conflicts:
-            return Merge(outcome=MergeOutcome.CONFLICTED, conflicts=conflicts, set_aside=aside)
-        try:
-            left = self._put_back(plan)
-        except (GitError, OSError) as e:
-            still = [place for place in aside if os.path.lexists(self._root / place)]
-            raise GitError(
-                "merge",
-                f"{said}\nwhat it wrote could not all be put back: {e}"
-                + _naming("still set aside", still),
-            ) from e
-        raise GitError("merge", said + _naming("left as they are", left))
-
-    def _holds(self, commit: str) -> bool:
-        return self._git(["merge-base", "--is-ancestor", commit, "HEAD"]).code == 0
-
-    def _new_conflicts(self, plan: _Plan) -> tuple[str, ...]:
-        return tuple(path for path in self.unmerged() if path not in plan.already)
-
-    def _try_merge(self, theirs: str, name: str) -> str:
-        """Run the merge, and return what git said however it ended."""
-        try:
-            return self._git(
-                [
-                    "merge",
-                    "--ff",
-                    "--commit",
-                    "--no-squash",
-                    "--no-autostash",
-                    "--no-rerere-autoupdate",
-                    "--no-verify-signatures",
-                    "--no-gpg-sign",
-                    "-m",
-                    f"Merge remote-tracking branch '{name}'",
-                    theirs,
-                ]
-            ).said
-        except _OutOfTimeError as e:
-            return e.said
-
-    def _sign_merge(self, theirs: str) -> None:
-        """Sign the merge of ``theirs`` if it is the tip: not a fast-forward, nor a later commit."""
+        unmerged = [change.path for change in changes if change.state is PathState.UNMERGED]
+        if unmerged:
+            raise GitError("merge", f"still unmerged: {', '.join(unmerged)}")
+        theirs = self._commit_at(tracking)
+        if theirs is None:
+            return None
         head = self._head()
-        parents = self._must(["rev-parse", f"{head}^@"]).split()
-        if parents[1:] == [theirs]:
-            self._signed(head)
+        if self._holds(head, theirs):
+            return None
+        message = f"Merge remote-tracking branch '{tracking.removeprefix('refs/remotes/')}'"
+        return self._planned(head, theirs, message, {change.path for change in changes})
 
-    def _plan(self, theirs: str) -> _Plan:
-        """Work out the merge of ``theirs`` without touching the tree or the index."""
-        already = frozenset(change.path for change in self.changes())
-        done = self._git(
-            ["merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", "HEAD", theirs]
-        )
-        merged = done.out.partition("\0")[0]
-        # Both a merge with conflicts and a revision git can't merge exit 1.
-        if done.code > 1 or not merged:
-            return _Plan(writes=None, already=already, absent=frozenset(), set_aside={})
-        writes = tuple(self._writes(merged))
-        absent = frozenset(write.path for write in writes if not _is_file(self._root / write.path))
-        return _Plan(writes=writes, already=already, absent=absent, set_aside={})
-
-    def _writes(self, merged: str) -> Iterator[_Write]:
-        fields = _nul_split(
-            self._must(["diff-tree", "-r", "-z", "--raw", "--no-renames", "HEAD", merged])
-        )
-        for entry, path in zip(fields[::2], fields[1::2], strict=True):
-            old_mode, new_mode, old_blob, new_blob, how = entry[1:].split()
-            yield _Write(
-                path=path,
-                before=None if how == "A" else f"{old_mode} {old_blob}",
-                after=None if how == "D" else f"{new_mode} {new_blob}",
+    def _planned(self, head: str, theirs: str, message: str, uncommitted: set[str]) -> _Plan:
+        """Work out the merge of ``theirs`` into ``head``, and what stands on disk in its way."""
+        commit, tree = self._worked_out(head, theirs, message)
+        before, after = self._differing(head, tree) if tree else ({}, {})
+        names = _names(self._root, before | after)
+        own = {path for path, name in names.items() if name in uncommitted}
+        if tree and not commit and (blocking := own | self._staged().keys()):
+            # Git would refuse too, but by resetting the tree and applying
+            # again all that was uncommitted, which a stop in between loses.
+            raise GitError(
+                "merge", f"it conflicts, and these are uncommitted: {', '.join(sorted(blocking))}"
             )
+        added = {path: entry for path, entry in after.items() if path not in before}
+        in_the_way, same = self._ignored(added, names)
+        when = self._now().strftime("%Y-%m-%dT%H%M%S.%fZ")
+        return _Plan(
+            head=head,
+            theirs=theirs,
+            message=message,
+            commit=commit,
+            tree=tree,
+            kept=frozenset(own | same),
+            gone=frozenset(before.keys() - names.keys()),
+            aside={f"{_SET_ASIDE}/{when}/{path}": path for path in in_the_way},
+        )
 
-    def _set_aside(self, plan: _Plan) -> None:
-        """Move the ignored files the merge would replace out of its way.
+    def _worked_out(self, head: str, theirs: str, message: str) -> tuple[str | None, str | None]:
+        """What to move ``head`` to, and the tree that, or a merge that conflicts, puts on disk."""
+        if self._holds(theirs, head):
+            return theirs, theirs
+        # Named as the merge in the tree names them, so that a conflict's
+        # markers read the same in both.
+        done = self._git(["merge-tree", "--write-tree", "--no-messages", "HEAD", theirs])
+        tree = done.out.partition("\n")[0]
+        if done.code == _USAGE:
+            return None, None
+        # What git can't merge at all exits 1 too, with no tree.
+        if done.code == 1 and tree:
+            return None, tree
+        if done.code != 0:
+            raise GitError("merge-tree", done.said)
+        merge = ["commit-tree", "-p", head, "-p", theirs, tree]
+        return self._signed(self._must(merge, stdin=message).strip()), tree
+
+    def _differing(self, head: str, tree: str) -> tuple[dict[str, str], dict[str, str]]:
+        """The files that are not the same in both, by path, with the index entry each has there.
+
+        An entry is git's ``<mode> <blob>``. A link to another repository puts
+        no file on disk.
+        """
+        fields = _nul_split(
+            self._must(["diff-tree", "-r", "-z", "--raw", "--no-renames", head, tree])
+        )
+        before, after = {}, {}
+        for entry, path in zip(fields[::2], fields[1::2], strict=True):
+            old_mode, new_mode, old_blob, new_blob, _ = entry[1:].split()
+            for side, mode, blob in ((before, old_mode, old_blob), (after, new_mode, new_blob)):
+                if mode not in _NO_FILE:
+                    side[path] = f"{mode} {blob}"
+        return before, after
+
+    def _ignored(
+        self, added: Mapping[str, str], names: Mapping[str, str]
+    ) -> tuple[list[str], set[str]]:
+        """The ignored files where others are to be ``added``, and those the same as what is.
 
         A repository of its own that is ignored goes whole: git deletes that too.
         """
-        incoming = {
-            write.path: write.after
-            for write in plan.writes or ()
-            if write.before is None and write.after is not None
-        }
-        # One of ours may be where the merge needs a directory.
-        ours = {_standing(self._root, path) for path in incoming} - {None}
+        standing = {names[path] for path in added.keys() & names.keys()}
+        listing = ["ls-files", "-z", "--others", "--ignored", "--exclude-standard"]
         ignored = {
             path.removesuffix("/")
-            for pathspecs in _pathspecs(sorted(filter(None, ours)))
-            for path in _nul_split(
-                self._must(
-                    ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", *pathspecs]
-                )
-            )
+            for pathspecs in _pathspecs(sorted(standing))
+            for path in _nul_split(self._must([*listing, *pathspecs]))
         }
-        same = self._on_disk_as({path: incoming[path] for path in ignored & incoming.keys()})
-        when = self._now().strftime("%Y-%m-%dT%H%M%S.%fZ")
-        for path in sorted(ignored - same):
-            place = f"{_SET_ASIDE}/{when}/{path}"
-            _move(self._root, path, place)
-            plan.set_aside[path] = place
+        same = self._on_disk_as({path: added[path] for path in ignored & added.keys()})
+        return sorted(ignored - same), same
 
-    def _put_back(self, plan: _Plan) -> list[str]:
-        """Take back what a merge that did not go through wrote.
+    def _carry_out(self, plan: _Plan) -> Merge | None:
+        """Run the merge planned, or ``None`` when HEAD had moved from where it starts.
 
-        Judged by content alone: a path is the merge's while it holds what
-        the merge writes there, or holds nothing.
-
-        Returns:
-            The paths left as they are, because they hold something else.
+        Whatever stops git or this process, how it ended is read from HEAD and
+        the index, and a merge that went through is never undone.
         """
-        if plan.writes is None:
-            return [change.path for change in self.changes() if change.path not in plan.already]
-        # A page deleted here and not committed is one the merge writes anew.
-        absent = plan.absent | plan.set_aside.keys()
-        writes = [
-            write
-            for write in plan.writes
-            if write.path in absent or (write.before and write.path not in plan.already)
-        ]
-        if self.merging():
-            # Never --abort, which takes whatever anyone staged with it.
-            self._must(["merge", "--quit"])
-        unstaged = self._unstage(writes)
-        # A merge puts no file on disk for a link to another repository.
-        writes = [
-            write
-            for write in writes
-            if not any(
-                (entry or "").startswith(_LINK_MODE) for entry in (write.before, write.after)
-            )
-        ]
-        merges = self._on_disk_as({write.path: write.after for write in writes})
-        ours = self._on_disk_as({write.path: write.before for write in writes})
-        there = [write.path for write in writes if write.path not in absent]
-        return [
-            *self._take_away([write.path for write in writes if write.path in absent], merges),
-            *self._restore([path for path in there if path not in ours], merges, unstaged),
-            *self._return_set_aside(plan.set_aside),
-        ]
+        try:
+            for place, path in plan.aside.items():
+                _move(self._root, path, place)
+            said = self._run_merge(plan)
+            merge = self._ended(plan)
+            left = "" if merge else self._put_right(plan)
+        except BaseException:
+            with _uninterrupted(), contextlib.suppress(GitError, OSError):
+                if self._ended(plan) is None:
+                    self._put_right(plan)
+            raise
+        if merge is None and self._head() == plan.head:
+            raise GitError("merge", said + left)
+        return merge
 
-    def _take_away(self, added: Iterable[str], merges: Collection[str]) -> list[str]:
-        """Remove the files a merge wrote where none was, and return those holding others."""
-        left = []
-        for path in added:
-            if path in merges:
-                _remove(self._root, path)
-            elif os.path.lexists(self._root / path):
-                left.append(path)
-        return left
+    def _run_merge(self, plan: _Plan) -> str:
+        """Run git's merge without the owner's options for it, and return what it said."""
+        branch = self._upstream().ref.removeprefix("refs/heads/")
+        config = ["-c", f"branch.{branch}.mergeOptions="]
+        merge = ["merge", "--no-autostash", "--no-verify-signatures"]
+        if plan.commit:
+            merge += ["--ff-only", plan.commit]
+        else:
+            config += ["-c", "core.hooksPath=/dev/null"]
+            merge += ["--no-commit", "--no-ff", "--no-rerere-autoupdate", "-m", plan.message]
+            merge.append(plan.theirs)
+        try:
+            said = self._git([*config, *merge]).said
+        except _OutOfTimeError as e:
+            said = e.said
+        # Nothing to settle after all: HEAD had moved, or git was too old to
+        # say so beforehand.
+        if not plan.commit and self.merging() and not self.unmerged():
+            self._commit(plan.message)
+        return said
 
-    def _restore(
-        self, changed: Iterable[str], merges: Collection[str], unstaged: Collection[str]
-    ) -> list[str]:
-        """Write HEAD's files back where a merge's are, and return the paths that hold others.
+    def _ended(self, plan: _Plan) -> Merge | None:
+        """How the merge went through, or ``None`` when it did not.
 
-        They are written from the index, so one someone staged a change to is left.
+        Where git was stopped with only its last step to take, this takes it.
         """
-        gone, left = [], []
-        for path in changed:
-            free = path in merges or not os.path.lexists(self._root / path)
-            (gone if free and path in unstaged else left).append(path)
-        if gone:
-            self._must(["checkout", "--quiet", *_FROM_STDIN], stdin=_literals(gone))
-        return left
+        if self._holds("HEAD", plan.commit or plan.theirs):
+            return Merge(outcome=MergeOutcome.MERGED)
+        if plan.commit:
+            moved = self._staged_whole(plan.head, plan.commit) and self._moved_head(
+                plan.head, plan.commit, "merge: Fast-forward"
+            )
+            return Merge(outcome=MergeOutcome.MERGED) if moved else None
+        conflicts = self.unmerged()
+        if conflicts and (self.merging() or self._said_whose(plan)):
+            return Merge(outcome=MergeOutcome.CONFLICTED, conflicts=conflicts)
+        return None
 
-    def _return_set_aside(self, set_aside: Mapping[str, str]) -> list[str]:
-        """Move each file back to where it was, and return the ones whose place is taken."""
-        left = []
-        for path, place in set_aside.items():
-            if _standing(self._root, path) is None:
-                _move(self._root, place, path)
-            else:
-                left.append(place)
-        return left
+    def _staged_whole(self, head: str, commit: str) -> bool:
+        """Whether the index holds all that ``commit`` changes: git writes it whole, then HEAD."""
+        listing = ["-r", "-z", "--name-only"]
+        changed = _nul_split(self._must(["diff-tree", *listing, head, commit]))
+        unlike = _nul_split(self._must(["diff-index", "--cached", *listing, commit]))
+        return set(changed).isdisjoint(unlike)
 
-    def _unstage(self, writes: Sequence[_Write]) -> set[str]:
-        """Return the index entries the merge wrote to HEAD's; the paths that then have those."""
-        printed = _nul_split(self._must(["ls-files", "-z", "--stage"]))
-        entries = {}
-        for line in printed:
-            entry, _, path = line.partition("\t")
-            entries[path] = entry.removesuffix(" 0")
-        merged = {
-            write.path: write.before or _NO_ENTRY
-            for write in writes
-            if entries.get(write.path) == write.after
-        }
-        if merged:
-            self._must(["update-index", "-z", "--index-info"], stdin=_index_info(merged))
-        return {
-            write.path
-            for write in writes
-            if write.path in merged or entries.get(write.path) == write.before
-        }
+    def _said_whose(self, plan: _Plan) -> bool:
+        """Record what is being merged, if the conflict in the index is this merge's.
 
-    def _on_disk_as(self, entries: Mapping[str, str | None]) -> set[str]:
-        """The paths whose file on disk is what ``entries`` says, as git would store it."""
-        expected = {path: entry for path, entry in entries.items() if entry is not None}
+        Git writes the index, then that, and names the tree it left in between.
+        """
+        left = self._git(["rev-parse", "--quiet", "--verify", "AUTO_MERGE"]).out.strip()
+        if left != plan.tree:
+            return False
+        path = self._must(["rev-parse", "--git-path", "MERGE_HEAD"]).strip()
+        (self._root / path).write_text(f"{plan.theirs}\n")
+        return True
+
+    def _holds(self, tip: str, commit: str) -> bool:
+        done = self._git(["merge-base", "--is-ancestor", commit, tip])
+        if done.code not in {0, 1}:
+            raise GitError("merge-base", done.said)
+        return done.code == 0
+
+    def _put_right(self, plan: _Plan) -> str:
+        """Undo what a merge that did not go through wrote, and say what is left of it."""
+        if plan.tree is None:
+            return "\nthis git is too old to say what it wrote, so nothing was put back"
+        try:
+            left = _naming("left as they are", self._undo(plan, plan.tree))
+        except (GitError, OSError) as e:
+            left = f"\nwhat it wrote could not all be put back: {e}"
+        for place, path in plan.aside.items():
+            if os.path.lexists(self._root / place) and not _names(self._root, [path]):
+                with contextlib.suppress(GitError):
+                    _move(self._root, place, path)
+        still = [place for place in plan.aside if os.path.lexists(self._root / place)]
+        return left + _naming("still set aside", still)
+
+    def _undo(self, plan: _Plan, tree: str) -> list[str]:
+        """Put HEAD's files back where the merge's are, and return those that are neither's.
+
+        A path is the merge's while it holds what the merge writes there, or
+        nothing: no file, or an empty one, as git leaves one it was stopped
+        over. What is staged stays. It is someone's, or else the whole merge,
+        and only HEAD could not be moved: the next merge moves it.
+        """
+        before, after = self._differing("HEAD", tree)
+        names = _names(self._root, before | after)
+        empty = {path for path in after if _is_empty(self._root / path)}
+        merged, ours = self._on_disk_as(after) | empty, self._on_disk_as(before)
+        someones = plan.kept | self._staged().keys()
+        for path in merged - someones:
+            _remove(self._root, path)
+        had = before.keys() - someones - plan.gone
+        self._restore(sorted(had - _names(self._root, had).keys()))
+        known = {names[path] for path in names.keys() & (merged | ours | plan.kept)}
+        return sorted(
+            name for name in {*names.values()} - known if not _is_directory(self._root / name)
+        )
+
+    def _restore(self, missing: Sequence[str]) -> None:
+        """Write out what the index holds at ``missing``, each although another fails."""
+        if not missing:
+            return
+        done = self._git(["checkout-index", "-z", "--stdin"], stdin=_nul_joined(missing))
+        if done.code != 0:
+            for path in missing:
+                self._git(["checkout-index", "--quiet", "--", path])
+            still = [path for path in missing if not os.path.lexists(self._root / path)]
+            raise GitError("checkout-index", done.said + _naming("still missing", still))
+
+    def _on_disk_as(self, expected: Mapping[str, str]) -> set[str]:
+        """The paths whose file on disk is what its entry says, as git would store it."""
         if not expected:
             return set()
         with tempfile.TemporaryDirectory() as scratch:
             # An index of these alone, so git compares them, through the
             # filters each path has.
             env = {"GIT_INDEX_FILE": f"{scratch}/index"}
-            self._must(["update-index", "-z", "--index-info"], stdin=_index_info(expected), env=env)
+            entries = _nul_joined(f"{entry}\t{path}" for path, entry in expected.items())
+            self._must(["update-index", "-z", "--index-info"], stdin=entries, env=env)
             self._git(["update-index", "-q", "--refresh"], env=env)
             differing = self._must(["diff-files", "-z", "--name-only"], env=env)
         return expected.keys() - _nul_split(differing)
@@ -883,27 +916,29 @@ def _run(
     ):
         given.write(os.fsencode(stdin or ""))
         given.seek(0)
+        child = None
         try:
-            # A session of its own leaves git, and any ssh it starts, no
-            # terminal to ask at, and lets a call out of time be stopped with
-            # its children.
-            child = subprocess.Popen(  # noqa: S603 — engine-built args, no shell
-                ["git", "-C", str(root), *_CONFIG, *args],  # noqa: S607 — git resolves via PATH like every dev tool
-                stdin=given,
-                stdout=out,
-                stderr=err,
-                env=env,
-                start_new_session=True,
-            )
-        except OSError as e:
-            raise GitError(args[0], str(e)) from e
-        try:
+            # Stopped as it starts git, this would not know which git to stop.
+            with _uninterrupted():
+                # A session of its own leaves git, and any ssh it starts, no
+                # terminal to ask at, and lets a call out of time be stopped
+                # with its children.
+                child = subprocess.Popen(  # noqa: S603 — engine-built args, no shell
+                    ["git", "-C", str(root), *_CONFIG, *args],  # noqa: S607 — git resolves via PATH like every dev tool
+                    stdin=given,
+                    stdout=out,
+                    stderr=err,
+                    env=env,
+                    start_new_session=True,
+                )
             code = child.wait(limit)
-        except subprocess.TimeoutExpired as e:
-            _stop(child)
-            raise _OutOfTimeError(args[0], f"did not finish within {limit} seconds") from e
-        except BaseException:
-            _stop(child)
+        except BaseException as e:
+            if child:
+                _stop(child)
+            elif isinstance(e, OSError):
+                raise GitError(args[0], str(e)) from e
+            if isinstance(e, subprocess.TimeoutExpired):
+                raise _OutOfTimeError(args[0], f"did not finish within {limit} seconds") from e
             raise
         out.seek(0)
         err.seek(0)
@@ -938,17 +973,49 @@ _UNATTENDED = {
 }
 
 
+@contextlib.contextmanager
+def _uninterrupted() -> Iterator[None]:
+    """Hold back every signal that would raise here until the block is done."""
+    arrived: list[int] = []
+    # Python runs a signal's handler in the main thread alone.
+    here = threading.current_thread() is threading.main_thread()
+    handlers = {sig: signal.getsignal(sig) for sig in signal.valid_signals() if here}
+    held = {sig: handler for sig, handler in handlers.items() if callable(handler)}
+    try:
+        for sig in held:
+            signal.signal(sig, lambda number, _: arrived.append(number))
+        yield
+    finally:
+        for sig, handler in held.items():
+            signal.signal(sig, handler)
+        for sig in arrived:
+            signal.raise_signal(sig)
+
+
 def _stop(child: subprocess.Popen[bytes]) -> None:
     """Stop git and everything it started, which may outlive it."""
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(child.pid, signal.SIGTERM)
-        for _ in range(round(_STOP_GRACE / _STOP_POLL)):
-            child.poll()
-            # Raises once nothing of the group is left.
-            os.killpg(child.pid, 0)
-            time.sleep(_STOP_POLL)
-        os.killpg(child.pid, signal.SIGKILL)
-    child.wait()
+    with _uninterrupted():
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(child.pid, signal.SIGTERM)
+            for _ in range(round(_STOP_GRACE / _STOP_POLL)):
+                _reap(child, os.WNOHANG)
+                # Raises once nothing of the group is left.
+                os.killpg(child.pid, 0)
+                time.sleep(_STOP_POLL)
+            os.killpg(child.pid, signal.SIGKILL)
+        _reap(child)
+
+
+def _reap(child: subprocess.Popen[bytes], how: int = 0) -> None:
+    """Collect ``child`` once it has ended.
+
+    Not by asking it, which can wait for ever: whatever stopped us as we
+    waited for it may have left the lock it holds to do so taken.
+    """
+    with contextlib.suppress(ChildProcessError):
+        pid, status = os.waitpid(child.pid, how)
+        if pid:
+            child.returncode = os.waitstatus_to_exitcode(status)
 
 
 _UNTRACKED = "??"
@@ -980,20 +1047,41 @@ def _is_directory(path: Path) -> bool:
     return path.is_dir() and not path.is_symlink()
 
 
-def _is_file(path: Path) -> bool:
-    return os.path.lexists(path) and not _is_directory(path)
+def _is_empty(path: Path) -> bool:
+    return path.is_file() and not path.is_symlink() and not path.stat().st_size
 
 
 def _naming(what: str, paths: Collection[str]) -> str:
     return f"\n{what}: {', '.join(paths)}" if paths else ""
 
 
-def _standing(root: Path, path: str) -> str | None:
-    """What is on disk at ``path``, or the file standing where it needs a directory."""
-    for part in (*reversed(PurePosixPath(path).parents[:-1]), PurePosixPath(path)):
-        if _is_file(root / part):
-            return str(part)
-    return path if os.path.lexists(root / path) else None
+def _names(root: Path, paths: Iterable[str]) -> dict[str, str]:
+    """What stands on disk at each of ``paths`` where anything does, by its name there.
+
+    A disk may find ``export.gz`` for ``Export.gz``, and a file may stand where
+    a path needs a directory.
+    """
+    listed = cache(lambda place: {entry.name: entry.inode() for entry in os.scandir(place)})
+
+    def standing(path: str) -> Path | None:
+        place = root
+        for part in PurePosixPath(path).parts:
+            if not os.path.lexists(place / part):
+                return None
+            if part in listed(place):
+                place /= part
+            else:
+                inode = (place / part).lstat().st_ino
+                place /= next((name for name, i in listed(place).items() if i == inode), part)
+            if not _is_directory(place):
+                break
+        return place
+
+    try:
+        found = {path: standing(path) for path in paths}
+    except OSError as e:
+        raise GitError("merge", str(e)) from e
+    return {path: str(place.relative_to(root)) for path, place in found.items() if place}
 
 
 def _move(root: Path, path: str, to: str) -> None:
@@ -1029,10 +1117,6 @@ def _identities(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
             of = f"GIT_{who.upper()}"
             env |= {f"{of}_NAME": name, f"{of}_EMAIL": email, f"{of}_DATE": f"@{date}"}
     return env
-
-
-def _index_info(entries: Mapping[str, str]) -> str:
-    return _nul_joined(f"{entry}\t{path}" for path, entry in entries.items())
 
 
 def _literal(path: str) -> str:
