@@ -260,6 +260,15 @@ class TestEnrichReport:
         with pytest.raises(PayloadError, match="exclusive"):
             render("status", {"counts": {}, "parked": parked})
 
+    @pytest.mark.parametrize(
+        ("attempts", "title"),
+        [(4, "Waiting on the engine — 1 entry"), (5, "Needs you — 1 entry only you can move")],
+    )
+    def test_a_blocked_entry_is_the_owners_once_its_last_try_is_spent(self, attempts, title):
+        row = {"item": "i", "url": "u", "status": "blocked", "reason": "r"}
+        parked = [{**row, "attempts": attempts, "attempt_cap": 5}]
+        assert title in render("status", {"counts": {"blocked": 1}, "parked": parked})
+
     def test_attempt_cap_without_attempts_is_loud(self):
         parked = [{"item": "a", "url": "u", "status": "blocked", "reason": "r", "attempt_cap": 5}]
         with pytest.raises(PayloadError, match="attempt_cap"):
@@ -1701,7 +1710,10 @@ RUN_PAYLOAD = {
         },
     ],
     "did": ["pushed 2 commits"],
-    "waiting": 1,
+    "waiting": [
+        {"on": "the engine's own retries", "count": 1},
+        {"on": "a newer engine release", "count": 2},
+    ],
     "switch": {"result": "reloaded"},
     "lens": "`lens.md` still holds the seed's placeholder lines",
     "connect": [{"client": "code", "gap": "unlisted"}],
@@ -1741,7 +1753,7 @@ class TestRunReport:
             "- pushed 2 commits\n"
             "- **Shared server** — the shared dex server's launchd job was not loaded, so sync "
             "loaded it again.\n"
-            "- 1 source waits on the engine's own retries\n"
+            "- 1 source waits on the engine's own retries, 2 on a newer engine release\n"
             "\n"
             "### For the owner\n"
             "\n"
@@ -1765,14 +1777,18 @@ class TestRunReport:
     @pytest.mark.parametrize(
         ("waiting", "line"),
         [
-            (0, "Nothing left to do.\n"),
-            (1, "Nothing left to do; 1 source waits on the engine's own retries.\n"),
-            (3, "Nothing left to do; 3 sources wait on the engine's own retries.\n"),
+            ({}, "Nothing left to do.\n"),
+            ({"a release": 1}, "Nothing left to do; 1 source waits on a release.\n"),
+            (
+                {"a release": 3, "their turn": 1},
+                "Nothing left to do; 3 sources wait on a release, 1 on their turn.\n",
+            ),
         ],
     )
     def test_nothing_to_say_is_one_line(self, waiting, line):
         empty = {"jobs": [], "did": [], "reread": [], "owner": [], "wrong": [], "connect": []}
-        assert render("run-report", {**empty, "waiting": waiting}) == line
+        rows = [{"on": on, "count": count} for on, count in waiting.items()]
+        assert render("run-report", {**empty, "waiting": rows}) == line
 
     def test_a_pass_that_only_did_things_says_nothing_is_left(self):
         out = render("run-report", {"did": ["pushed 1 commit"]})
@@ -1782,7 +1798,10 @@ class TestRunReport:
     def test_a_failed_pass_with_no_job_says_what_the_next_one_does(self):
         out = render("run-report", {"failed": True, "wrong": ["no network"]})
         assert out.startswith("## Run — failed\n")
-        assert "**Next** — what the pass did is committed" in out
+        assert "**Next** — no job is left. What the pass did is committed" in out
+        # What failed may well fail the next one too.
+        assert "tries the rest again" not in out
+        assert "until what went wrong has passed or been put right" in out
 
     @pytest.mark.parametrize(
         ("kind", "jobs"),
@@ -1834,6 +1853,7 @@ class TestRunReport:
             ({"jobs": [{"kind": "read", "rows": []}]}, "at least one source"),
             ({"jobs": [{"kind": "check", "rows": [{"name": "x"}], "report": " "}]}, "report"),
             ({"failed": False}, "failed can only be true"),
+            ({"waiting": [{"on": "a release"}]}, "missing"),
             ({"extra": 1}, "unknown key"),
         ],
     )

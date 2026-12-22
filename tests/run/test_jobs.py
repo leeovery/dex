@@ -114,7 +114,13 @@ class TestWriteUps:
 class TestLeftovers:
     def job(self, instance, state=PathState.MODIFIED):
         change = Change(path="lens.md", state=state, changed_at=NOW)
-        return jobs.leftovers(instance, {"lens.md": change}, pending=[], handover=None, now=NOW)
+        return self.given(instance, change)
+
+    @staticmethod
+    def given(instance, change, *, hidden=()):
+        return jobs.leftovers(
+            instance, {change.path: change}, hidden=hidden, pending=[], handover=None, now=NOW
+        )
 
     def test_they_are_the_same_job_until_a_file_changes(self, instance):
         (instance.root / "lens.md").write_text("Sales.\n")
@@ -126,8 +132,15 @@ class TestLeftovers:
 
     def test_a_deleted_file_has_no_time_to_give(self, instance):
         change = Change(path="lens.md", state=PathState.DELETED, changed_at=None)
-        job = jobs.leftovers(instance, {"lens.md": change}, pending=[], handover=None, now=NOW)
+        job = self.given(instance, change)
         assert job.rows == ({"name": "lens.md", "tags": ["`deleted`", "no longer on disk"]},)
+
+    def test_one_git_hides_says_how_it_is_committed(self, instance):
+        change = Change(path="media/ab12cd/a.zip", state=PathState.UNTRACKED, changed_at=None)
+        [row] = self.given(instance, change, hidden={change.path}).rows
+        assert row.get("details") == [
+            "git ignores it on this machine, so committing it needs `git add -f`"
+        ]
 
 
 class TestHealthCheck:

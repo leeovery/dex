@@ -1,4 +1,4 @@
-"""Tests for run/health.py: the ops log's lint lines, and an unreadable one among them."""
+"""Tests for run/health.py: the ops log's lint lines, and when a check is due or waits."""
 
 import datetime
 
@@ -10,32 +10,85 @@ TODAY = datetime.date(2026, 12, 22)
 
 
 @pytest.mark.parametrize(
-    ("log", "day"),
+    ("log", "days"),
     [
-        ("# Ops log\n", None),
+        ("# Ops log\n", ()),
         (
             "## [2026-12-02] lint | one\n## [2026-12-15] lint | two\n## [2026-12-09] lint | x\n",
-            datetime.date(2026, 12, 15),
+            (
+                datetime.date(2026, 12, 2),
+                datetime.date(2026, 12, 15),
+                datetime.date(2026, 12, 9),
+            ),
         ),
-        ("## [2026-12-15] ingest | lint | x\n", None),
-        ("said ## [2026-12-15] lint | x\n", None),
-        ("## [2026-02-30] lint | x\n## [2026-02-03] lint | y\n", datetime.date(2026, 2, 3)),
-        ("## [2026-12-22] lint | x\n", datetime.date(2026, 12, 22)),
         (
-            "## [2027-12-15] lint | x\n## [2026-12-15] lint | y\n",
-            datetime.date(2026, 12, 15),
+            "## [2026-12-15] lint | x\n## [2026-12-15] lint | y\n",
+            (datetime.date(2026, 12, 15),) * 2,
         ),
+        ("## [2026-12-15] ingest | lint | x\n", ()),
+        ("said ## [2026-12-15] lint | x\n", ()),
+        ("## [2026-02-30] lint | x\n## [2026-02-03] lint | y\n", (datetime.date(2026, 2, 3),)),
+        ("## [2026-12-22] lint | x\n", (datetime.date(2026, 12, 22),)),
+        ("## [2027-12-15] lint | x\n## [2026-12-15] lint | y\n", (datetime.date(2026, 12, 15),)),
     ],
-    ids=["none", "newest", "another op", "not a heading", "no such day", "today", "not yet"],
+    ids=[
+        "none",
+        "each",
+        "two in a day",
+        "another op",
+        "not a heading",
+        "no such day",
+        "today",
+        "not yet",
+    ],
 )
-def test_the_last_judged_check_is_the_newest_lint_line(instance, log, day):
+def test_each_lint_line_is_a_check_a_session_judged(instance, log, days):
     instance.wiki_dir.mkdir()
     (instance.wiki_dir / "log.md").write_text(log)
-    assert health.last_judged(instance, today=TODAY) == day
+    assert health.lint_days(instance, today=TODAY) == days
 
 
 def test_no_log_is_no_check(instance):
-    assert health.last_judged(instance, today=TODAY) is None
+    assert health.lint_days(instance, today=TODAY) == ()
+
+
+@pytest.mark.parametrize(
+    ("mechanical", "judged", "due"),
+    [
+        (datetime.date(2026, 12, 23), None, True),
+        (None, datetime.date(2027, 12, 1), True),
+        (datetime.date(2027, 12, 1), datetime.date(2026, 12, 15), True),
+        (datetime.date(2027, 12, 1), datetime.date(2026, 12, 16), False),
+        (datetime.date(2026, 12, 22), None, False),
+    ],
+)
+def test_a_check_dated_after_today_is_none(mechanical, judged, due):
+    assert health.due(mechanical, judged, today=TODAY) == due
+
+
+@pytest.mark.parametrize(
+    ("item", "digested", "taxonomy", "waits"),
+    [
+        (True, False, False, True),
+        (True, True, False, False),
+        (True, False, True, False),
+        (False, False, False, False),
+    ],
+    ids=["none written up", "one written up", "a taxonomy", "no item"],
+)
+def test_it_waits_for_a_first_write_up_while_there_is_no_taxonomy(
+    instance, item, digested, taxonomy, waits
+):
+    name = "2026-12-20-renewals-ab12cd.md"
+    if item:
+        (instance.corpus_dir / "2026").mkdir()
+        (instance.corpus_dir / "2026" / name).write_text("x")
+    if digested:
+        instance.digests_dir.mkdir()
+        (instance.digests_dir / name).write_text("- Slips.\n")
+    if taxonomy:
+        instance.taxonomy_path.write_text("{}")
+    assert health.waits_for_a_first_item(instance) == waits
 
 
 def test_an_instance_never_checked_is_due_and_any_item_is_new(instance):

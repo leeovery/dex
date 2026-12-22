@@ -118,11 +118,12 @@ def utc_minute(instant: datetime) -> str:
 # ---------------------------------------------------------------------------
 
 
-def astray(
+def astray(  # noqa: PLR0913 — everything a session needs to tell whose the files are
     instance: Instance,
     wrong: Sequence[str],
     changes: Mapping[str, Change],
     *,
+    hidden: Collection[str],
     handover: Handover | None,
     now: datetime,
 ) -> Job:
@@ -132,7 +133,7 @@ def astray(
         kind=JobKind.BRANCH,
         subject="the checkout",
         fingerprint=_fingerprint(*wrong, *_content(instance, changes)),
-        rows=(checkout, *(_leftover(change) for change in changes.values())),
+        rows=(checkout, *_uncommitted(changes, hidden)),
         notes=(
             "nothing was synced, fetched, committed or pushed",
             *(_whose(handover, now) if changes else ()),
@@ -156,10 +157,11 @@ def _content(instance: Instance, changes: Mapping[str, Change]) -> list[str]:
     return [f"{path} {changes[path].state} {mark}" for path, mark in content.items()]
 
 
-def leftovers(
+def leftovers(  # noqa: PLR0913 — everything a session needs to tell whose the files are
     instance: Instance,
     changes: Mapping[str, Change],
     *,
+    hidden: Collection[str],
     pending: Sequence[Directive],
     handover: Handover | None,
     now: datetime,
@@ -170,15 +172,22 @@ def leftovers(
         kind=JobKind.LEFTOVERS,
         subject="uncommitted files",
         fingerprint=_fingerprint(*_content(instance, changes)),
-        rows=tuple(_leftover(change) for change in changes.values()),
+        rows=_uncommitted(changes, hidden),
         notes=(*_whose(handover, now), *halfway),
     )
 
 
-def _leftover(change: Change) -> JobRow:
-    when = change.changed_at
-    changed = "no longer on disk" if when is None else f"changed {utc_minute(when)}"
-    return {"name": change.path, "tags": [kernel.code(change.state), changed]}
+_HIDDEN = "git ignores it on this machine, so committing it needs `git add -f`"
+
+
+def _uncommitted(changes: Mapping[str, Change], hidden: Collection[str]) -> tuple[JobRow, ...]:
+    rows: list[JobRow] = []
+    for path, change in changes.items():
+        when = change.changed_at
+        changed = "no longer on disk" if when is None else f"changed {utc_minute(when)}"
+        row: JobRow = {"name": path, "tags": [kernel.code(change.state), changed]}
+        rows.append({**row, "details": [_HIDDEN]} if path in hidden else row)
+    return tuple(rows)
 
 
 def anomaly(said: str) -> Job:
@@ -204,7 +213,7 @@ _FAULTS_SHOWN = 5
 
 
 def unreadable_state(found: Unreadable) -> Job:
-    """A state file that will not read, with the lines at fault."""
+    """A file a run is built on that will not read, with the lines at fault."""
     shown = [one_line(fault) for fault in found.faults[:_FAULTS_SHOWN]]
     more = len(found.faults) - len(shown)
     return Job(

@@ -17,9 +17,11 @@ from dex_engine import atomic
 
 __all__ = [
     "MEMORY_FILE",
+    "HandedCheck",
     "Handover",
     "Job",
     "Memory",
+    "MissingFile",
     "Recalled",
     "Tries",
     "Unread",
@@ -58,6 +60,22 @@ class Tries:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class HandedCheck:
+    """A health check given to a session: the day, and the ``lint`` lines logged for it by then."""
+
+    day: date
+    lines: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MissingFile:
+    """A capture whose staged file was found nowhere, and the first day it was."""
+
+    capture: str
+    since: date
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class Memory:
     """Everything a run remembers.
 
@@ -66,8 +84,9 @@ class Memory:
     what migrations reported that nobody has closed, and
     ``last_mechanical_check`` the day of the last health check that needed
     no Claude. ``check_asked`` says someone asked for a check, and
-    ``check_handed`` is the day one was given to a session; both stand until
-    it is answered. ``begun`` is the day this memory started from nothing.
+    ``check_handed`` is the one a session was given; both stand until it is
+    answered. ``missing`` are the staged files nobody could find, and
+    ``begun`` is the day this memory started from nothing.
     """
 
     handover: Handover | None = None
@@ -76,7 +95,8 @@ class Memory:
     anomalies: tuple[str, ...] = ()
     last_mechanical_check: date | None = None
     check_asked: bool = False
-    check_handed: date | None = None
+    check_handed: HandedCheck | None = None
+    missing: tuple[MissingFile, ...] = ()
     begun: date | None = None
 
 
@@ -124,7 +144,10 @@ def write(cache_dir: Path, memory: Memory) -> None:
         "anomalies": list(memory.anomalies),
         "last_mechanical_check": _day_field(memory.last_mechanical_check),
         "check_asked": memory.check_asked,
-        "check_handed": _day_field(memory.check_handed),
+        "check_handed": _handed_fields(memory.check_handed),
+        "missing": [
+            {"capture": one.capture, "since": one.since.isoformat()} for one in memory.missing
+        ],
         "begun": _day_field(memory.begun),
     }
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -133,6 +156,10 @@ def write(cache_dir: Path, memory: Memory) -> None:
 
 def _day_field(day: date | None) -> str | None:
     return None if day is None else day.isoformat()
+
+
+def _handed_fields(handed: HandedCheck | None) -> dict[str, object] | None:
+    return None if handed is None else {"day": handed.day.isoformat(), "lines": handed.lines}
 
 
 def _handover_fields(handover: Handover) -> dict[str, object]:
@@ -152,13 +179,28 @@ def _memory(fields: dict[str, object]) -> Memory:
         anomalies=tuple(_text(raw) for raw in _array(fields["anomalies"])),
         last_mechanical_check=_day(fields["last_mechanical_check"]),
         check_asked=_flag(fields["check_asked"]),
-        check_handed=_day(fields["check_handed"]),
+        check_handed=_handed(fields["check_handed"]),
+        missing=tuple(_missing(raw) for raw in _array(fields["missing"])),
         begun=_day(fields["begun"]),
     )
 
 
 def _day(raw: object) -> date | None:
     return None if raw is None else date.fromisoformat(_text(raw))
+
+
+def _handed(raw: object) -> HandedCheck | None:
+    if raw is None:
+        return None
+    fields = _object(raw)
+    return HandedCheck(day=date.fromisoformat(_text(fields["day"])), lines=_number(fields["lines"]))
+
+
+def _missing(raw: object) -> MissingFile:
+    fields = _object(raw)
+    return MissingFile(
+        capture=_text(fields["capture"]), since=date.fromisoformat(_text(fields["since"]))
+    )
 
 
 def _handover(raw: object) -> Handover:

@@ -79,6 +79,7 @@ __all__ = [
     "ReleaseCheckError",
     "SyncResult",
     "build_parser",
+    "check_pin",
     "main",
     "read_pin",
     "read_pin_commit",
@@ -158,7 +159,12 @@ def default_channel() -> ReleaseChannel:
 # ---------------------------------------------------------------------------
 
 
-def _validate_pin(pin: str) -> None:
+def check_pin(pin: str) -> None:
+    """Refuse a pin that names no release.
+
+    Raises:
+        ValueError: ``pin`` is not a release tag.
+    """
     try:
         parse_version(pin)
     except ValueError as e:
@@ -734,7 +740,7 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
     pin = read_pin(root)
     pin_line = pin_fields(root)
     if pin is not None:
-        _validate_pin(pin)
+        check_pin(pin)
     tags = _check_releases(channel, notes)
     if tags is not None and _settle_pin(
         root,

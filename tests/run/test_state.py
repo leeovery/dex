@@ -19,12 +19,16 @@ def test_every_line_at_fault_is_named_and_a_blank_one_is_not(instance):
 def test_each_file_that_will_not_read_is_found(instance):
     for name in ("migrations.jsonl", "directives.jsonl", "enrichment-ledger.jsonl"):
         (instance.state_dir / name).write_text("{torn\n")
+    (instance.root / ".dex-engine-pin").write_text("half a l")
+    instance.config_path.write_text('{"media_fetch": "leed"}')
     instance.taxonomy_path.write_text("[]")
     instance.entity_members_path.write_text('{"acme": ["one"]}')
     assert [found.path for found in unreadable(instance)] == [
         "state/migrations.jsonl",
         "state/directives.jsonl",
         "state/enrichment-ledger.jsonl",
+        ".dex-engine-pin",
+        "state/config.json",
         "state/taxonomy.json",
     ]
 
@@ -34,3 +38,17 @@ def test_a_whole_file_that_is_not_json_is_one_fault(instance, written):
     instance.taxonomy_path.write_bytes(written)
     [found] = unreadable(instance)
     assert found == Unreadable(path="state/taxonomy.json", faults=(found.faults[0],))
+
+
+@pytest.mark.parametrize(
+    ("written", "fault"),
+    [
+        ('{"media_fetch": "none"', "invalid JSON: Expecting ',' delimiter: line 1 column 23"),
+        ('{"media": "none"}', "unknown"),
+    ],
+)
+def test_a_configs_fault_is_as_the_config_gives_it(instance, written, fault):
+    instance.config_path.write_text(written)
+    [found] = unreadable(instance)
+    [said] = found.faults
+    assert said.startswith(fault)

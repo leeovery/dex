@@ -1419,7 +1419,8 @@ def _render_run_report(payload: Mapping[str, object]) -> str:
                        "details": [str]}],  # optional
              "report": str}],         #   optional: a rendered report, verbatim
           "did": [str],               # optional: what the pass did, a line each
-          "waiting": int,             # optional: sources the engine retries itself
+          "waiting": [{"on": str,     # optional: what sources wait on, nobody having
+                       "count": int}],   #   to act, and how many do
           "switch": {...},            # optional: as sync-report carries it
           "lens": str,                # optional: as sync-report carries it
           "connect": [{...}],         # optional: as sync-report carries it
@@ -1454,7 +1455,7 @@ def _render_run_report(payload: Mapping[str, object]) -> str:
     )
     if "busy" in payload:
         return kernel.document([_run_busy(surface, payload)])
-    waiting = _run_waiting(_int_at(surface, payload, "waiting", default=0))
+    waiting = _run_waiting(surface, payload)
     if not any(said for key, said in payload.items() if key != "waiting"):
         return kernel.document([f"{'; '.join(filter(None, (_RUN_QUIET, waiting)))}."])
     failed = _marker_at(surface, payload, "failed", "")
@@ -1501,11 +1502,20 @@ def _run_busy(surface: str, payload: Mapping[str, object]) -> str:
     return f"{line}, so this one did nothing."
 
 
-def _run_waiting(waiting: int) -> str:
-    if not waiting:
-        return ""
-    sources = kernel.plural(waiting, "source")
-    return f"{sources} {_agree(waiting, 'waits', 'wait')} on the engine's own retries"
+def _run_waiting(surface: str, payload: Mapping[str, object]) -> str:
+    """What sources wait on, as one clause: ``2 sources wait on the queue, 1 on a provider``."""
+    rows = _obj_list_at(surface, payload, "waiting", required=False)
+    said = []
+    for i, row in enumerate(rows):
+        where = f"waiting[{i}]."
+        _check_keys(
+            surface, row, required=frozenset({"on", "count"}), optional=frozenset(), where=where
+        )
+        count = _int_at(surface, row, "count", default=0)
+        on = f"on {_str_at(surface, row, 'on', where)}"
+        waits = f"{kernel.plural(count, 'source')} {_agree(count, 'waits', 'wait')}"
+        said.append(f"{count} {on}" if said else f"{waits} {on}")
+    return ", ".join(said)
 
 
 def _run_head(count: int, *, failed: bool) -> str:
@@ -1520,8 +1530,9 @@ def _run_next(count: int, *, failed: bool) -> str:
         return f"{kernel.bold('Next')} — do the jobs above, then run `bin/dex run --done`."
     if failed:
         return (
-            f"{kernel.bold('Next')} — what the pass did is committed, unless said above, and "
-            "the next run tries the rest again."
+            f"{kernel.bold('Next')} — no job is left. What the pass did is committed, unless "
+            "said above, and a later run gets no further until what went wrong has passed or "
+            "been put right."
         )
     return f"{_RUN_QUIET}."
 

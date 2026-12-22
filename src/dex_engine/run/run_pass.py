@@ -31,15 +31,15 @@ from dex_engine.origin import github_repo, origin_url
 from dex_engine.pin import PIN_FILE, read_pin
 from dex_engine.pipeline import issues, ledger
 from dex_engine.pipeline.capture import create_item, item_path, parse_capture
-from dex_engine.pipeline.ownership import unit_owners
-from dex_engine.pipeline.results import RunResult, StatusResult, needs_you
-from dex_engine.pipeline.run import RunContext, items_owing_work, run_result, status_result
+from dex_engine.pipeline.results import RunResult
+from dex_engine.pipeline.run import RunContext, run_result
 from dex_engine.pipeline.types import Config, Instance, Need
 from dex_engine.render import kernel, surfaces
 from dex_engine.run import health, jobs, memory, state, tree
 from dex_engine.run.branch import astray
 from dex_engine.run.git import Change, Git, GitError, MergeOutcome, PathState, PushOutcome
 from dex_engine.run.jobs import Job, JobKind, one_line
+from dex_engine.run.listing import Left, what_is_left
 from dex_engine.run.lock import LockHeldError, PassLock
 from dex_engine.sync import SyncResult, switch_row
 
@@ -111,7 +111,7 @@ class _Pass:
     inbox: InboxResult = field(default_factory=InboxResult)
     taken: dict[str, str] = field(default_factory=dict)
     enriched: RunResult | None = None
-    standing: StatusResult | None = None
+    left: Left = field(default_factory=Left)
     health: str | None = None
     held: set[str] = field(default_factory=set)
     set_aside: list[str] = field(default_factory=list)
@@ -210,11 +210,13 @@ def _look_at_the_checkout(p: _Pass) -> tuple[Job, ...]:
     wrong = astray(git, p.instance.root)
     if not wrong:
         return ()
+    found = tree.uncommitted(git)
     return (
         jobs.astray(
             p.instance,
             wrong,
-            tree.uncommitted(git),
+            found,
+            hidden=tree.hidden(git, found),
             handover=p.remembered.handover,
             now=p.seams.now(),
         ),
@@ -293,6 +295,7 @@ def _stop_at_leftovers(p: _Pass) -> tuple[Job, ...]:
         jobs.leftovers(
             p.instance,
             found,
+            hidden=tree.hidden(p.seams.git, found),
             pending=_pending(p),
             handover=p.remembered.handover,
             now=p.seams.now(),
@@ -422,7 +425,7 @@ def _bring_in_staged_files(p: _Pass) -> tuple[Job, ...]:
             )
         return ()
     p.inbox = reconcile(p.instance, p.seams.github)
-    p.jobs += [_lost_file(p, failure) for failure in p.inbox.failures if failure.lost]
+    p.jobs += _lost_files(p)
     if any(failure.capture is None for failure in p.inbox.failures):
         p.failed = True
     if not p.inbox.written:
@@ -431,6 +434,32 @@ def _bring_in_staged_files(p: _Pass) -> tuple[Job, ...]:
     count = kernel.plural(_brought_in(p.inbox), "staged file")
     _commit(p, f"inbox: {count} brought in", p.inbox.written)
     return _push(p)
+
+
+def _lost_files(p: _Pass) -> list[Job]:
+    """The captures whose file will never come, for a session to settle without it.
+
+    One that was found nowhere waits a day: the machine that took it in may
+    not have pushed yet, and settling a capture deletes it.
+    """
+    today = p.seams.today()
+    missing = {str(one.capture) for one in p.inbox.failures if one.missing}
+    # A day GitHub gave no answer leaves standing what an earlier one said.
+    since = {
+        one.capture: one.since
+        for one in p.remembered.missing
+        if one.since <= today and (p.instance.inbox_dir / one.capture).exists()
+    }
+    since |= dict.fromkeys(sorted(missing - since.keys()), today)
+    kept = tuple(memory.MissingFile(capture=one, since=day) for one, day in since.items())
+    if kept != p.remembered.missing:
+        _remember(p, missing=kept)
+    lost = {capture for capture in missing if since[capture] < today}
+    return [
+        _lost_file(p, failure)
+        for failure in p.inbox.failures
+        if failure.lost or failure.capture in lost
+    ]
 
 
 def _lost_file(p: _Pass, failure: InboxFailure) -> Job:
@@ -554,18 +583,24 @@ def _check_health(p: _Pass) -> tuple[Job, ...]:
     """Run the health check when it is due, once no item waits, and list it if it needs a session.
 
     One a session was given stays owed, and runs again at every pass, until
-    a session logs it or it comes back needing none.
+    a session logs it or it comes back needing none. It waits on the jobs
+    still listed by now, so one taken off the list before this step, because
+    nobody can finish it, holds no check up.
     """
     today = p.seams.today()
-    judged = health.last_judged(p.instance, today=today)
-    handed = p.remembered.check_handed
-    if handed is not None and judged is not None and judged >= handed:
-        _remember(p, check_asked=False, check_handed=None)
+    logged = health.lint_days(p.instance, today=today)
+    judged = max(logged, default=None)
+    _settle_the_check_handed_out(p, logged, today)
     owed = p.remembered.check_asked or p.remembered.check_handed is not None
     if not owed and not health.due(p.remembered.last_mechanical_check, judged, today=today):
         return ()
     if any(job.kind in _BEFORE_A_CHECK for job in p.jobs):
         p.health = "the health check is due, and waits until no capture or item does"
+        return ()
+    if health.waits_for_a_first_item(p.instance):
+        # Said only to someone who asked: it is true at every pass until then.
+        if p.remembered.check_asked:
+            p.health = "the health check asked for waits until a first item is written up"
         return ()
     _begin(p, "Checking the instance's health")
     outcome = _tidied(p)
@@ -579,11 +614,31 @@ def _check_health(p: _Pass) -> tuple[Job, ...]:
     return ()
 
 
+def _settle_the_check_handed_out(
+    p: _Pass, logged: Sequence[datetime.date], today: datetime.date
+) -> None:
+    """Take a check a session was given for answered once one is logged that was not before."""
+    handed = p.remembered.check_handed
+    if handed is None:
+        return
+    if handed.day > today:
+        # Dated by a clock set wrong, which no line logged now would answer.
+        _remember(p, check_handed=None)
+    elif _logged_since(logged, handed.day) > handed.lines:
+        _remember(p, check_asked=False, check_handed=None)
+
+
+def _logged_since(logged: Sequence[datetime.date], day: datetime.date) -> int:
+    return sum(one >= day for one in logged)
+
+
 def _remember_the_check_handed_out(p: _Pass) -> None:
     """Keep the day a check was first given to a session: a list that goes out, never one lost."""
     given = any(job.kind is JobKind.CHECK for job in p.jobs)
     if given and p.remembered.check_handed is None:
-        _remember(p, check_handed=p.seams.today())
+        today = p.seams.today()
+        lines = _logged_since(health.lint_days(p.instance, today=today), today)
+        _remember(p, check_handed=memory.HandedCheck(day=today, lines=lines))
 
 
 def _tidied(p: _Pass) -> LintOutcome:
@@ -624,20 +679,9 @@ def _why_judge(p: _Pass, outcome: LintOutcome, judged: datetime.date | None) -> 
 def _list_jobs(p: _Pass) -> tuple[Job, ...]:
     """Read off the instance everything it owes a session, this pass's work included."""
     _begin(p, "Listing what is left")
-    context = _context(p)
-    entries = ledger.load(p.instance.ledger_path)
-    owners = unit_owners(p.instance.root, entries, context.drivers)
-    p.standing = status_result(context)
-    p.jobs += jobs.write_ups(
-        p.instance,
-        named=() if p.enriched is None else p.enriched.items,
-        owing_digest=p.standing.orphans,
-        owing_units=items_owing_work(p.instance, entries, owners),
-    )
-    p.jobs += jobs.parked(p.standing.parked)
-    p.jobs += jobs.undescribed(p.standing.undescribed)
-    broken = () if p.enriched is None else p.enriched.broken
-    p.jobs += [jobs.unreadable_item(file) for file in broken]
+    if p.enriched is not None:
+        p.left = what_is_left(_context(p), p.enriched)
+    p.jobs += p.left.jobs
     return ()
 
 
@@ -774,7 +818,7 @@ def _payload(p: _Pass) -> dict[str, object]:
     payload: dict[str, object] = {
         "jobs": _sections(p.jobs),
         "did": _did(p),
-        "waiting": 0 if p.standing is None else sum(not needs_you(u) for u in p.standing.parked),
+        "waiting": [{"on": wait.on, "count": len(wait.urls)} for wait in p.left.waits],
         "owner": _for_the_owner(p),
         "wrong": _went_wrong(p),
     }
@@ -910,8 +954,8 @@ def _unlanded(p: _Pass) -> list[str]:
     held = f"{kernel.plural(count, 'commit')} {'is' if count == 1 else 'are'}"
     return [
         (
-            f"the push did not land, so {held} on this machine alone, and the next run tries "
-            f"again: {one_line(p.push_refused)}"
+            f"the push did not land, so {held} on this machine alone until one does: "
+            f"{one_line(p.push_refused)}"
         )
     ]
 

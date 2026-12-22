@@ -8,7 +8,17 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from dex_engine.run import memory
-from dex_engine.run.memory import MEMORY_FILE, Handover, Job, Memory, Recalled, Tries, Unread
+from dex_engine.run.memory import (
+    MEMORY_FILE,
+    HandedCheck,
+    Handover,
+    Job,
+    Memory,
+    MissingFile,
+    Recalled,
+    Tries,
+    Unread,
+)
 
 WRITE_UP = Job(kind="write-up", subject="2026-12-21-sales-call", fingerprint="a1b2")
 PARKED = Job(kind="parked", subject="9f3c", fingerprint="manual: paywall")
@@ -19,7 +29,8 @@ FULL = Memory(
     anomalies=("migration 20 skipped raw/export.json",),
     last_mechanical_check=date(2026, 12, 20),
     check_asked=True,
-    check_handed=date(2026, 12, 21),
+    check_handed=HandedCheck(day=date(2026, 12, 21), lines=1),
+    missing=(MissingFile(capture="20261221-050000.md", since=date(2026, 12, 21)),),
     begun=date(2026, 12, 1),
 )
 STORED = {
@@ -45,7 +56,8 @@ STORED = {
     "anomalies": ["migration 20 skipped raw/export.json"],
     "last_mechanical_check": "2026-12-20",
     "check_asked": True,
-    "check_handed": "2026-12-21",
+    "check_handed": {"day": "2026-12-21", "lines": 1},
+    "missing": [{"capture": "20261221-050000.md", "since": "2026-12-21"}],
     "begun": "2026-12-01",
 }
 
@@ -79,7 +91,8 @@ MEMORIES = st.builds(
     anomalies=st.lists(TEXT, max_size=3).map(tuple),
     last_mechanical_check=st.none() | st.dates(),
     check_asked=st.booleans(),
-    check_handed=st.none() | st.dates(),
+    check_handed=st.none() | st.builds(HandedCheck, day=st.dates(), lines=st.integers(0, 9)),
+    missing=st.lists(st.builds(MissingFile, capture=TEXT, since=st.dates()), max_size=3).map(tuple),
     begun=st.none() | st.dates(),
 )
 
@@ -126,6 +139,8 @@ def test_another_versions_file_reads_as_empty(tmp_path, fields):
         ),
         pytest.param(json.dumps(STORED | {"last_mechanical_check": "soon"}).encode(), id="no date"),
         pytest.param(json.dumps(STORED | {"check_asked": "yes"}).encode(), id="text for a flag"),
+        pytest.param(json.dumps(STORED | {"check_handed": "2026-12-21"}).encode(), id="a bare day"),
+        pytest.param(json.dumps(STORED | {"missing": [{"capture": "a.md"}]}).encode(), id="no day"),
     ],
 )
 def test_a_torn_file_reads_as_empty(tmp_path, written):

@@ -183,19 +183,40 @@ class TestMaterialize:
         assert "may be lost" in gh.out
 
     @pytest.mark.parametrize(
-        ("capture", "github", "lost"),
+        ("capture", "github", "why"),
         [
-            ({"asset": "https://evil.example/assets/1"}, {}, True),
-            ({}, {"asset_status": 404}, True),
-            ({}, {"asset_status": 500}, False),
-            ({}, {"lfs_ok": False}, False),
+            ({"asset": "https://evil.example/assets/1"}, {}, "lost"),
+            ({}, {"asset_status": 404}, "missing"),
+            ({}, {"asset_status": 404, "release_status": 404}, None),
+            ({}, {"asset_status": 404, "release_status": 500}, None),
+            ({}, {"asset_status": 500}, None),
+            ({}, {"lfs_ok": False}, None),
         ],
-        ids=["malformed", "gone", "no answer", "not an LFS pointer"],
+        ids=["malformed", "gone", "repo unseen", "release unread", "no answer", "not a pointer"],
     )
-    def test_only_a_file_that_can_never_come_is_lost(self, instance, capture, github, lost):
+    def test_a_file_is_missing_only_from_a_release_the_token_can_read(
+        self, instance, capture, github, why
+    ):
         write_capture(instance, **capture)
-        [failure] = reconcile(instance, FakeGithub(**github).seams()).failures
-        assert failure.lost == lost
+        gh = FakeGithub(**github)
+        gh.assets = []
+        [failure] = [one for one in reconcile(instance, gh.seams()).failures if one.capture]
+        assert (failure.lost, failure.missing) == (why == "lost", why == "missing")
+
+    def test_a_file_its_release_still_lists_is_not_missing(self, instance):
+        write_capture(instance)
+        gh = FakeGithub(asset_status=404)
+        gh.assets = [{"id": 123, "name": NAME}]
+        [failure] = reconcile(instance, gh.seams()).failures
+        assert not failure.missing
+
+    def test_a_nameless_pointer_to_a_file_that_is_gone_is_missing_too(self, instance):
+        capture = write_capture(instance)
+        capture.write_text(f"---\nasset: {ASSET_URL}\n---\n\nnote\n")
+        gh = FakeGithub(asset_status=404)
+        gh.assets = []
+        [failure] = reconcile(instance, gh.seams()).failures
+        assert (failure.lost, failure.missing) == (False, True)
 
     def test_gone_asset_with_local_file_updates_pointer(self, instance):
         capture = write_capture(instance)

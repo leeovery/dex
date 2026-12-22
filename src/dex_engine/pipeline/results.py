@@ -69,7 +69,8 @@ def needs_you(row: Mapping[str, object]) -> bool:
 
     ``manual`` always does: the engine has given up, where every other
     status re-enters the queue unasked — blocked once its backoff runs out,
-    waiting when a provider appears, error when a newer engine ships. A
+    waiting when a provider appears, error when a newer engine ships. So does
+    a blocked one with no try left, which no run takes up again. A
     ``resting`` row does too, whatever its status — the builder marked it
     because the engine will not touch it (a media unit deferred under
     ``media_fetch: none``), so only the owner's own change of config moves
@@ -78,7 +79,10 @@ def needs_you(row: Mapping[str, object]) -> bool:
     retry list of a report whose own cognitive section said the engine could
     not do it.
     """
-    return row["status"] == Status.MANUAL or bool(row.get("resting") or row.get("cognitive"))
+    if row["status"] == Status.MANUAL or row.get("resting") or row.get("cognitive"):
+        return True
+    attempts, cap = row.get("attempts"), row.get("attempt_cap")
+    return isinstance(attempts, int) and isinstance(cap, int) and attempts >= cap
 
 
 class OutstandingUnits(TypedDict):

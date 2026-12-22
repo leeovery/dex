@@ -140,6 +140,7 @@ __all__ = [
     "is_cognitive_park",
     "is_drainable",
     "is_media_file",
+    "is_resting",
     "items_owing_descriptions",
     "items_owing_work",
     "live_item",
@@ -223,7 +224,7 @@ def _blocked_next_try(entry: LedgerEntry, now: datetime.datetime) -> datetime.da
     return due if due > now else None
 
 
-def _resting(entry: LedgerEntry, config: Config) -> bool:
+def is_resting(entry: LedgerEntry, config: Config) -> bool:
     """Whether ``media_fetch: none`` holds ``entry`` where it is, whatever its retries say."""
     return (
         entry.job is Job.MEDIA
@@ -242,7 +243,7 @@ def _held_until(
     only once media is turned back on, and until then every run defers it
     and says why, whatever its wait.
     """
-    return None if _resting(entry, config) else _blocked_next_try(entry, now)
+    return None if is_resting(entry, config) else _blocked_next_try(entry, now)
 
 
 # Rerun entries (migration reseeds and other rerun:true requeues) drain at
@@ -2967,7 +2968,7 @@ def _parked_row(entry: LedgerEntry, item_id: str, ctx: RunContext) -> ParkedUnit
     engine's retries, said the next run takes it while every run until
     then passes it by.
     """
-    if _resting(entry, ctx.config):
+    if is_resting(entry, ctx.config):
         return {
             "item": item_id,
             "url": entry.url,
@@ -3246,6 +3247,7 @@ def _owed_units(
     entries: Mapping[str, LedgerEntry],
     owners: Mapping[str, tuple[str, ...]],
     landings: Mapping[str, LedgerEntry],
+    config: Config | None = None,
 ) -> set[str]:
     """The units still owed work — the ones that hold an item ``raw``.
 
@@ -3258,12 +3260,14 @@ def _owed_units(
     copies nobody had touched, and every blocked retry did the same. A rerun
     with no landing standing is owed exactly as a fresh unit is.
 
-    ``landings`` is :func:`ledger.latest_outputs`.
+    ``landings`` is :func:`ledger.latest_outputs`. With ``config``, a unit it
+    keeps resting (:func:`is_resting`) is not owed: no run will fetch it.
     """
     return {
         entry.hash
         for entry in entries.values()
         if entry.status in OUTSTANDING
+        and not (config is not None and is_resting(entry, config))
         and not _stands_on_its_landing(instance, entry, owners, landings)
     }
 
@@ -3648,7 +3652,7 @@ def status_result(ctx: RunContext) -> StatusResult:
     undescribed = items_owing_descriptions(ctx.instance)
     if undescribed:
         payload["undescribed_media"] = undescribed
-    orphans = digest_orphans(ctx.instance)
+    orphans = digest_orphans(ctx.instance, ctx.config)
     if orphans:
         payload["orphans"] = orphans
     report = surfaces.render("status", payload)
@@ -3729,7 +3733,7 @@ def _item_status(ctx: RunContext, entries: dict[str, LedgerEntry], item_id: str)
     return surfaces.render("item-status", {"item": item_id, "units": units})
 
 
-def digest_orphans(instance: Instance) -> list[str]:
+def digest_orphans(instance: Instance, config: Config | None = None) -> list[str]:
     """Items whose enrichment is newer than their digest — the backstop.
 
     Shared by ``enrich status`` and lint's health check: both list the same
@@ -3774,6 +3778,8 @@ def digest_orphans(instance: Instance) -> list[str]:
 
     Args:
         instance: The instance.
+        config: Its config, where a unit that config keeps resting should
+            hold no item back; without it, every outstanding unit does.
 
     Returns:
         Item ids that owe no further work and whose enrichment landed
@@ -3785,7 +3791,7 @@ def digest_orphans(instance: Instance) -> list[str]:
         return orphans
     entries = _ledger_or_none(instance)
     owners = _unit_owners(instance, entries) if entries is not None else {}
-    owing = items_owing_work(instance, entries, owners)
+    owing = items_owing_work(instance, entries, owners, config)
     enriched_on = _last_enriched(entries, owners)
     live = {path.stem for path in instance.corpus_dir.glob("*/*.md")}
     recorded = digested_items(instance, live)
@@ -3950,6 +3956,7 @@ def items_owing_work(
     instance: Instance,
     entries: dict[str, LedgerEntry] | None,
     owners: Mapping[str, tuple[str, ...]],
+    config: Config | None = None,
 ) -> set[str]:
     """The items a unit is still owed on (:func:`_owed_units`) — the ones deriving ``raw``.
 
@@ -3961,14 +3968,15 @@ def items_owing_work(
     correctly parked item is not drift to place, it is work still owed.
 
     An unreadable ledger claims nothing: no item is held back, exactly as
-    no item is called stale.
+    no item is called stale. With ``config``, neither does a unit it keeps
+    resting, which would otherwise hold its item back for good.
     """
     if entries is None:
         return set()
     landings = _landings_or_none(instance)
     if landings is None:
         return set()
-    owed = _owed_units(instance, entries, owners, landings)
+    owed = _owed_units(instance, entries, owners, landings, config)
     return {
         item_id
         for entry in entries.values()

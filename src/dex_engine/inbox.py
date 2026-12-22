@@ -77,7 +77,7 @@ API = "https://api.github.com"
 TAG = "inbox"
 UA = "dex-engine-inbox"
 
-_ASSET_URL_RE = re.compile(r"https://api\.github\.com/repos/[^/]+/[^/]+/releases/assets/(\d+)")
+_ASSET_URL_RE = re.compile(r"https://api\.github\.com/repos/([^/]+/[^/]+)/releases/assets/(\d+)")
 
 
 class ApiCall(Protocol):
@@ -113,12 +113,15 @@ class InboxFailure:
     ``capture`` is the capture file's name, or ``None`` when no one capture
     is at fault: no GitHub auth for the staged ones, the standing release,
     or an error that cut the reconcile short. ``lost`` says no later
-    reconcile can do better: there is no file left to fetch for it.
+    reconcile can do better: the capture names no file at all. ``missing``
+    says the file is neither on the inbox release, which the same token can
+    read, nor here, though another machine may yet push it.
     """
 
     capture: str | None
     why: str
     lost: bool = False
+    missing: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -320,10 +323,12 @@ class _Reconcile:
     notes: list[str] = field(default_factory=list)
     written: list[str] = field(default_factory=list)
 
-    def fail_capture(self, path: Path, why: str, *, lost: bool = False) -> bool:
+    def fail_capture(
+        self, path: Path, why: str, *, lost: bool = False, missing: bool = False
+    ) -> bool:
         """Say and record why one capture failed; False, for the caller to return."""
         self.seams.echo(f"  FAIL {path.name}: {why}")
-        self.failures.append(InboxFailure(capture=path.name, why=why, lost=lost))
+        self.failures.append(InboxFailure(capture=path.name, why=why, lost=lost, missing=missing))
         return False
 
     def fail_release(self, why: str) -> None:
@@ -347,24 +352,30 @@ class _Reconcile:
             return self.fail_capture(
                 path,
                 f"pointer has no name and asset lookup returned {status}",
-                lost=status == 404,  # noqa: PLR2004 — HTTP status codes are self-naming
+                missing=status == 404 and self._off_the_release(asset, token),  # noqa: PLR2004 — HTTP status codes are self-naming
             )
-        rel = _media_path(asset.group(1), name)
+        rel = _media_path(asset[2], name)
         dest = self.instance.root / rel
 
         if status == 404:  # noqa: PLR2004 — HTTP status codes are self-naming
-            return self._already_gone(path, frontmatter, rel, dest, body)
+            return self._already_gone(path, frontmatter, rel, body, asset, token)
         if status != 200 or meta is None:  # noqa: PLR2004 — HTTP status codes are self-naming
             return self.fail_capture(path, f"asset lookup returned {status}")
         if not self._fetched(path, asset_url, token, dest, int(str(meta["size"]))):
             return False
         return self._promote(path, frontmatter, rel, dest, body, asset_url, token)
 
-    def _already_gone(
-        self, path: Path, frontmatter: dict[str, str], rel: str, dest: Path, body: str
+    def _already_gone(  # noqa: PLR0913, PLR0917 — says where the file went, by all that names it
+        self,
+        path: Path,
+        frontmatter: dict[str, str],
+        rel: str,
+        body: str,
+        asset: re.Match[str],
+        token: str,
     ) -> bool:
         """A 404'd asset: fine if the file already landed, loud otherwise."""
-        if dest.exists():
+        if (self.instance.root / rel).exists():
             self.written.append(rel)
             self._repoint(path, frontmatter, rel, body)
             self.seams.echo(f"  ok {path.name}: asset already ingested; pointer updated")
@@ -373,8 +384,23 @@ class _Reconcile:
             path,
             f"asset is gone and {rel} doesn't exist locally "
             f"— did a prior ingest on another machine push this? git pull first.",
-            lost=True,
+            missing=self._off_the_release(asset, token),
         )
+
+    def _off_the_release(self, asset: re.Match[str], token: str) -> bool:
+        """Whether an asset that answered 404 is gone, and not only out of this token's sight.
+
+        GitHub answers 404 for anything in a private repository the token
+        may not see, so its word on one asset proves nothing until the same
+        token has read the release the asset was on.
+        """
+        repo, asset_id = asset.groups()
+        status, release = self.seams.api(f"/repos/{repo}/releases/tags/{TAG}", token)
+        if status != 200 or release is None:  # noqa: PLR2004 — HTTP status codes are self-naming
+            return False
+        assets = release.get("assets")
+        listed = assets if isinstance(assets, list) else []
+        return not any(isinstance(a, dict) and str(a.get("id")) == asset_id for a in listed)
 
     def _fetched(self, path: Path, asset_url: str, token: str, dest: Path, size: int) -> bool:
         """Ensure the asset's bytes are on disk, size-verified.

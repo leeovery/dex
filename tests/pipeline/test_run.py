@@ -7332,6 +7332,17 @@ class TestRenameAwareDigestBackstop:
         assert "digest pass recorded" in confirmation
         assert run_mod.digest_orphans(instance) == []
 
+    @pytest.mark.parametrize(("media", "owes"), [(MediaFetch.NONE, [ITEM]), (MediaFetch.LEAD, [])])
+    def test_media_the_config_rests_holds_no_item_back(self, instance, media, owes):
+        write_item(instance)
+        driver = FakeDriver(
+            fetch_fn=lambda _unit: Content(
+                meta={"title": "Renewals"}, body="Slips.\n", media=["https://example.test/a.jpg"]
+            )
+        )
+        run_mod.run(make_ctx(instance, driver, config=Config(media_fetch=MediaFetch.NONE)))
+        assert run_mod.digest_orphans(instance, Config(media_fetch=media)) == owes
+
     def test_a_directory_matching_no_live_shortid_keeps_its_name(self, instance):
         # Nothing to attribute to — the name stands, as it always did.
         stray = instance.enrichment_dir / "2026-01-01-gone-abcdef"
