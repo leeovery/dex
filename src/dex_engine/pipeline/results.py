@@ -42,12 +42,17 @@ class UnchangedItem(TypedDict):
 
 
 class ParkedUnit(TypedDict):
-    """One parked unit, and what its next try or its owner waits on."""
+    """One parked unit, and what its next try or its owner waits on.
+
+    ``need`` is the capability a waiting unit waits on, so a ``cognitive``
+    row always says what its reader has to do.
+    """
 
     item: str
     url: str
     status: Status
     reason: str
+    need: NotRequired[Need]
     attempts: NotRequired[int]
     attempt_cap: NotRequired[int]
     next_try: NotRequired[str]

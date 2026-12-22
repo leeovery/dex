@@ -2953,6 +2953,8 @@ def _parked_row(entry: LedgerEntry, item_id: str, ctx: RunContext) -> ParkedUnit
         or entry.error
         or (f"waiting on {entry.needs}" if entry.needs else "no reason recorded"),
     }
+    if entry.needs is not None:
+        row["need"] = entry.needs
     if entry.attempts is not None:
         # The report splits parked entries by who owns the next action, and
         # for a blocked one the answer is "the engine, this many more

@@ -509,11 +509,12 @@ def sync(
     Returns:
         The refresh: why CLAUDE.md was left as it stands, when it was,
         whether the instructions a session loads changed and which of them
-        were written, and the change descriptions. Those are paths (relative to ``root``) that were
-        written because they differed, plus ``removed <path>`` entries for
-        retired skills, for files a synced ``dex-*`` skill no longer
-        carries, and for entries cleared because the template's shape
-        changed (a file where it now ships a directory, or the reverse).
+        were written, and the change descriptions. Those are paths
+        (relative to ``root``) that were written because they differed,
+        plus ``removed <path>`` entries for retired skills, for files a
+        synced ``dex-*`` skill no longer carries, and for entries cleared
+        because the template's shape changed (a file where it now ships a
+        directory, or the reverse).
     """
     tpl = template if template is not None else bundled_template()
     # Ensured here, not only at scaffold: a migrated pre-existing instance
@@ -711,9 +712,9 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
         gh: The ``gh`` seam a failed switch is filed through.
 
     Returns:
-        What the sync did, with its rendered report, or ``None`` when this process re-exec'd
-        onto a newer tag (only observable through a fake ``execute`` seam —
-        the production seam never returns).
+        What the sync did, with its rendered report, or ``None`` when this
+        process re-exec'd onto a newer tag (only observable through a fake
+        ``execute`` seam — the production seam never returns).
 
     Raises:
         ValueError: The pin line is not a release tag, or state is invalid.

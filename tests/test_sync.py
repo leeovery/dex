@@ -366,13 +366,13 @@ class TestResume:
     """A bump re-executes whatever the caller is, not always dex-sync."""
 
     @staticmethod
-    def resumed(inst, template, **kwargs) -> list[str]:
+    def resumed(inst, template, *, latest: str = "v0.1.2", **kwargs) -> list[str]:
         """The command the re-exec runs at the new tag, past uvx's own arguments."""
-        channel, calls = make_channel(listing_for("v0.1.0", "v0.1.2"))
+        channel, calls = make_channel(listing_for(latest))
         result, _ = drive(inst, channel, template, **kwargs)
         assert result is None
         [argv] = calls["exec"]
-        head = ["uvx", "--python", "3.14", "--from", "git+https://example.test/dex@v0.1.2"]
+        head = ["uvx", "--python", "3.14", "--from", f"git+https://example.test/dex@{latest}"]
         assert argv[: len(head)] == head
         return argv[len(head) :]
 
@@ -380,6 +380,12 @@ class TestResume:
         write_pin(inst.root, "v0.1.0")
         resumed = self.resumed(inst, template, resume=("dex-run", "--check"))
         assert resumed == ["dex-run", "--check", "--previous-pin", "v0.1.0"]
+
+    def test_a_major_bump_resumes_it_the_same_way(self, inst, template):
+        write_pin(inst.root, "v0.9.3")
+        resumed = self.resumed(inst, template, latest="v1.0.0", resume=("dex-run", "--check"))
+        assert resumed == ["dex-run", "--check", "--previous-pin", "v0.9.3"]
+        assert read_pin(inst.root) == "v1.0.0"
 
     def test_an_unpinned_instance_resumes_it_with_its_arguments_alone(self, inst, template):
         assert self.resumed(inst, template, resume=("dex-run", "--check")) == ["dex-run", "--check"]

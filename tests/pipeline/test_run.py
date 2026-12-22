@@ -5734,6 +5734,13 @@ class TestResults:
             Status.ERROR: 1,
         }
         assert result.waiting == {Need.TRANSCRIBE: 1, Need.OCR: 1}
+        assert {row["url"]: row.get("need") for row in result.parked} == {
+            self.VIDEO: Need.TRANSCRIBE,
+            self.SCAN: Need.OCR,
+            self.GATED: None,
+            self.BROKEN: None,
+        }
+        assert [row["url"] for row in result.parked if "cognitive" in row] == [self.SCAN]
         assert [row["url"] for row in result.parked] == sorted(
             [self.VIDEO, self.SCAN, self.GATED, self.BROKEN]
         )

@@ -110,7 +110,8 @@ class InboxFailure:
     """One thing a reconcile could not do, and why.
 
     ``capture`` is the capture file's name, or ``None`` when no one capture
-    is at fault: no GitHub auth for the staged ones, or the standing release.
+    is at fault: no GitHub auth for the staged ones, the standing release,
+    or an error that cut the reconcile short.
     """
 
     capture: str | None
@@ -122,20 +123,37 @@ class InboxResult:
     """What one reconcile found and did.
 
     Attributes:
-        materialized: How many staged files it brought into the repo.
+        materialized: How many staged captures now point at a file in the
+            repo: those whose asset it brought in, and those whose asset was
+            already gone and file already here, so only the pointer moved.
+        written: The root-relative paths that need committing, each once:
+            every media file that staged as an LFS pointer, whether this
+            run or an interrupted one fetched it, every one already here
+            whose asset is gone, and every capture repointed. This, never
+            ``materialized``, says whether there is something to commit: a
+            capture can fail after its asset is deleted, leaving a media
+            file that is the only copy and a count of 0. A file that did
+            not stage as an LFS pointer is absent, because committing it
+            would put the binary in git history while its asset still
+            stands.
         captures: How many capture files the inbox holds.
         failures: What failed, in the order it was met.
         notes: What the owner may want to act on and failed nothing: a
             release asset that would not delete, stray assets, and the
             release checks it had to skip.
         exit_code: The process exit code, 1 when anything failed.
+        interruption: The error that cut the release checks short, also
+            among ``failures``. Carried here rather than raised, so the
+            paths above still reach a caller that must commit them.
     """
 
     materialized: int = 0
+    written: tuple[str, ...] = ()
     captures: int = 0
     failures: tuple[InboxFailure, ...] = ()
     notes: tuple[str, ...] = ()
     exit_code: int = 0
+    interruption: Exception | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -297,6 +315,7 @@ class _Reconcile:
     seams: GithubSeams
     failures: list[InboxFailure] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    written: list[str] = field(default_factory=list)
 
     def fail_capture(self, path: Path, why: str) -> bool:
         """Say and record why one capture failed; False, for the caller to return."""
@@ -340,7 +359,8 @@ class _Reconcile:
     ) -> bool:
         """A 404'd asset: fine if the file already landed, loud otherwise."""
         if dest.exists():
-            _rewrite_pointer(path, frontmatter, rel, body)
+            self.written.append(rel)
+            self._repoint(path, frontmatter, rel, body)
             self.seams.echo(f"  ok {path.name}: asset already ingested; pointer updated")
             return True
         return self.fail_capture(
@@ -388,6 +408,8 @@ class _Reconcile:
                 f".gitattributes covers media/** and `git lfs install` has run. "
                 f"Asset NOT deleted.",
             )
+        # Before the delete: whatever fails from here on, this may be the only copy.
+        self.written.append(rel)
         status, _ = self.seams.api(asset_url, token, method="DELETE")
         if status not in (204, 404):
             note = (
@@ -396,10 +418,14 @@ class _Reconcile:
             )
             echo(f"  warn {note}")
             self.notes.append(note)
-        _rewrite_pointer(path, frontmatter, rel, body)
+        self._repoint(path, frontmatter, rel, body)
         echo(f"  ok {path.name} -> {rel}")
         _note_document_format(dest, echo=echo)
         return True
+
+    def _repoint(self, path: Path, frontmatter: dict[str, str], rel: str, body: str) -> None:
+        _rewrite_pointer(path, frontmatter, rel, body)
+        self.written.append(str(path.relative_to(self.instance.root)))
 
     def _lfs_staged(self, rel: str) -> bool:
         code, attr = self.seams.git(["check-attr", "filter", "--", rel])
@@ -549,7 +575,9 @@ def reconcile(instance: Instance, seams: GithubSeams) -> InboxResult:
 
     Returns:
         What it did and what failed. Its progress goes out through
-        ``seams.echo`` as it happens.
+        ``seams.echo`` as it happens. An error in the release checks, which
+        run once files are in and their assets deleted, comes back as the
+        result's ``interruption``; the CLI raises it.
     """
     echo = seams.echo
     inbox_dir = instance.inbox_dir
@@ -596,24 +624,39 @@ def reconcile(instance: Instance, seams: GithubSeams) -> InboxResult:
             "commit and push the materialized media now — the release assets are "
             "deleted, so the repo copy is the only copy until it is pushed."
         )
-    checked = _release_checks(reconciler, repo, token)
+    interruption: Exception | None = None
+    try:
+        checked = _release_checks(reconciler, repo, token)
+    except (OSError, ValueError, RuntimeError) as e:
+        checked = False
+        interruption = e
+        why = str(e) or type(e).__name__
+        reconciler.failures.append(InboxFailure(capture=None, why=why))
     return _result(
         reconciler,
         materialized=materialized,
         captures=len(captures),
         clean=checked and not reconciler.failures,
+        interruption=interruption,
     )
 
 
 def _result(
-    reconciler: _Reconcile, *, captures: int, clean: bool, materialized: int = 0
+    reconciler: _Reconcile,
+    *,
+    captures: int,
+    clean: bool,
+    materialized: int = 0,
+    interruption: Exception | None = None,
 ) -> InboxResult:
     return InboxResult(
         materialized=materialized,
+        written=tuple(dict.fromkeys(reconciler.written)),
         captures=captures,
         failures=tuple(reconciler.failures),
         notes=tuple(reconciler.notes),
         exit_code=0 if clean else 1,
+        interruption=interruption,
     )
 
 
@@ -679,6 +722,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _exit_code(result: InboxResult) -> int:
+    """The reconcile's exit code, raising what cut it short."""
+    if result.interruption is not None:
+        raise result.interruption
+    return result.exit_code
+
+
 def main(argv: list[str] | None = None) -> None:
     """Parse, build the Instance and seams, reconcile (or ensure)."""
     args = build_parser().parse_args(argv)
@@ -689,7 +739,7 @@ def main(argv: list[str] | None = None) -> None:
         code = (
             ensure(instance, seams)
             if args.command == "ensure"
-            else reconcile(instance, seams).exit_code
+            else _exit_code(reconcile(instance, seams))
         )
     except (OSError, ValueError, RuntimeError) as e:
         sys.exit(f"dex-inbox: {e}")

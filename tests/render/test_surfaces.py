@@ -188,6 +188,15 @@ class TestEnrichReport:
         assert "a provider is active — drains on the next run" in out
         assert "retries when a provider appears" not in out
 
+    def test_a_waiting_rows_need_is_checked_and_never_printed(self):
+        row = {"item": "i", "url": "u", "status": "waiting", "reason": "r", "cognitive": True}
+        plain = render("enrich-report", {"counts": {}, "items": [], "parked": [row]})
+        stated = {"counts": {}, "items": [], "parked": [row | {"need": "ocr"}]}
+        assert render("enrich-report", stated) == plain
+        unknown = {"counts": {}, "items": [], "parked": [row | {"need": "smell"}]}
+        with pytest.raises(PayloadError, match="need"):
+            render("enrich-report", unknown)
+
     def test_a_drainable_value_other_than_true_is_loud(self):
         parked = [{"item": "i", "url": "u", "status": "waiting", "reason": "r", "drainable": 1}]
         with pytest.raises(PayloadError, match="drainable"):

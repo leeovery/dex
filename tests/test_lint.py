@@ -2301,11 +2301,28 @@ class TestFailures:
     ):
         write_taxonomy(instance)
         path = instance.state_dir / name
-        path.write_text('{"a": oops}')
+        path.write_text('{\n  "a": oops\n}')
         first = self.failures(instance)
-        path.write_text('{"b": [],\n\n "a": oops}')
+        path.write_text('{\n  "b": [],\n\n    "a": oops\n}')
         assert self.failures(instance) == first
-        assert first == (self.of(kind, f"{name}: invalid JSON (Expecting value)"),)
+        assert first == (self.of(kind, f"{name}: invalid JSON (Expecting value): '\"a\": oops'"),)
+
+    @pytest.mark.parametrize(
+        ("name", "kind"),
+        [
+            pytest.param("taxonomy.json", LintFault.TAXONOMY, id="taxonomy"),
+            pytest.param("entity-members.json", LintFault.ENTITY_MEMBERS, id="entity members"),
+        ],
+    )
+    def test_two_faults_in_a_judgment_file_are_told_apart(self, instance, name, kind):
+        write_taxonomy(instance)
+        path = instance.state_dir / name
+        path.write_text('{"topics": {"brewing": }}')
+        [first] = self.failures(instance)
+        path.write_text('{"topics": {}, "entities": {"acme": oops}}')
+        [second] = self.failures(instance)
+        assert first.kind is second.kind is kind
+        assert first.text != second.text
 
     def test_a_shape_the_compiler_refuses_names_the_spot(self, instance):
         write_taxonomy(instance, topics={"brewing": "a string"})
@@ -2322,8 +2339,30 @@ class TestFailures:
         instance.ledger_path.write_text('\n\n{"hash": "ab\n')
         assert self.failures(instance) == first
         [failure] = first
-        assert failure.kind is LintFault.LEDGER
-        assert failure.text.startswith("enrichment-ledger.jsonl: unparseable ledger line")
+        assert failure == self.of(
+            LintFault.LEDGER, 'enrichment-ledger.jsonl: nonconforming line: \'{"hash": "ab\''
+        )
+
+    @pytest.mark.parametrize("field", ["status", "kind"])
+    def test_two_ledger_lines_with_one_bad_value_are_told_apart(self, instance, field):
+        # Neither message quotes the line it refuses.
+        write_taxonomy(instance)
+        record = {
+            "hash": work_identity("https://example.test/a", DRIVERS),
+            "url": "https://example.test/a",
+            "item": ITEM,
+            "kind": "web",
+            "status": "queued",
+            "engine": "0.1.0",
+            "date": "2026-08-19",
+        } | {field: "nonsense"}
+        instance.ledger_path.write_text(json.dumps(record) + "\n")
+        [first] = self.failures(instance)
+        other = record | {"item": "2026-08-20-another-66ad7b"}
+        instance.ledger_path.write_text(json.dumps(other) + "\n")
+        [second] = self.failures(instance)
+        assert first.kind is second.kind is LintFault.LEDGER
+        assert first.text != second.text
 
     @pytest.mark.parametrize(
         ("line", "why"),
@@ -2347,6 +2386,17 @@ class TestFailures:
         first = self.failures(instance)
         instance.passes_path.write_text('{"stage": "dig\n')
         assert self.failures(instance) != first
+
+    def test_every_broken_pass_record_is_one_and_the_report_names_the_first(self, instance):
+        write_taxonomy(instance)
+        instance.passes_path.write_text('{"stage": "har\n[1]\n')
+        assert self.failures(instance) == (
+            self.of(LintFault.PASSES, 'passes.jsonl: unparseable pass record: \'{"stage": "har\''),
+            self.of(LintFault.PASSES, "passes.jsonl: pass record must be an object: '[1]'"),
+        )
+        report = lint(instance).report
+        assert "passes.jsonl:1" in report
+        assert "passes.jsonl:2" not in report
 
 
 class TestReconciledPages:

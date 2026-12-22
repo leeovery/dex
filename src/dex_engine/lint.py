@@ -140,6 +140,14 @@ THREAD_MARKERS = ("thread_cap_hit", "chain_incomplete")
 IsCognitive = Callable[[Need, Format | None], bool]
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _FileFault:
+    """A state file's fault: as the report words it, and as a failure identifies it."""
+
+    error: str
+    text: str
+
+
 @unique
 class LintFault(StrEnum):
     """What a failing finding is about: the kinds that set the exit code."""
@@ -159,8 +167,9 @@ class LintFailure:
     """One failing finding.
 
     ``text`` identifies the fault, so it reads the same at every check
-    until the fault itself changes: it names no line number or offset,
-    which move when something else in the file does.
+    until the fault itself changes. A broken file's quotes the line at
+    fault, so another broken line reads as another fault, and never a line
+    number or offset, which move when something else in the file does.
     """
 
     kind: LintFault
@@ -242,7 +251,7 @@ def run_lint(
             # items list), and the entity-members read above already checks
             # the compiler's whole shape — so the residual refusals are all
             # the taxonomy's, and the message names the file and the spot.
-            taxonomy_error = refusal
+            taxonomy_error = _FileFault(error=refusal, text=refusal)
     corpus_ids = {path.stem for path in instance.corpus_dir.glob("*/*.md")}
     pages = _pages(instance)
     scan = _scan_wiki(pages, taxonomy, entity_members, corpus_ids, write=write, today=today)
@@ -288,9 +297,9 @@ def run_lint(
     if lens_note is not None:
         payload["lens_note"] = lens_note
     if taxonomy_error is not None:
-        payload["taxonomy_error"] = taxonomy_error
+        payload["taxonomy_error"] = taxonomy_error.error
     if entity_members_error is not None:
-        payload["entity_members_error"] = entity_members_error
+        payload["entity_members_error"] = entity_members_error.error
     state_failures = _state_checks(instance, payload, is_cognitive, corpus_ids, notes=scan.notes)
     digests = _digest_checks(instance, _topic_members(taxonomy))
     payload["digests"] = digests.count
@@ -335,26 +344,31 @@ def _wiki_failures(scan: _WikiScan) -> list[LintFailure]:
     return links + citations
 
 
-# Where json's decoder stopped, as its message says it.
-_JSON_POSITION_RE = re.compile(r": line \d+ column \d+ \(char \d+\)")
-
-
 def _judgment_file_failures(
-    taxonomy_error: str | None, entity_members_error: str | None
+    taxonomy_error: _FileFault | None, entity_members_error: _FileFault | None
 ) -> list[LintFailure]:
-    """The two judgment files' faults, without the offset a broken JSON file's names."""
     found = (
         (LintFault.TAXONOMY, taxonomy_error),
         (LintFault.ENTITY_MEMBERS, entity_members_error),
     )
-    return [
-        LintFailure(kind=kind, text=_JSON_POSITION_RE.sub("", error))
-        for kind, error in found
-        if error is not None
-    ]
+    return [LintFailure(kind=kind, text=fault.text) for kind, fault in found if fault is not None]
 
 
-def _load_taxonomy(instance: Instance) -> tuple[dict[str, object], str | None]:
+def _invalid_json(path: Path, e: json.JSONDecodeError) -> _FileFault:
+    """A judgment file that is not JSON, identified by the line the decoder stopped on."""
+    line = e.doc.split("\n")[e.lineno - 1].strip()
+    return _FileFault(
+        error=f"{path.name}: invalid JSON ({' '.join(str(e).split())})",
+        text=f"{path.name}: invalid JSON ({e.msg}): {line!r}",
+    )
+
+
+def _misshapen(why: str) -> _FileFault:
+    """A judgment file of the wrong shape, whose finding names the spot and no position."""
+    return _FileFault(error=why, text=why)
+
+
+def _load_taxonomy(instance: Instance) -> tuple[dict[str, object], _FileFault | None]:
     """The parsed taxonomy, or an empty one plus the finding when it is broken.
 
     Lint's job is reporting broken state files, so a malformed
@@ -365,9 +379,9 @@ def _load_taxonomy(instance: Instance) -> tuple[dict[str, object], str | None]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
-        return {}, f"{path.name}: invalid JSON ({' '.join(str(e).split())})"
+        return {}, _invalid_json(path, e)
     if not isinstance(raw, dict):
-        return {}, f"{path.name}: expected a JSON object, got {type(raw).__name__}"
+        return {}, _misshapen(f"{path.name}: expected a JSON object, got {type(raw).__name__}")
     return raw, None
 
 
@@ -501,7 +515,7 @@ def _pages(instance: Instance) -> dict[str, Path]:
 # ---------------------------------------------------------------------------
 
 
-def _entity_members(instance: Instance) -> tuple[dict[str, list[str]], str | None]:
+def _entity_members(instance: Instance) -> tuple[dict[str, list[str]], _FileFault | None]:
     """The entity-members map, or an empty one plus the finding when it is broken.
 
     The taxonomy's treatment (:func:`_load_taxonomy`), applied to the
@@ -523,20 +537,20 @@ def _entity_members(instance: Instance) -> tuple[dict[str, list[str]], str | Non
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
-        return {}, f"{path.name}: invalid JSON ({' '.join(str(e).split())})"
+        return {}, _invalid_json(path, e)
     if not isinstance(raw, dict):
-        return {}, (
+        return {}, _misshapen(
             f"{path.name}: expected an object of entity -> item list, got {type(raw).__name__}"
         )
     for name, members in raw.items():
         if not isinstance(members, list):
-            return {}, (
+            return {}, _misshapen(
                 f"{path.name}: entity {name!r} must map to a list of item ids, "
                 f"got {type(members).__name__}"
             )
         bad = [m for m in members if not isinstance(m, str)]
         if bad:
-            return {}, (
+            return {}, _misshapen(
                 f"{path.name}: entity {name!r} holds a non-string member "
                 f"({type(bad[0]).__name__}: {bad[0]!r}) — members are item-id strings"
             )
@@ -800,10 +814,6 @@ def _map_freshness(instance: Instance) -> tuple[list[dict[str, str]], str | None
 # ---------------------------------------------------------------------------
 
 
-# How a ledger schema error opens: the file's path and the line at fault.
-_LEDGER_LINE_RE = re.compile(r"^.*?\.jsonl:\d+: ")
-
-
 def _state_checks(
     instance: Instance,
     payload: dict[str, object],
@@ -821,12 +831,11 @@ def _state_checks(
     try:
         entries = ledger.load(instance.ledger_path)
     except ledger.LedgerSchemaError as e:
-        error = " ".join(str(e).split())
-        payload["ledger_error"] = error
+        payload["ledger_error"] = " ".join(str(e).split())
         failures.append(
             LintFailure(
                 kind=LintFault.LEDGER,
-                text=_LEDGER_LINE_RE.sub(f"{instance.ledger_path.name}: ", error),
+                text=f"{instance.ledger_path.name}: nonconforming line: {e.line.strip()!r}",
             )
         )
         entries = None
@@ -865,10 +874,10 @@ def _state_checks(
         payload["misfiled_outputs"] = integrity.misfiled
         payload["capped"] = _cap_fires(entries)
     payload["never_harvested"] = never_harvested(instance)
-    payload["stale_passes"], fault = _stale_passes(instance)
-    if fault is not None:
-        payload["passes_error"] = fault.error
-        failures.append(LintFailure(kind=LintFault.PASSES, text=fault.text))
+    payload["stale_passes"], faults = _stale_passes(instance)
+    if faults:
+        payload["passes_error"] = faults[0].error
+    failures += [LintFailure(kind=LintFault.PASSES, text=fault.text) for fault in faults]
     threads = _incomplete_threads(instance)
     payload["incomplete_threads"] = threads.rows
     notes += threads.notes
@@ -1078,16 +1087,8 @@ def _excluded_items(instance: Instance) -> set[str]:
     }
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class _PassFault:
-    """A pass record no reader can parse, as the report and the failure word it."""
-
-    error: str
-    text: str
-
-
-def _stale_passes(instance: Instance) -> tuple[list[dict[str, object]], _PassFault | None]:
-    """Items whose latest harvest pass predates the current rules, and the file's fault.
+def _stale_passes(instance: Instance) -> tuple[list[dict[str, object]], list[_FileFault]]:
+    """Items whose latest harvest pass predates the current rules, and each line at fault.
 
     A record no reader can parse — the torn line an interrupted append
     leaves, trailing at first but relocatable mid-file by later appends
@@ -1095,14 +1096,14 @@ def _stale_passes(instance: Instance) -> tuple[list[dict[str, object]], _PassFau
     report gets a failure row naming ``state/passes.jsonl`` and the line,
     with the sanctioned repair (delete the named torn line — a
     half-written line is not a record). The stale readings computed from
-    the parseable records still render; the first broken line is the one
-    named.
+    the parseable records still render. Every broken line is its own fault,
+    and the report names the first.
     """
     path = instance.passes_path
     if not path.exists():
-        return [], None
+        return [], []
     latest: dict[str, int] = {}
-    fault: _PassFault | None = None
+    faults: list[_FileFault] = []
     for lineno, line in enumerate(path.read_text(encoding="utf-8").split("\n"), start=1):
         if not line.strip():
             continue
@@ -1110,15 +1111,19 @@ def _stale_passes(instance: Instance) -> tuple[list[dict[str, object]], _PassFau
             record = json.loads(line)
         except json.JSONDecodeError as e:
             detail = " ".join(str(e).split())
-            fault = fault or _PassFault(
-                error=f"{path.name}:{lineno}: unparseable pass record ({detail})",
-                text=f"{path.name}: unparseable pass record: {line!r}",
+            faults.append(
+                _FileFault(
+                    error=f"{path.name}:{lineno}: unparseable pass record ({detail})",
+                    text=f"{path.name}: unparseable pass record: {line.strip()!r}",
+                )
             )
             continue
         if not isinstance(record, dict):
-            fault = fault or _PassFault(
-                error=f"{path.name}:{lineno}: pass record must be an object: {line!r}",
-                text=f"{path.name}: pass record must be an object: {line!r}",
+            faults.append(
+                _FileFault(
+                    error=f"{path.name}:{lineno}: pass record must be an object: {line!r}",
+                    text=f"{path.name}: pass record must be an object: {line.strip()!r}",
+                )
             )
             continue
         if record.get("stage") != "harvest":
@@ -1132,7 +1137,7 @@ def _stale_passes(instance: Instance) -> tuple[list[dict[str, object]], _PassFau
         for item, rules in sorted(latest.items())
         if rules < HARVEST_RULES_VERSION
     ]
-    return stale, fault
+    return stale, faults
 
 
 # ---------------------------------------------------------------------------

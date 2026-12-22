@@ -244,7 +244,15 @@ def _parked_rows(
             entry,
             required=frozenset({"item", "url", "status", "reason"}),
             optional=frozenset(
-                {"attempts", "attempt_cap", "next_try", "resting", "drainable", "cognitive"}
+                {
+                    "need",
+                    "attempts",
+                    "attempt_cap",
+                    "next_try",
+                    "resting",
+                    "drainable",
+                    "cognitive",
+                }
             ),
             where=where,
         )
@@ -261,13 +269,9 @@ def _parked_rows(
             "status": status,
             "reason": _str_at(surface, entry, "reason", where),
         }
-        if "attempts" in entry:
-            row["attempts"] = _int_at(surface, entry, "attempts", where)
-        for key, read in (("attempt_cap", _int_at), ("next_try", _str_at)):
-            if key in entry:
-                if "attempts" not in entry:
-                    _fail(surface, f"{where}{key} without attempts says nothing")
-                row[key] = read(surface, entry, key, where)
+        if "need" in entry:
+            _need_at(surface, entry, "need", where)
+        row |= _parked_retry(surface, entry, where)
         for key in _PARKED_MARKERS:
             if _marker_at(surface, entry, key, where):
                 row[key] = True
@@ -279,6 +283,19 @@ def _parked_rows(
             )
         rows.append(row)
     return rows
+
+
+def _parked_retry(surface: str, entry: Mapping[str, object], where: str) -> dict[str, object]:
+    """A parked row's retry state, checked: the attempt it is on, the cap, the next try."""
+    retry: dict[str, object] = {}
+    if "attempts" in entry:
+        retry["attempts"] = _int_at(surface, entry, "attempts", where)
+    for key, read in (("attempt_cap", _int_at), ("next_try", _str_at)):
+        if key in entry:
+            if "attempts" not in entry:
+                _fail(surface, f"{where}{key} without attempts says nothing")
+            retry[key] = read(surface, entry, key, where)
+    return retry
 
 
 # A parked row's classification markers, each present-means-true.
@@ -454,6 +471,8 @@ def _render_enrich_report(payload: Mapping[str, object]) -> str:
           "items": [{"id": str, "reason": str}],     # items with new material
           "parked": [{"item": str, "url": str,       # survives the session
                       "status": str, "reason": str,
+                      "need": str,                   # optional, never printed: the
+                                                     #   capability it waits on
                       "attempts": int,               # optional: retry state
                       "attempt_cap": int,            #   (blocked entries)
                       "next_try": str,               # optional, beside attempts:

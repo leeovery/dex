@@ -4,6 +4,7 @@ import dataclasses
 import hashlib
 import os
 import subprocess
+import urllib.error
 
 import pytest
 
@@ -418,7 +419,9 @@ class TestResult:
         write_capture(instance)
         write_capture(instance, "20260818-101531.md", asset=None)
         result = reconcile(instance, FakeGithub().seams())
-        assert result == InboxResult(materialized=1, captures=2)
+        assert result == InboxResult(
+            materialized=1, captures=2, written=(REL, "inbox/20260818-101530.md")
+        )
 
     def test_no_inbox_is_an_empty_result(self, tmp_path):
         assert reconcile(Instance(root=tmp_path), FakeGithub().seams()) == InboxResult()
@@ -492,6 +495,109 @@ class TestResult:
         [note] = result.notes
         assert (result.materialized, result.failures, result.exit_code) == (1, (), 0)
         assert f"  warn {note}" in gh.lines
+
+
+class TestWritten:
+    """The paths to commit, which hold wherever the reconcile failed."""
+
+    CAPTURE = "inbox/20260818-101530.md"
+
+    def test_a_pointer_that_will_not_rewrite_still_leaves_its_media_file(
+        self, instance, monkeypatch
+    ):
+        write_capture(instance)
+        gh = FakeGithub()
+
+        def full(_path, _text):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr("dex_engine.atomic.write_text", full)
+        result = reconcile(instance, gh.seams())
+        assert gh.deleted == [ASSET_URL]
+        assert (result.materialized, result.exit_code) == (0, 1)
+        assert result.written == (REL,)
+
+    def test_the_next_run_names_that_file_again_with_its_capture(self, instance):
+        # The asset is gone and the file may never have been committed.
+        write_capture(instance)
+        dest = instance.root / REL
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(DATA)
+        result = reconcile(instance, FakeGithub(asset_status=404).seams())
+        assert result.materialized == 1
+        assert result.written == (REL, self.CAPTURE)
+
+    def test_a_file_an_interrupted_run_fetched_is_named(self, instance):
+        write_capture(instance)
+        dest = instance.root / REL
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(DATA)
+        gh = FakeGithub()
+        assert reconcile(instance, gh.seams()).written == (REL, self.CAPTURE)
+        assert gh.downloads == 0
+
+    def test_two_captures_of_one_asset_name_its_file_once(self, instance):
+        write_capture(instance)
+        write_capture(instance, "20260818-101531.md")
+        result = reconcile(instance, FakeGithub().seams())
+        assert result.written == (REL, self.CAPTURE, "inbox/20260818-101531.md")
+
+    def test_a_file_that_is_no_lfs_pointer_is_not_to_be_committed(self, instance):
+        write_capture(instance)
+        result = reconcile(instance, FakeGithub(lfs_ok=False).seams())
+        assert (instance.root / REL).exists()
+        assert result.written == ()
+
+    def test_nothing_staged_writes_nothing(self, instance):
+        write_capture(instance, asset=None)
+        assert reconcile(instance, FakeGithub().seams()).written == ()
+
+
+class TestInterruption:
+    """The release checks run after assets are deleted, so an error there loses nothing."""
+
+    @pytest.fixture
+    def offline(self) -> FakeGithub:
+        """GitHub dropping out once the captures are in, at the release lookup."""
+
+        class Dropping(FakeGithub):
+            def api(self, url, token, method="GET", data=None):
+                if url == RELEASE_URL:
+                    raise urllib.error.URLError("network is down")
+                return super().api(url, token, method, data)
+
+        return Dropping()
+
+    def test_the_result_still_says_what_has_to_be_committed(self, instance, offline):
+        capture = write_capture(instance)
+        result = reconcile(instance, offline.seams())
+        assert offline.deleted == [ASSET_URL]
+        assert (result.materialized, result.exit_code) == (1, 1)
+        assert result.written == (REL, f"inbox/{capture.name}")
+        assert isinstance(result.interruption, urllib.error.URLError)
+        assert result.failures == (
+            InboxFailure(capture=None, why="<urlopen error network is down>"),
+        )
+
+    def test_an_error_with_no_words_is_named_by_its_class(self, instance):
+        class TimingOut(FakeGithub):
+            def api(self, url, token, method="GET", data=None):  # noqa: ARG002 — the seam's shape
+                raise TimeoutError
+
+        write_capture(instance, asset=None)
+        [failure] = reconcile(instance, TimingOut().seams()).failures
+        assert failure.why == "TimeoutError"
+
+    @pytest.mark.usefixtures("no_directives_pending")
+    def test_the_command_exits_on_the_error_itself(self, instance, offline, monkeypatch, capsys):
+        write_capture(instance)
+        monkeypatch.chdir(instance.root)
+        monkeypatch.setattr("dex_engine.inbox.default_seams", offline.seams)
+        with pytest.raises(SystemExit) as exited:
+            main([])
+        assert exited.value.code == "dex-inbox: <urlopen error network is down>"
+        assert "commit and push the materialized media now" in offline.lines[-1]
+        assert capsys.readouterr().out == ""
 
 
 class TestEnsure:
