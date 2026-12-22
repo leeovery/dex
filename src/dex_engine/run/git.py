@@ -25,10 +25,11 @@ import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from functools import cache
+from functools import cache, partial
 from pathlib import Path, PurePosixPath
+from types import FrameType
 
-from dex_engine.gitread import git_output
+from dex_engine.gitread import checkout_bytes, git_output
 from dex_engine.origin import origin_url
 
 __all__ = [
@@ -52,8 +53,8 @@ class GitError(RuntimeError):
         self.said = said
 
 
-class _OutOfTimeError(GitError):
-    """Git was stopped at its time limit."""
+class _CutShortError(GitError):
+    """Git was stopped before it was done: at its time limit, or by a stop signal."""
 
 
 class PathState(StrEnum):
@@ -157,15 +158,20 @@ class _Finished:
         return words or f"exited {self.code}"
 
 
+# What Python can set to handle a signal.
+_Handler = Callable[[int, FrameType | None], object] | int
+
 # A push or a merge moves whole videos through LFS, and a commit or a status
 # may hash them.
 _LONG_LIMIT = 3600
 _FETCH_LIMIT = 600
 _SIGN_LIMIT = 60
-# Between asking a git that ran out of time to stop, which lets it remove its
-# own lock files, and killing whatever is left of it.
+# What stops a pass: from a terminal, from whatever started it, or as either goes.
+_STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+# Between asking git to stop, which lets it remove its own lock files, and
+# killing whatever is left of it.
 _STOP_GRACE = 5
-_STOP_POLL = 0.05
+_POLL = 0.05
 
 _LOCK_WAIT = 0.5
 _LOCK_RETRIES = 60
@@ -218,6 +224,8 @@ class Git:
         self._root = root
         self._sleep = sleep
         self._now = now
+        # The stop signals recorded so far, while a merge holds them back.
+        self._held: list[int] | None = None
 
     # -- what is uncommitted -------------------------------------------------
 
@@ -377,7 +385,7 @@ class Git:
         locked, or an agent waiting for someone, costs a minute and leaves
         the unsigned commit whole: no lock is held while the signer runs.
         """
-        wanted = git_output(self._root, ["config", "--type=bool", "--get", "commit.gpgSign"])
+        wanted = self._query(["config", "--type=bool", "--get", "commit.gpgSign"])
         if (wanted or "").strip() != "true":
             return commit
         headers, _, message = self._must(["cat-file", "commit", commit]).partition("\n\n")
@@ -493,8 +501,9 @@ class Git:
                 :meth:`check_branch` refuses, or git could not merge, as when
                 a file with uncommitted changes is in the way. The tree is
                 then as it was, but for a file that is neither what was
-                committed here nor what the merge writes: that is someone's
-                work, or one git was half way through, and is named.
+                committed here nor what the merge writes, which is someone's
+                work and is named. Where HEAD alone could not be moved, the
+                merge stays staged, and says so: the next one finishes it.
         """
         aside: list[str] = []
         for _ in range(_MERGE_TRIES):
@@ -605,26 +614,25 @@ class Git:
     def _carry_out(self, plan: _Plan) -> Merge | None:
         """Run the merge planned, or ``None`` when HEAD had moved from where it starts.
 
-        Whatever stops git or this process, how it ended is read from HEAD and
-        the index, and a merge that went through is never undone.
+        From the first file moved until the tree is whole, a stop signal ends
+        git's merge and nothing else. However that ended, how it went is read
+        from HEAD and the index, and a merge that went through is not undone.
         """
-        try:
-            for place, path in plan.aside.items():
-                _move(self._root, path, place)
-            said = self._run_merge(plan)
-            merge = self._ended(plan)
-            left = "" if merge else self._put_right(plan)
-        except BaseException:
-            with _uninterrupted(), contextlib.suppress(GitError, OSError):
-                if self._ended(plan) is None:
-                    self._put_right(plan)
-            raise
-        if merge is None and self._head() == plan.head:
-            raise GitError("merge", said + left)
-        return merge
+        with _stops_held() as stops:
+            self._held = stops
+            try:
+                said = self._run_merge(plan)
+                merge = self._ended(plan)
+                if merge is None:
+                    said += self._put_right(plan)
+                    if self._head() == plan.head:
+                        raise GitError("merge", said)
+                return merge
+            finally:
+                self._held = None
 
     def _run_merge(self, plan: _Plan) -> str:
-        """Run git's merge without the owner's options for it, and return what it said."""
+        """Clear the way, run git's merge without the owner's options, and return what was said."""
         branch = self._upstream().ref.removeprefix("refs/heads/")
         config = ["-c", f"branch.{branch}.mergeOptions="]
         merge = ["merge", "--no-autostash", "--no-verify-signatures"]
@@ -635,13 +643,15 @@ class Git:
             merge += ["--no-commit", "--no-ff", "--no-rerere-autoupdate", "-m", plan.message]
             merge.append(plan.theirs)
         try:
-            said = self._git([*config, *merge]).said
-        except _OutOfTimeError as e:
-            said = e.said
-        # Nothing to settle after all: HEAD had moved, or git was too old to
-        # say so beforehand.
-        if not plan.commit and self.merging() and not self.unmerged():
-            self._commit(plan.message)
+            for place, path in plan.aside.items():
+                _move(self._root, path, place)
+            said = self._git([*config, *merge], heed=True).said
+            # Nothing to settle after all: HEAD had moved, or git was too old
+            # to say so beforehand.
+            if not plan.commit and self.merging() and not self.unmerged():
+                self._commit(plan.message)
+        except GitError as e:
+            return e.said
         return said
 
     def _ended(self, plan: _Plan) -> Merge | None:
@@ -691,7 +701,10 @@ class Git:
         if plan.tree is None:
             return "\nthis git is too old to say what it wrote, so nothing was put back"
         try:
-            left = _naming("left as they are", self._undo(plan, plan.tree))
+            if plan.commit and self._staged_whole(plan.head, plan.commit):
+                left = "\nall of it is staged, so the next merge has only HEAD to move"
+            else:
+                left = _naming("left as they are", self._undo(plan, plan.tree))
         except (GitError, OSError) as e:
             left = f"\nwhat it wrote could not all be put back: {e}"
         for place, path in plan.aside.items():
@@ -705,15 +718,18 @@ class Git:
         """Put HEAD's files back where the merge's are, and return those that are neither's.
 
         A path is the merge's while it holds what the merge writes there, or
-        nothing: no file, or an empty one, as git leaves one it was stopped
-        over. What is staged stays. It is someone's, or else the whole merge,
-        and only HEAD could not be moved: the next merge moves it.
+        only the start of it, as git leaves a file it was stopped over, or no
+        file at all. What is staged is someone's.
         """
         before, after = self._differing("HEAD", tree)
         names = _names(self._root, before | after)
-        empty = {path for path in after if _is_empty(self._root / path)}
-        merged, ours = self._on_disk_as(after) | empty, self._on_disk_as(before)
+        merged, ours = self._on_disk_as(after), self._on_disk_as(before)
         someones = plan.kept | self._staged().keys()
+        merged |= {
+            path
+            for path in names.keys() & after.keys() - merged - ours - someones
+            if _starts(self._root / path, checkout_bytes(self._root, tree, path) or b"")
+        }
         for path in merged - someones:
             _remove(self._root, path)
         had = before.keys() - someones - plan.gone
@@ -764,7 +780,7 @@ class Git:
             done = self._git(
                 ["push", "--porcelain", "--no-follow-tags", upstream.remote, f"HEAD:{upstream.ref}"]
             )
-        except _OutOfTimeError as e:
+        except _CutShortError as e:
             return Push(outcome=PushOutcome.UNREACHABLE, said=e.said)
         if done.code == 0:
             return Push(outcome=PushOutcome.PUSHED, said=done.said)
@@ -798,7 +814,7 @@ class Git:
         self._upstream()
 
     def _upstream(self) -> _Upstream:
-        ref = (git_output(self._root, ["symbolic-ref", "--quiet", "HEAD"]) or "").strip()
+        ref = (self._query(["symbolic-ref", "--quiet", "HEAD"]) or "").strip()
         if not ref:
             raise GitError("symbolic-ref", "no branch is checked out")
         branch = ref.removeprefix("refs/heads/")
@@ -811,7 +827,7 @@ class Git:
         return _Upstream(remote=remote, ref=ref, tracking=f"refs/remotes/{remote}/{branch}")
 
     def _config(self, key: str) -> str:
-        return (git_output(self._root, ["config", "--get", key]) or "").strip()
+        return (self._query(["config", "--get", key]) or "").strip()
 
     # -- history -------------------------------------------------------------
 
@@ -827,7 +843,7 @@ class Git:
             "--",
             _literal(path),
         ]
-        author = (git_output(self._root, added) or "").strip()
+        author = (self._query(added) or "").strip()
         return author or self._config("user.name") or None
 
     def _head(self) -> str:
@@ -835,12 +851,14 @@ class Git:
 
     def _commit_at(self, revision: str) -> str | None:
         """The commit ``revision`` names, or ``None`` when it names none."""
-        found = git_output(
-            self._root, ["rev-parse", "--quiet", "--verify", f"{revision}^{{commit}}"]
-        )
+        found = self._query(["rev-parse", "--quiet", "--verify", f"{revision}^{{commit}}"])
         return None if found is None else found.strip()
 
     # -- running git ---------------------------------------------------------
+
+    def _query(self, args: Sequence[str]) -> str | None:
+        with _stops_held():
+            return git_output(self._root, args)
 
     def _must(
         self,
@@ -862,60 +880,70 @@ class Git:
         stdin: str | None = None,
         limit: float | None = None,
         env: Mapping[str, str] | None = None,
+        heed: bool = False,
     ) -> _Finished:
-        """Run git, again while another process holds a lock it needs."""
+        """Run git, again while another process holds a lock it needs.
+
+        A stop signal ends it, but where a merge holds those back only if it
+        is to ``heed`` them.
+        """
         limit = _LONG_LIMIT if limit is None else limit
         env = {**os.environ, **_UNATTENDED, **(env or {})}
-        done = _run(self._root, args, stdin=stdin, limit=limit, env=env)
+        run = partial(self._run, args, stdin=stdin, limit=limit, env=env, heed=heed)
+        done = run()
         for _ in range(_LOCK_RETRIES):
             if done.code == 0 or not _LOCK_HELD.search(done.err):
                 break
             self._sleep(_LOCK_WAIT)
-            done = _run(self._root, args, stdin=stdin, limit=limit, env=env)
+            done = run()
         return done
 
-
-def _run(
-    root: Path, args: Sequence[str], *, stdin: str | None, limit: float, env: Mapping[str, str]
-) -> _Finished:
-    # Files, not pipes: a hook may leave a process behind holding what it was
-    # given, and a pipe would keep us waiting for it after git is done.
-    with (
-        tempfile.TemporaryFile() as given,
-        tempfile.TemporaryFile() as out,
-        tempfile.TemporaryFile() as err,
-    ):
-        given.write(os.fsencode(stdin or ""))
-        given.seek(0)
-        child = None
-        try:
-            # Stopped as it starts git, this would not know which git to stop.
-            with _uninterrupted():
+    def _run(
+        self,
+        args: Sequence[str],
+        *,
+        stdin: str | None,
+        limit: float,
+        env: Mapping[str, str],
+        heed: bool,
+    ) -> _Finished:
+        holding = (
+            _stops_held()
+            if self._held is None
+            else contextlib.nullcontext(self._held if heed else [])
+        )
+        # Files, not pipes: a hook may leave a process behind holding what it
+        # was given, and a pipe would keep us waiting for it after git is done.
+        with (
+            holding as stops,
+            tempfile.TemporaryFile() as given,
+            tempfile.TemporaryFile() as out,
+            tempfile.TemporaryFile() as err,
+        ):
+            given.write(os.fsencode(stdin or ""))
+            given.seek(0)
+            try:
                 # A session of its own leaves git, and any ssh it starts, no
-                # terminal to ask at, and lets a call out of time be stopped
-                # with its children.
+                # terminal to ask at, and lets it be stopped with its children.
                 child = subprocess.Popen(  # noqa: S603 — engine-built args, no shell
-                    ["git", "-C", str(root), *_CONFIG, *args],  # noqa: S607 — git resolves via PATH like every dev tool
+                    ["git", "-C", str(self._root), *_CONFIG, *args],  # noqa: S607 — git resolves via PATH like every dev tool
                     stdin=given,
                     stdout=out,
                     stderr=err,
                     env=env,
                     start_new_session=True,
                 )
-            code = child.wait(limit)
-        except BaseException as e:
-            if child:
-                _stop(child)
-            elif isinstance(e, OSError):
+            except OSError as e:
                 raise GitError(args[0], str(e)) from e
-            if isinstance(e, subprocess.TimeoutExpired):
-                raise _OutOfTimeError(args[0], f"did not finish within {limit} seconds") from e
-            raise
-        out.seek(0)
-        err.seek(0)
-        return _Finished(
-            code=code, out=os.fsdecode(out.read()), err=err.read().decode("utf-8", "replace")
-        )
+            code = _wait(child, limit, stops)
+            if code is None:
+                why = "stopped by a signal" if stops else f"stopped after {limit} seconds"
+                raise _CutShortError(args[0], why)
+            out.seek(0)
+            err.seek(0)
+            return _Finished(
+                code=code, out=os.fsdecode(out.read()), err=err.read().decode("utf-8", "replace")
+            )
 
 
 # A file the other machine added stays where it put it, even when its
@@ -945,48 +973,60 @@ _UNATTENDED = {
 
 
 @contextlib.contextmanager
-def _uninterrupted() -> Iterator[None]:
-    """Hold back every signal that would raise here until the block is done."""
+def _stops_held() -> Iterator[list[int]]:
+    """Only record the stop signals until the block is done, then pass the first to its handler.
+
+    One the caller ignores stays ignored. Off the main thread, where Python
+    runs no handler, nothing is held.
+    """
     arrived: list[int] = []
-    # Python runs a signal's handler in the main thread alone.
     here = threading.current_thread() is threading.main_thread()
-    handlers = {sig: signal.getsignal(sig) for sig in signal.valid_signals() if here}
-    held = {sig: handler for sig, handler in handlers.items() if callable(handler)}
+    handlers = {sig: signal.getsignal(sig) for sig in _STOP_SIGNALS if here}
+    # `None` is one Python did not set, and could not put back.
+    theirs = {sig: h for sig, h in handlers.items() if h is not None and h is not signal.SIG_IGN}
+    _handle(dict.fromkeys(theirs, lambda sig, _: arrived.append(sig)))
     try:
-        for sig in held:
-            signal.signal(sig, lambda number, _: arrived.append(number))
-        yield
+        yield arrived
     finally:
-        for sig, handler in held.items():
+        _handle(theirs)
+        if arrived:
+            signal.raise_signal(arrived[0])
+
+
+def _handle(handlers: Mapping[signal.Signals, _Handler]) -> None:
+    """Set all these handlers or none, blocked so that no signal comes between two of them."""
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    try:
+        signal.pthread_sigmask(signal.SIG_BLOCK, handlers)
+        for sig, handler in handlers.items():
             signal.signal(sig, handler)
-        for sig in arrived:
-            signal.raise_signal(sig)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def _wait(child: subprocess.Popen[bytes], limit: float, stops: Sequence[int]) -> int | None:
+    """Git's exit code, or ``None`` once it was stopped, for a signal in ``stops`` or its limit."""
+    ends, pause = time.monotonic() + limit, 0.001
+    while child.poll() is None and not stops and time.monotonic() < ends:
+        time.sleep(pause)
+        pause = min(pause * 2, _POLL)
+    code = child.returncode
+    if code is None:
+        _stop(child)
+    return code
 
 
 def _stop(child: subprocess.Popen[bytes]) -> None:
     """Stop git and everything it started, which may outlive it."""
-    with _uninterrupted():
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(child.pid, signal.SIGTERM)
-            for _ in range(round(_STOP_GRACE / _STOP_POLL)):
-                _reap(child, os.WNOHANG)
-                # Raises once nothing of the group is left.
-                os.killpg(child.pid, 0)
-                time.sleep(_STOP_POLL)
-            os.killpg(child.pid, signal.SIGKILL)
-        _reap(child)
-
-
-def _reap(child: subprocess.Popen[bytes], how: int = 0) -> None:
-    """Collect ``child`` once it has ended.
-
-    Not by asking it, which can wait for ever: whatever stopped us as we
-    waited for it may have left the lock it holds to do so taken.
-    """
-    with contextlib.suppress(ChildProcessError):
-        pid, status = os.waitpid(child.pid, how)
-        if pid:
-            child.returncode = os.waitstatus_to_exitcode(status)
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(child.pid, signal.SIGTERM)
+        for _ in range(round(_STOP_GRACE / _POLL)):
+            child.poll()
+            # Raises once nothing of the group is left.
+            os.killpg(child.pid, 0)
+            time.sleep(_POLL)
+        os.killpg(child.pid, signal.SIGKILL)
+    child.wait()
 
 
 _UNTRACKED = "??"
@@ -1018,8 +1058,13 @@ def _is_directory(path: Path) -> bool:
     return path.is_dir() and not path.is_symlink()
 
 
-def _is_empty(path: Path) -> bool:
-    return path.is_file() and not path.is_symlink() and not path.stat().st_size
+def _starts(path: Path, whole: bytes) -> bool:
+    """Whether the file at ``path`` is the start of ``whole``, and not all of it."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    with path.open("rb") as f:
+        here = f.read(len(whole))
+    return len(here) < len(whole) and whole.startswith(here)
 
 
 def _naming(what: str, paths: Collection[str]) -> str:
