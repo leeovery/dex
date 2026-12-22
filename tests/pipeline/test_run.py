@@ -5703,6 +5703,17 @@ class TestResults:
             issues_filed=0,
         )
 
+    def test_a_note_on_what_the_engine_takes_up_itself_is_told_apart(self, instance):
+        write_item(instance)
+        (instance.corpus_dir / "2026" / "torn.md").write_text("no frontmatter\n")
+        ctx = make_ctx(instance, FakeDriver(fetch_fn=lambda _unit: Refused(evidence="busy")))
+        run_mod.run(ctx)
+        result = run_mod.run_result(ctx)
+        [unreadable, held] = result.notes
+        assert "is unreadable" in unreadable
+        assert held.startswith("1 blocked unit waits out its backoff")
+        assert result.pacing == (held,)
+
     def test_a_refetch_to_the_same_bytes_is_unchanged_and_no_item_to_write_up(self, instance):
         write_item(instance)
         ctx = make_ctx(instance, FakeDriver())

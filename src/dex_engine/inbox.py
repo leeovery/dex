@@ -36,6 +36,7 @@ are staged assets to move (or for ``ensure``).
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -133,9 +134,9 @@ class InboxResult:
             ``materialized``, says whether there is something to commit: a
             capture can fail after its asset is deleted, leaving a media
             file that is the only copy and a count of 0. A file that did
-            not stage as an LFS pointer is absent, because committing it
-            would put the binary in git history while its asset still
-            stands.
+            not stage as an LFS pointer is absent, and gone from the disk
+            and the index too, because committing it would put the binary
+            in git history while its asset still stands.
         captures: How many capture files the inbox holds.
         failures: What failed, in the order it was met.
         notes: What the owner may want to act on and failed nothing: a
@@ -402,6 +403,7 @@ class _Reconcile:
         """
         echo = self.seams.echo
         if not self._lfs_staged(rel):
+            self._undo_download(rel, dest)
             return self.fail_capture(
                 path,
                 f"{rel} did not stage as an LFS pointer — check "
@@ -422,6 +424,19 @@ class _Reconcile:
         echo(f"  ok {path.name} -> {rel}")
         _note_document_format(dest, echo=echo)
         return True
+
+    def _undo_download(self, rel: str, dest: Path) -> None:
+        """Take a download that is no LFS pointer off the disk and out of the index.
+
+        Left there, whoever commits the tree next puts the raw binary into
+        git history. Its asset still stands, so the next reconcile fetches
+        it again. A file already committed at that path comes back as it was.
+        """
+        self.seams.git(["reset", "--quiet", "--", rel])
+        dest.unlink(missing_ok=True)
+        self.seams.git(["checkout", "--quiet", "--", rel])
+        with contextlib.suppress(OSError):
+            dest.parent.rmdir()
 
     def _repoint(self, path: Path, frontmatter: dict[str, str], rel: str, body: str) -> None:
         _rewrite_pointer(path, frontmatter, rel, body)

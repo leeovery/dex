@@ -7,7 +7,13 @@ import re
 import pytest
 
 from dex_engine import corpus, inbox
-from dex_engine.pipeline.capture import item_new, parse_capture, write_capture
+from dex_engine.pipeline.capture import (
+    create_item,
+    item_new,
+    item_path,
+    parse_capture,
+    write_capture,
+)
 from dex_engine.pipeline.registry import default_drivers
 from tests.capabilities.conftest import fixture_bytes
 
@@ -229,6 +235,13 @@ class TestGuards:
         new(instance, path)
         item = only_item(instance)  # read_item validates the schema
         assert item.enrichment == []
+
+
+def test_create_item_gives_the_item_it_wrote_and_leaves_the_capture(instance):
+    path = stage_capture(instance, "20260818-101530.md", "Renewals slip.\n")
+    item = create_item(path, instance=instance, drivers=DRIVERS, today=lambda: TODAY)
+    assert corpus.read_item(item_path(instance, item.id)) == item
+    assert path.exists()
 
 
 class TestParseCapture:

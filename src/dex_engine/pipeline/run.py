@@ -707,6 +707,8 @@ class _Drain:
     parked: list[ParkedUnit] = field(default_factory=list)
     outcomes: dict[str, _ItemOutcome] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    # The notes the engine answers by itself (:meth:`_note_pacing`).
+    pacing: list[str] = field(default_factory=list)
     # Error outcomes captured at the catch site for the issue filer —
     # the ledger keeps only the scrubbed message; the fingerprint needs the
     # traceback while the exception object is still in hand.
@@ -1142,7 +1144,7 @@ class _Drain:
         drainable, held = _triage(scope, self.ctx, self.ctx.now())
         note = _backoff_note(held)
         if note is not None:
-            self.notes.append(note)
+            self._note_pacing(note)
         if only is None:
             fresh = [entry.hash for entry in drainable if not entry.rerun]
             reruns = [entry.hash for entry in drainable if entry.rerun]
@@ -1174,7 +1176,12 @@ class _Drain:
         remainder = self.rerun_total - self.rerun_drained
         if remainder:
             note += f"; {remainder} queue for the next run"
+        self._note_pacing(note)
+
+    def _note_pacing(self, note: str) -> None:
+        """Note what the engine takes up by itself later, or the owner's config holds back."""
         self.notes.append(note)
+        self.pacing.append(note)
 
     def _process(self, entry: LedgerEntry) -> bool:
         """Process one unit; False means a deferred no-op (nothing spent)."""
@@ -1188,7 +1195,7 @@ class _Drain:
             # attempts burned, like a waiting unit under an absent
             # provider — and drain again when the owner turns media on.
             if not self.deferred_media:
-                self.notes.append(
+                self._note_pacing(
                     "media_fetch is `none` — media downloads rest where they are "
                     "until it is turned back on"
                 )
@@ -1289,7 +1296,7 @@ class _Drain:
         """Whether the per-run transcription cap has room for one more."""
         if self.transcribe_budget is not None and self.transcribed >= self.transcribe_budget:
             if self.deferred_transcriptions == 0:
-                self.notes.append(
+                self._note_pacing(
                     f"transcription capped at {self.transcribe_budget} this run — "
                     "the rest of the waiting cohort drains next run "
                     "(or now: `dex enrich transcribe --limit N`)"
@@ -3337,6 +3344,7 @@ def _finish(drain: _Drain) -> RunResult:
         undescribed=tuple(payload.get("undescribed_media", ())),
         unchanged=tuple(payload.get("unchanged", ())),
         notes=tuple(payload.get("notes", ())),
+        pacing=tuple(drain.pacing),
         issues_filed=outcome.filed,
     )
 

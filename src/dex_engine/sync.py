@@ -84,6 +84,7 @@ __all__ = [
     "read_pin_commit",
     "release_tags",
     "run_sync",
+    "switch_row",
     "sync",
     "write_pin",
 ]
@@ -650,6 +651,8 @@ class SyncResult:
         switch: What moving Claude Code onto the shared server did, or
             ``None`` where there was nothing to say.
         notes: Everything else the report says, a line each.
+        release_check: Why the release check did not answer, also among
+            ``notes``, or ``None`` when it did.
     """
 
     report: str
@@ -663,6 +666,7 @@ class SyncResult:
     connect_gaps: tuple[dict[str, str], ...]
     switch: Switch | None
     notes: tuple[str, ...]
+    release_check: str | None = None
 
 
 def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version, channel, echo, template, git, switch, gh
@@ -728,6 +732,7 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
     if pin is not None:
         _validate_pin(pin)
     tags = _check_releases(channel, notes)
+    unanswered = notes[-1] if tags is None else None
     if tags is not None and _settle_pin(
         root,
         pin=pin,
@@ -786,6 +791,7 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
         connect_gaps=tuple(gaps),
         switch=switched,
         notes=tuple(notes),
+        release_check=unanswered,
     )
 
 
@@ -852,7 +858,7 @@ def _report_payload(  # noqa: PLR0913 — the report's shape is its parameters
     if lens is not None:
         payload["lens"] = lens
     if switch is not None:
-        payload["switch"] = _switch_row(switch)
+        payload["switch"] = switch_row(switch)
     if connect:
         payload["connect"] = connect
     if pin is not None:
@@ -868,7 +874,7 @@ def _report_payload(  # noqa: PLR0913 — the report's shape is its parameters
     return payload
 
 
-def _switch_row(switch: Switch) -> dict[str, str]:
+def switch_row(switch: Switch) -> dict[str, str]:
     """The switch's outcome as the report's payload carries it."""
     row = {"result": str(switch.result)}
     if switch.reason is not None:

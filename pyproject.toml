@@ -47,6 +47,7 @@ dependencies = [
 ]
 
 [project.scripts]
+dex-run = "dex_engine.run.cli:main"
 dex-normalize = "dex_engine.normalize:main"
 dex-enrich = "dex_engine.enrich:main"
 dex-lint = "dex_engine.lint:main"

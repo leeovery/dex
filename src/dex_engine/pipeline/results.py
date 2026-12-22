@@ -7,6 +7,7 @@ always hold is absent when it says nothing, never null, because that is how
 the surfaces read it.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, NotRequired, TypedDict
 
@@ -24,6 +25,7 @@ __all__ = [
     "UnchangedItem",
     "UndescribedItem",
     "WriteupItem",
+    "needs_you",
 ]
 
 
@@ -59,6 +61,23 @@ class ParkedUnit(TypedDict):
     resting: NotRequired[Literal[True]]
     drainable: NotRequired[Literal[True]]
     cognitive: NotRequired[Literal[True]]
+
+
+def needs_you(row: Mapping[str, object]) -> bool:
+    """Whether a parked row's next action belongs to the reader, not the engine.
+
+    ``manual`` always does: the engine has given up, where every other
+    status re-enters the queue unasked — blocked once its backoff runs out,
+    waiting when a provider appears, error when a newer engine ships. A
+    ``resting`` row does too, whatever its status — the builder marked it
+    because the engine will not touch it (a media unit deferred under
+    ``media_fetch: none``), so only the owner's own change of config moves
+    it. So does a ``cognitive`` one: its capability resolves to the floor,
+    which is the reader's eyes, and filing it under the engine put it on the
+    retry list of a report whose own cognitive section said the engine could
+    not do it.
+    """
+    return row["status"] == Status.MANUAL or bool(row.get("resting") or row.get("cognitive"))
 
 
 class OutstandingUnits(TypedDict):
@@ -133,6 +152,9 @@ class RunResult:
         undescribed: The items short of media descriptions.
         unchanged: The items whose units re-fetched to what was stored.
         notes: What had no row of its own.
+        pacing: Those of ``notes`` that say only what the engine takes up by
+            itself later, or what the owner's config holds back: true again
+            at every run, and nothing anyone has to act on.
         issues_filed: How many engine issues the run filed upstream.
     """
 
@@ -146,6 +168,7 @@ class RunResult:
     unchanged: tuple[UnchangedItem, ...]
     notes: tuple[str, ...]
     issues_filed: int
+    pacing: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

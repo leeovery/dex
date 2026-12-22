@@ -140,6 +140,19 @@ class TestFiling:
         assert "https://" not in body  # nothing but the allowlist leaves the instance
         assert any("filed engine issue #7" in note for note in outcome.notes)
 
+    def test_a_crash_no_unit_raised_names_none(self, tmp_path):
+        gh = FakeGh()
+        crash = _event(error_class="KeyError", unit_hash=None, kind=None)
+        assert _report([crash], gh, tmp_path).filed == 1
+        [args] = gh.of("create")
+        title = args[args.index("--title") + 1]
+        body = args[args.index("--body") + 1]
+        assert title == f"[auto] KeyError in _write_output fp-{fingerprint(crash)}"
+        assert "- error: KeyError\n" in body
+        for of_a_unit in ("kind:", "format:", "url hash:", "None"):
+            assert of_a_unit not in body
+        assert fingerprint(crash) != fingerprint(_event(error_class="KeyError"))
+
     def test_search_happens_before_filing(self, tmp_path):
         gh = FakeGh()
         _report([_event()], gh, tmp_path)

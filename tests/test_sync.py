@@ -431,6 +431,14 @@ class TestSyncResult:
         )
         assert result.report.startswith("## Sync — engine pinned at v0.2.0")
 
+    def test_a_release_check_that_did_not_answer_says_why(self, inst, template):
+        channel, _ = make_channel(fail=True)
+        result, _ = drive(inst, channel, template, shipped=[], switch=lambda _root, **_seams: None)
+        assert result is not None
+        assert result.release_check is not None
+        assert result.release_check.startswith("release check failed (offline)")
+        assert result.release_check in result.notes
+
     def test_the_pin_is_the_one_this_sync_settled_on(self, inst, template):
         result = self.result(inst, template, listing=listing_for("v0.1.0"), running_version="0.1.0")
         assert result.pin == "v0.1.0"

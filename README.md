@@ -309,6 +309,7 @@ its `dex-serve`:
 
 | command | does |
 |---|---|
+| `dex-run` | the code's part of a run, in one command: sync (committed), the pull, staged files, an item for every capture, one `enrich run`, the map, the health check when seven days have passed (`--check` asks for one now), then commit and push — ending with the jobs that need reading and deciding, or a line saying nothing is left; leftovers, a conflict, a migration's anomalies or a pending directive end it there, as the only job; one pass at a time in an instance |
 | `dex-enrich run` | drain the ledger work queue, fetching behind every corpus URL and file (captions, articles with Wayback fallback, GitHub, papers, X thread walk-up, podcast audio to transcript, Instagram posts with their media, document extraction) and report the session's cognitive work list |
 | `dex-enrich status` | ledger summary, waiting cohorts, interrupted-session backstop, capability report (`--item <id>` for one item's ledger view) |
 | `dex-enrich transcribe` | drain the waiting transcription cohort (whisper local floor or OpenAI-compatible API; `--limit`, `--model`) |

@@ -79,6 +79,7 @@ KNOWN_VERBS = (
     "new",
     "normalize",
     "render",
+    "run",
     "serve",
     "sync",
 )

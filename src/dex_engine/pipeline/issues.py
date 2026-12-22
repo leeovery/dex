@@ -150,16 +150,18 @@ def gh_runner(args: Sequence[str]) -> str:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ErrorEvent:
-    """One ``status: error`` outcome, captured at the catch site.
+    """One ``status: error`` outcome, or a run's own crash, captured at the catch site.
 
-    Built while the exception object is still in hand — the fingerprint
-    needs the traceback's innermost engine frame. Carries NO free text:
-    the exception message never leaves the instance (it lives in the local
-    ledger's ``error`` field); ``errno`` is the one mechanical detail kept.
+    ``unit_hash``, ``kind`` and ``format`` say which unit errored, and are
+    ``None`` where no one unit did. Built while the exception object is still
+    in hand — the fingerprint needs the traceback's innermost engine frame.
+    Carries NO free text: the exception message never leaves the instance (it
+    lives in the local ledger's ``error`` field); ``errno`` is the one
+    mechanical detail kept.
     """
 
-    unit_hash: str
-    kind: Kind
+    unit_hash: str | None
+    kind: Kind | None
     format: Format | None
     error_class: str
     function: str  # innermost engine frame's function name
@@ -205,16 +207,20 @@ class FilerOutcome:
 
 
 def error_event(
-    *, unit_hash: str, kind: Kind, unit_format: Format | None, exc: BaseException
+    *,
+    exc: BaseException,
+    unit_hash: str | None = None,
+    kind: Kind | None = None,
+    unit_format: Format | None = None,
 ) -> ErrorEvent:
     """Capture an error outcome for the filer, sanitized by construction.
 
     Args:
+        exc: The caught exception, traceback attached.
         unit_hash: The work unit's ledger hash — the URL is never sent, its
-            hash is.
+            hash is. ``None``, like the two below, when no one unit raised it.
         kind: The unit's kind.
         unit_format: The unit's format, for file work.
-        exc: The caught exception, traceback attached.
 
     Returns:
         The event.
@@ -252,8 +258,9 @@ def fingerprint(event: ErrorEvent) -> str:
     Version and line numbers are excluded — they churn per release and would
     mint duplicate issues; version data lives in the issue body instead.
     """
+    kind = event.kind.value if event.kind is not None else ""
     fmt = event.format.value if event.format is not None else ""
-    key = f"{event.error_class}|{event.function}|{event.kind.value}|{fmt}"
+    key = f"{event.error_class}|{event.function}|{kind}|{fmt}"
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]  # noqa: S324 — dedup key, not a security context
 
 
@@ -383,7 +390,8 @@ def _search(gh: GhRunner, fp: str, *, repo: str) -> list[dict[str, object]]:
 
 def _title(event: ErrorEvent, fp: str) -> str:
     fmt = f"/{event.format.value}" if event.format is not None else ""
-    return f"[auto] {event.error_class} in {event.function} ({event.kind.value}{fmt}) fp-{fp}"
+    unit = f" ({event.kind.value}{fmt})" if event.kind is not None else ""
+    return f"[auto] {event.error_class} in {event.function}{unit} fp-{fp}"
 
 
 def _body(  # noqa: PLR0913 — the allowlist IS the parameter list; nothing else can get in
@@ -416,14 +424,18 @@ def _body(  # noqa: PLR0913 — the allowlist IS the parameter list; nothing els
         f"- engine: {engine_version}",
         f"- command: {command}",
         f"- date: {date.isoformat()}",
-        f"- kind: {event.kind.value}",
-        f"- format: {event.format.value if event.format is not None else '—'}",
-        f"- error: {event.error_class}",
     ]
+    if event.kind is not None:
+        lines += [
+            f"- kind: {event.kind.value}",
+            f"- format: {event.format.value if event.format is not None else '—'}",
+        ]
+    lines.append(f"- error: {event.error_class}")
     if event.errno is not None:
         lines.append(f"- errno: {event.errno}")
+    if event.unit_hash is not None:
+        lines.append(f"- url hash: {event.unit_hash}")
     lines += [
-        f"- url hash: {event.unit_hash}",
         f"- fingerprint: fp-{fp}",
         "",
         "engine frames:",

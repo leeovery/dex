@@ -35,7 +35,15 @@ from dex_engine import corpus
 from .detect import canonical_url, detect_kind, sniff_format
 from .types import Instance, Kind, SourceDriver
 
-__all__ = ["URL_RE", "item_new", "parse_capture", "slugify", "write_capture"]
+__all__ = [
+    "URL_RE",
+    "create_item",
+    "item_new",
+    "item_path",
+    "parse_capture",
+    "slugify",
+    "write_capture",
+]
 
 # The URL-in-prose pattern every corpus-item creator extracts with:
 # `normalize` reads chat exports through the same regex, so one route in
@@ -176,7 +184,7 @@ def _media_kind(instance: Instance, media_path: str) -> str:
     return Kind.FILE.value if fmt is not None else Kind.IMAGE.value
 
 
-def item_new(  # noqa: PLR0913 — every input is injected, none ambient
+def create_item(  # noqa: PLR0913 — every input is injected, none ambient
     capture_path: Path,
     *,
     instance: Instance,
@@ -184,8 +192,8 @@ def item_new(  # noqa: PLR0913 — every input is injected, none ambient
     today: Callable[[], datetime.date],
     slug: str | None = None,
     shared_by: str = "owner",
-) -> str:
-    """Create the corpus item for one capture file.
+) -> corpus.CorpusItem:
+    """Create the corpus item for one capture file, which stays where it is.
 
     Args:
         capture_path: The capture file (in ``inbox/``, media already
@@ -201,7 +209,7 @@ def item_new(  # noqa: PLR0913 — every input is injected, none ambient
         shared_by: The owner's display name for provenance.
 
     Returns:
-        A one-line confirmation naming the created file.
+        The item, as written to :func:`item_path`.
 
     Raises:
         ValueError: The capture is unreadable, still carries a staged
@@ -246,7 +254,7 @@ def item_new(  # noqa: PLR0913 — every input is injected, none ambient
 
     date = _capture_date(capture_path.name, today)
     item_id = f"{date.isoformat()}-{slugify(slug or _slug_source(body, urls))}-{shortid}"
-    target = instance.corpus_dir / f"{date:%Y}" / f"{item_id}.md"
+    target = item_path(instance, item_id)
     if target.exists():
         raise ValueError(
             f"{target} already exists — captures are processed once; if this capture "
@@ -264,8 +272,34 @@ def item_new(  # noqa: PLR0913 — every input is injected, none ambient
         body=body if body.endswith("\n") or not body else body + "\n",
     )
     corpus.write_item(target, item)
-    rel = target.relative_to(instance.root)
-    if urls or Kind.FILE.value in kinds:
+    return item
+
+
+def item_path(instance: Instance, item_id: str) -> Path:
+    """Where an item's corpus file stands: ``corpus/<year>/<id>.md``."""
+    return instance.corpus_dir / item_id[:4] / f"{item_id}.md"
+
+
+def item_new(  # noqa: PLR0913 — every input is injected, none ambient
+    capture_path: Path,
+    *,
+    instance: Instance,
+    drivers: Sequence[SourceDriver],
+    today: Callable[[], datetime.date],
+    slug: str | None = None,
+    shared_by: str = "owner",
+) -> str:
+    """:func:`create_item`, answered with a line naming the file and what is next for it."""
+    item = create_item(
+        capture_path,
+        instance=instance,
+        drivers=drivers,
+        today=today,
+        slug=slug,
+        shared_by=shared_by,
+    )
+    rel = item_path(instance, item.id).relative_to(instance.root)
+    if item.urls or Kind.FILE.value in item.kinds:
         return f"created {rel} — `dex enrich run` fetches its sources"
     return (
         f"created {rel} — no fetchable sources; describe/digest it in this session "

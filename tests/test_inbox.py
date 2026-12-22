@@ -89,7 +89,7 @@ class FakeGithub:
             return 0, f"git@github.com:{REPO}.git\n"
         if args[0] == "check-attr":
             return 0, f"{args[-1]}: filter: {'lfs' if self.lfs_ok else 'unspecified'}\n"
-        if args[0] == "add":
+        if args[0] in {"add", "reset", "checkout"}:
             return 0, ""
         if args[0] == "cat-file":
             return (0, "version https://git-lfs.github.com/spec/v1\noid sha256:...\n")
@@ -545,12 +545,53 @@ class TestWritten:
     def test_a_file_that_is_no_lfs_pointer_is_not_to_be_committed(self, instance):
         write_capture(instance)
         result = reconcile(instance, FakeGithub(lfs_ok=False).seams())
-        assert (instance.root / REL).exists()
         assert result.written == ()
 
     def test_nothing_staged_writes_nothing(self, instance):
         write_capture(instance, asset=None)
         assert reconcile(instance, FakeGithub().seams()).written == ()
+
+
+class TestAFileThatDidNotStage:
+    """What git holds after a raw binary was staged, over real git with no LFS filter."""
+
+    @pytest.fixture
+    def staged(self, instance, own_git, monkeypatch) -> Instance:
+        (instance.root / ".gitattributes").write_text("media/** filter=lfs -text\n")
+        write_capture(instance)
+        own_git(instance.root, "init", "-q")
+        own_git(instance.root, "add", "-A")
+        own_git(instance.root, "commit", "-q", "-m", "first")
+        monkeypatch.chdir(instance.root)
+        return instance
+
+    @staticmethod
+    def seams(gh: FakeGithub) -> GithubSeams:
+        def git(args):
+            return gh.git(args) if args[0] == "config" else _run_git(args)
+
+        return dataclasses.replace(gh.seams(), git=git)
+
+    def test_it_is_gone_from_the_disk_and_the_index_and_fetched_again(self, staged):
+        gh = FakeGithub()
+        result = reconcile(staged, self.seams(gh))
+        assert [failure.capture for failure in result.failures] == ["20260818-101530.md"]
+        assert _run_git(["status", "--porcelain", "--untracked-files=all"]) == (0, "")
+        assert not (staged.root / REL).parent.exists()
+        reconcile(staged, self.seams(gh))
+        assert gh.downloads == 2
+
+    def test_one_already_committed_comes_back_as_it_was(self, staged, own_git):
+        # Another machine's run committed it as its pointer, and died before
+        # the capture was repointed.
+        pointer = "version https://git-lfs.github.com/spec/v1\nsize 1\n"
+        (staged.root / REL).parent.mkdir(parents=True)
+        (staged.root / REL).write_text(pointer)
+        own_git(staged.root, "add", "-A")
+        own_git(staged.root, "commit", "-q", "-m", "recovered")
+        reconcile(staged, self.seams(FakeGithub()))
+        assert (staged.root / REL).read_text() == pointer
+        assert _run_git(["status", "--porcelain", "--untracked-files=all"]) == (0, "")
 
 
 class TestInterruption:
