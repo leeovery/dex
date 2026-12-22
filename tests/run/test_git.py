@@ -11,8 +11,10 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
+import types
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -151,6 +153,10 @@ def content(root: Path) -> dict[str, bytes]:
         for path in root.rglob("*")
         if path.is_file() and ".git" not in path.relative_to(root).parts
     }
+
+
+def tells_case_apart(root: Path) -> bool:
+    return not (root / "LENS.md").exists()
 
 
 class TestChanges:
@@ -419,7 +425,7 @@ class TestCommitPaths:
         assert files_in(alone, commit) == {"corpus/clip.gz": "A", "media/export.gz": "A"}
 
     def test_a_rename_of_case_alone_is_committed(self, alone, own_git):
-        if not (alone / "LENS.md").exists():
+        if tells_case_apart(alone):
             pytest.skip("this disk tells names apart by case")
         own_git(alone, "mv", "lens.md", "Lens.md")
         repo = Git(alone)
@@ -492,9 +498,11 @@ class TestCommitPaths:
         with pytest.raises(subprocess.CalledProcessError):
             own_git(instance, "stash", "pop")
         repo.fetch()
-        with pytest.raises(GitError):
+        with pytest.raises(GitError) as refused:
             repo.merge()
+        assert refused.value.said == "still unmerged: lens.md"
         assert repo.unmerged() == ("lens.md",)
+        assert not (instance / "from-laptop.md").exists()
 
 
 class TestCommitEverything:
@@ -627,6 +635,25 @@ class TestFinishingAMerge:
         repo.finish_merge("Merge the laptop", [] if staged else ["how to.md"])
         assert not repo.merging()
 
+    def test_a_conflicted_page_renamed_here_quotes_what_it_did_under_its_old_name(
+        self, instance, laptop, own_git
+    ):
+        middle = "Middle.\n" * 9
+        publish(laptop, "how to.md", f"Merging.\n{middle}End.\n")
+        repo = Git(instance)
+        repo.fetch()
+        repo.merge()
+        quoting = f"Merging.\n{OPENED}{CLOSED}{middle}"
+        publish(laptop, "how to.md", f"{quoting}Their end.\n")
+        own_git(instance, "mv", "how to.md", "guide.md")
+        (instance / "guide.md").write_text(f"Merging.\n{middle}Our end.\n")
+        repo.commit("rename")
+        repo.fetch()
+        assert repo.merge().conflicts == ("guide.md",)
+        (instance / "guide.md").write_text(f"{quoting}Both ends.\n")
+        repo.finish_merge("Merge the laptop", ["guide.md"])
+        assert not repo.merging()
+
     def test_what_is_unmerged_and_what_is_marked_are_told_apart(self, instance, laptop):
         (laptop / "corpus" / "call.md").write_text("Theirs.\n")
         Git(laptop).commit("theirs", ["corpus"])
@@ -660,8 +687,9 @@ class TestFinishingAMerge:
     def test_no_other_merge_starts_over_it(self, instance, laptop, own_git):
         repo = conflicted(instance, laptop)
         own_git(instance, "add", "lens.md")
-        with pytest.raises(GitError):
+        with pytest.raises(GitError) as refused:
             repo.merge()
+        assert refused.value.said == "an earlier merge is not finished"
         assert repo.merging()
 
 
@@ -686,6 +714,7 @@ class TestFetchAndMerge:
             pytest.param("merge.ff", "only", id="only fast-forwards"),
             pytest.param("branch.main.mergeOptions", "--squash", id="the branch squashes"),
             pytest.param("branch.main.mergeOptions", "--no-commit", id="the branch stops short"),
+            pytest.param("branch.main.mergeOptions", "-s ours", id="the branch keeps its own"),
             pytest.param("merge.verifySignatures", "true", id="only signed commits"),
         ],
     )
@@ -715,10 +744,106 @@ class TestFetchAndMerge:
         repo.merge()
         assert said(instance, "rev-parse", "HEAD") == said(laptop, "rev-parse", "HEAD")
 
+    def test_what_each_side_added_to_a_union_file_is_kept(self, instance, laptop):
+        (laptop / ".gitattributes").write_text("*.jsonl merge=union\n")
+        (laptop / "log.jsonl").write_text("1\n")
+        Git(laptop).commit("log")
+        Git(laptop).push()
+        repo = Git(instance)
+        repo.fetch()
+        repo.merge()
+        publish(laptop, "log.jsonl", "1\n2\n")
+        (instance / "log.jsonl").write_text("1\n3\n")
+        repo.commit("ours")
+        repo.fetch()
+        assert repo.merge().outcome is MergeOutcome.MERGED
+        assert (instance / "log.jsonl").read_text() == "1\n3\n2\n"
+
+    @pytest.mark.parametrize("diverged", [False, True], ids=["fast-forward", "diverged"])
+    def test_what_is_uncommitted_elsewhere_stays_as_it_is(
+        self, instance, laptop, own_git, diverged
+    ):
+        publish(laptop, "from-laptop.md", "x")
+        repo = Git(instance)
+        if diverged:
+            (instance / "ours.md").write_text("x")
+            repo.commit("ours", ["ours.md"])
+        (instance / "lens.md").write_text("Staged.\n")
+        own_git(instance, "add", "lens.md")
+        (instance / "corpus" / "call.md").write_text("Not staged.\n")
+        repo.fetch()
+        assert repo.merge().outcome is MergeOutcome.MERGED
+        assert said(instance, "status", "--porcelain") == " M corpus/call.md\nM  lens.md\n"
+
+    def test_a_hook_that_refuses_merge_commits_is_not_asked(self, instance, laptop):
+        publish(laptop, "from-laptop.md", "x")
+        (instance / "ours.md").write_text("x")
+        repo = Git(instance)
+        repo.commit("ours", ["ours.md"])
+        repo.fetch()
+        executable(instance / ".git" / "hooks" / "pre-merge-commit", "exit 1")
+        assert repo.merge().outcome is MergeOutcome.MERGED
+        assert repo.changes() == ()
+
     def test_a_conflict_names_its_paths(self, instance, laptop):
         repo = conflicted(instance, laptop)
         assert repo.unmerged() == ("lens.md",)
         assert states(repo) == {"lens.md": PathState.UNMERGED}
+
+    def test_a_conflict_is_a_persons_to_settle_whatever_the_owner_set(
+        self, instance, laptop, own_git
+    ):
+        own_git(instance, "config", "branch.main.mergeOptions", "-X theirs")
+        conflicted(instance, laptop)
+
+    def test_no_hook_stops_a_conflict_short(self, instance, laptop):
+        publish(laptop, "lens.md", "Theirs.\n")
+        (instance / "lens.md").write_text("Ours.\n")
+        repo = Git(instance)
+        repo.commit("ours", ["lens.md"])
+        repo.fetch()
+        executable(instance / ".git" / "hooks" / "reference-transaction", "exit 1")
+        assert repo.merge().conflicts == ("lens.md",)
+        assert repo.merging()
+
+    def test_a_page_deleted_here_that_both_sides_changed_is_in_conflict(self, instance, laptop):
+        publish(laptop, "lens.md", "Theirs.\n")
+        (instance / "lens.md").write_text("Ours.\n")
+        repo = Git(instance)
+        repo.commit("ours", ["lens.md"])
+        (instance / "lens.md").unlink()
+        repo.fetch()
+        merge = repo.merge()
+        assert merge.outcome is MergeOutcome.CONFLICTED
+        assert merge.conflicts == ("lens.md",)
+        assert repo.merging()
+
+    def test_a_conflict_keeps_an_edit_that_is_not_in_its_way(self, instance, laptop):
+        (instance / "corpus" / "call.md").write_text("Being written.\n")
+        conflicted(instance, laptop)
+        assert (instance / "corpus" / "call.md").read_text() == "Being written.\n"
+
+    @pytest.mark.parametrize("staged", [False, True], ids=["in the way", "staged elsewhere"])
+    def test_a_conflict_over_uncommitted_changes_is_refused_without_touching_them(
+        self, instance, laptop, own_git, staged
+    ):
+        publish(laptop, "lens.md", "Theirs.\n")
+        (instance / "lens.md").write_text("Ours.\n")
+        repo = Git(instance)
+        repo.commit("ours", ["lens.md"])
+        path = "corpus/call.md" if staged else "lens.md"
+        (instance / path).write_text("Being written.\n")
+        if staged:
+            own_git(instance, "add", path)
+        written, listed = (instance / path).stat(), repo.changes()
+        repo.fetch()
+        with pytest.raises(GitError) as refused:
+            repo.merge()
+        assert refused.value.said.endswith(f"uncommitted: {path}")
+        # Git's own refusal writes such a file again, by way of what was committed.
+        assert (instance / path).stat() == written
+        assert repo.changes() == listed
+        assert not repo.merging()
 
     def test_a_conflict_git_remembers_resolving_is_still_a_conflict(
         self, instance, laptop, own_git
@@ -890,6 +1015,29 @@ class TestSettingAside:
         assert repo.merge().set_aside == ()
         assert not (instance / "cache").exists()
 
+    def test_one_the_same_as_a_conflicting_merges_does_not_hold_it_up(
+        self, instance, laptop, owner_ignores
+    ):
+        owner_ignores("*.gz")
+        publish(laptop, "export.gz", "The same.\n")
+        (instance / "export.gz").write_text("The same.\n")
+        conflicted(instance, laptop)
+
+    @pytest.mark.parametrize("theirs", ["Theirs.\n", "Ours, ignored.\n"], ids=["other", "same"])
+    def test_one_whose_name_differs_in_case_alone_is_kept(
+        self, instance, laptop, owner_ignores, theirs
+    ):
+        if tells_case_apart(instance):
+            pytest.skip("this disk tells names apart by case")
+        owner_ignores("export.gz")
+        publish(laptop, "Export.gz", theirs)
+        (instance / "export.gz").write_text("Ours, ignored.\n")
+        repo = Git(instance, now=lambda: NOW)
+        repo.fetch()
+        assert repo.merge().set_aside == (f"{self.ASIDE}/export.gz",)
+        assert (instance / self.ASIDE / "export.gz").read_text() == "Ours, ignored.\n"
+        assert (instance / "Export.gz").read_text() == theirs
+
     def test_one_where_the_merge_needs_a_directory_is_kept(self, instance, laptop, owner_ignores):
         owner_ignores("exports")
         (laptop / "exports").mkdir()
@@ -1025,6 +1173,31 @@ def offline(tmp_path: Path, instance: Path, laptop: Path, own_git, monkeypatch) 
     return switch
 
 
+STOPS = "kill -INT $TESTS; sleep 60"
+
+
+@pytest.fixture
+def moments(
+    tmp_path: Path, monkeypatch, shim: Callable[[str, str], None], signer: Callable[[str], None]
+) -> dict[str, Callable[[str], None]]:
+    """Each moment of the instance's merge, with how to have a script run at it, once."""
+    monkeypatch.setenv("TESTS", str(os.getpid()))
+    once = "[ -e .git/once ] || {{ touch .git/once; {}; }}".format
+    hooks = tmp_path / "instance" / ".git" / "hooks"
+    # Asked about every reference git changes, before and after it does.
+    moving = '[ "$1" = prepared ] && grep -q refs/heads/main || exit 0\n'
+    return {
+        "while it is worked out": lambda script: shim("merge-tree", once(script)),
+        "while it is signed": lambda script: signer(f"{once(script)}\n{SIGNS}"),
+        "as git starts": lambda script: shim("merge", once(script)),
+        "among the files": lambda script: executable(tmp_path / "smudge", f"{once(script)}\ncat"),
+        "as HEAD moves": lambda script: executable(
+            hooks / "reference-transaction", moving + once(script)
+        ),
+        "once it has": lambda script: executable(hooks / "post-merge", once(script)),
+    }
+
+
 class TestAMergeThatDies:
     @pytest.mark.parametrize("diverged", [False, True], ids=["fast-forward", "diverged"])
     def test_what_it_wrote_is_put_back_and_it_goes_through_later(
@@ -1071,6 +1244,19 @@ class TestAMergeThatDies:
             Git(instance).merge()
         assert content(instance) == before
 
+    @pytest.mark.parametrize("ignored", [True, False], ids=["ignored", "untracked"])
+    def test_a_file_where_the_merge_needs_a_directory_is_as_it_was(
+        self, instance, offline, owner_ignores, ignored
+    ):
+        del offline
+        owner_ignores("aside" if ignored else "*.zip")
+        (instance / "aside").write_text("")
+        before = content(instance)
+        with pytest.raises(GitError) as failed:
+            Git(instance).merge()
+        assert "put back" not in failed.value.said
+        assert content(instance) == before
+
     def test_a_page_deleted_here_and_not_committed_is_still_deleted(self, instance, offline):
         del offline
         (instance / "corpus" / "call.md").unlink()
@@ -1081,37 +1267,116 @@ class TestAMergeThatDies:
         assert content(instance) == before
         assert states(repo) == {"corpus/call.md": PathState.DELETED}
 
-    def test_a_file_someone_untracked_meanwhile_stays_untracked(self, instance, laptop):
+    def test_a_file_someone_untracked_meanwhile_stays_untracked(self, instance, laptop, shim):
         publish(laptop, "lens.md", "Theirs.\n")
-        (instance / "ours.md").write_text("x")
         repo = Git(instance)
-        repo.commit("ours", ["ours.md"])
         repo.fetch()
-        executable(
-            instance / ".git" / "hooks" / "pre-merge-commit",
-            "git rm -q --cached lens.md; exit 1",
-        )
-        with pytest.raises(GitError) as failed:
+        before = content(instance)
+        shim("merge", "git rm -q --cached lens.md")
+        with pytest.raises(GitError):
             repo.merge()
-        assert failed.value.said.endswith("left as they are: lens.md")
-        assert said(instance, "ls-files").split() == ["corpus/call.md", "ours.md"]
+        assert content(instance) == before
+        assert said(instance, "ls-files") == "corpus/call.md\n"
 
-    def test_a_link_to_a_repository_the_other_machine_recorded_is_taken_back(
-        self, instance, laptop, own_git
+    def test_a_file_someone_deleted_and_staged_meanwhile_stays_deleted(
+        self, instance, laptop, shim
+    ):
+        publish(laptop, "lens.md", "Theirs.\n")
+        repo = Git(instance)
+        repo.fetch()
+        shim("merge", "git rm -q lens.md")
+        with pytest.raises(GitError):
+            repo.merge()
+        assert states(repo) == {"lens.md": PathState.DELETED}
+
+    def test_a_link_to_a_repository_the_other_machine_recorded_is_no_hindrance(
+        self, instance, laptop, offline, own_git
     ):
         embed(laptop, own_git, "clone")
         own_git(laptop, "add", "clone")
         own_git(laptop, "commit", "-q", "-m", "link")
-        publish(laptop, "from-laptop.md", "x")
-        (instance / "ours.md").write_text("x")
+        own_git(laptop, "push", "-q")
         repo = Git(instance)
-        repo.commit("ours", ["ours.md"])
         repo.fetch()
-        executable(instance / ".git" / "hooks" / "pre-merge-commit", "exit 1")
-        with pytest.raises(GitError):
+        before = content(instance)
+        with pytest.raises(GitError) as failed:
             repo.merge()
-        assert not (instance / "from-laptop.md").exists()
+        assert "left as they are" not in failed.value.said
+        assert content(instance) == before
         assert said(instance, "status", "--porcelain") == ""
+        offline.unlink()
+        assert repo.merge().outcome is MergeOutcome.MERGED
+
+    @pytest.mark.parametrize("edited", [False, True], ids=["moved alone", "edited too"])
+    def test_a_rename_of_case_alone_is_undone(self, instance, laptop, offline, own_git, edited):
+        if tells_case_apart(instance):
+            pytest.skip("this disk tells names apart by case")
+        own_git(laptop, "mv", "lens.md", "Lens.md")
+        if edited:
+            (laptop / "Lens.md").write_text("Theirs.\n")
+        own_git(laptop, "commit", "-q", "-a", "-m", "rename")
+        own_git(laptop, "push", "-q")
+        repo = Git(instance)
+        repo.fetch()
+        before = content(instance)
+        with pytest.raises(GitError) as failed:
+            repo.merge()
+        assert "left as they are" not in failed.value.said
+        assert content(instance) == before
+        assert repo.changes() == ()
+        offline.unlink()
+        assert repo.merge().outcome is MergeOutcome.MERGED
+        assert content(instance)["Lens.md"] == (laptop / "Lens.md").read_bytes()
+
+    def test_a_rename_of_case_alone_git_refuses_leaves_the_page(self, instance, laptop, own_git):
+        if tells_case_apart(instance):
+            pytest.skip("this disk tells names apart by case")
+        own_git(laptop, "mv", "lens.md", "Lens.md")
+        (laptop / "Lens.md").write_text("Theirs.\n")
+        own_git(laptop, "commit", "-q", "-a", "-m", "rename")
+        publish(laptop, "corpus/call.md", "Theirs.\n")
+        (instance / "corpus" / "call.md").write_text("Being written.\n")
+        before = content(instance)
+        repo = Git(instance)
+        repo.fetch()
+        with pytest.raises(GitError) as failed:
+            repo.merge()
+        assert "left as they are" not in failed.value.said
+        assert content(instance) == before
+
+    def test_an_ignored_file_whose_name_differs_in_case_alone_is_put_back(
+        self, instance, offline, owner_ignores
+    ):
+        del offline
+        if tells_case_apart(instance):
+            pytest.skip("this disk tells names apart by case")
+        owner_ignores("Export.gz")
+        (instance / "aside").mkdir()
+        (instance / "aside" / "Export.gz").write_text("Ours, ignored.\n")
+        before = content(instance)
+        with pytest.raises(GitError):
+            Git(instance).merge()
+        assert content(instance) == before
+
+    @pytest.mark.usefixtures("offline")
+    @pytest.mark.parametrize("ends", ["exit 1", STOPS], ids=["fails", "is stopped"])
+    @pytest.mark.parametrize("style", ["merge", "zdiff3"])
+    def test_one_that_would_conflict_is_put_back_until_it_has(
+        self, instance, own_git, moments, ends, style
+    ):
+        own_git(instance, "config", "merge.conflictStyle", style)
+        (instance / "corpus" / "call.md").write_text("Ours.\n")
+        repo = Git(instance)
+        repo.commit("ours", ["corpus"])
+        before = content(instance)
+        moments["among the files"](ends)
+        with pytest.raises((GitError, KeyboardInterrupt)) as failed:
+            repo.merge()
+        assert "left as they are" not in str(failed.value)
+        assert content(instance) == before
+        assert repo.changes() == ()
+        assert not repo.merging()
+        assert repo.merge().conflicts == ("corpus/call.md",)
 
     def test_one_stopped_once_it_was_in_conflict_stays_in_conflict(
         self, instance, laptop, shim, monkeypatch
@@ -1132,6 +1397,50 @@ class TestAMergeThatDies:
         assert repo.merging()
         assert repo.unmerged() == ("lens.md",)
 
+    @pytest.mark.usefixtures("offline")
+    @pytest.mark.parametrize("ends", ["exit 1", STOPS], ids=["fails", "is stopped"])
+    def test_a_file_git_had_opened_and_not_written_is_put_back(self, instance, moments, ends):
+        before = content(instance)
+        moments["among the files"](f": > corpus/call.md; : > corpus/new.md; {ends}")
+        with pytest.raises((GitError, KeyboardInterrupt)) as failed:
+            Git(instance).merge()
+        assert "left as they are" not in str(failed.value)
+        assert content(instance) == before
+        assert Git(instance).changes() == ()
+
+    def test_one_stopped_before_it_said_whose_merge_it_is_can_be_finished(
+        self, instance, laptop, moments
+    ):
+        publish(laptop, "lens.md", "Theirs.\n")
+        (instance / "lens.md").write_text("Ours.\n")
+        repo = Git(instance)
+        repo.commit("ours", ["lens.md"])
+        repo.fetch()
+        # Git writes the index first, then these.
+        moments["as git starts"](f'"$REAL_GIT" "$@"; rm .git/MERGE_HEAD .git/MERGE_MODE; {STOPS}')
+        with pytest.raises(KeyboardInterrupt):
+            repo.merge()
+        (instance / "lens.md").write_text("Both.\n")
+        repo.finish_merge("Merge the laptop", ["lens.md"])
+        assert said(instance, "rev-parse", "HEAD^2") == said(laptop, "rev-parse", "HEAD")
+
+    def test_somebody_elses_conflict_is_not_taken_for_the_merges(
+        self, instance, laptop, own_git, moments
+    ):
+        (instance / "corpus" / "call.md").write_text("Stashed.\n")
+        own_git(instance, "stash")
+        (instance / "corpus" / "call.md").write_text("Ours.\n")
+        (instance / "lens.md").write_text("Ours.\n")
+        repo = Git(instance)
+        repo.commit("ours")
+        publish(laptop, "lens.md", "Theirs.\n")
+        repo.fetch()
+        moments["as git starts"]("git stash pop -q")
+        with pytest.raises(GitError):
+            repo.merge()
+        assert repo.unmerged() == ("corpus/call.md",)
+        assert not repo.merging()
+
     @pytest.mark.parametrize("ends", ["exit 1", "kill -INT $TESTS; sleep 60"])
     def test_what_a_session_saves_meanwhile_is_kept(
         self, tmp_path, instance, offline, monkeypatch, ends
@@ -1147,7 +1456,7 @@ class TestAMergeThatDies:
         assert content(instance) == before | dict.fromkeys(saved, b"Session.\n")
         if isinstance(failed.value, GitError):
             assert failed.value.said.endswith(
-                "left as they are: corpus/new.md, media/later/b.mp4, corpus/call.md"
+                "left as they are: corpus/call.md, corpus/new.md, media/later/b.mp4"
             )
 
     @pytest.mark.parametrize("diverged", [False, True], ids=["fast-forward", "diverged"])
@@ -1213,68 +1522,52 @@ class TestAMergeThatDies:
         assert content(instance) == before
         assert Git(instance).changes() == ()
 
-    def test_a_merge_commit_a_hook_refuses_is_taken_back_around_a_session(self, instance, laptop):
-        (laptop / ".gitattributes").write_text("*.jsonl merge=union\n")
+    def test_what_a_diverged_merge_wrote_is_put_back_around_a_session(
+        self, tmp_path, instance, laptop, offline
+    ):
+        offline.unlink()
+        (laptop / ".gitattributes").write_text("media/** filter=media\n*.jsonl merge=union\n")
         (laptop / "log.jsonl").write_text("1\n")
+        (laptop / "renamed.md").write_text("x")
         Git(laptop).commit("log")
-        publish(laptop, "renamed.md", "x")
+        Git(laptop).push()
         repo = Git(instance)
         repo.fetch()
         repo.merge()
         (laptop / "log.jsonl").write_text("1\n2\n")
         (laptop / "renamed.md").unlink()
+        (laptop / "edited.md").write_text("x")
+        (laptop / "media" / "item" / "c.mp4").write_text("a third not here\n")
         Git(laptop).commit("theirs")
-        publish(laptop, "from-laptop.md", "x")
-        publish(laptop, "edited.md", "x")
+        Git(laptop).push()
         (instance / "log.jsonl").write_text("1\n3\n")
         (instance / "ours.md").write_text("x")
         repo.commit("ours")
         repo.fetch()
         before = content(instance)
-        executable(
-            instance / ".git" / "hooks" / "pre-merge-commit",
-            "cat log.jsonl > .git/merged\n"
-            "for f in ours.md edited.md staged.md; do echo Session. > $f; done\n"
-            "git add edited.md staged.md\n"
-            "echo 'not today'; exit 1",
+        saves = (
+            "cat log.jsonl > .git/merged; for f in ours.md edited.md; do echo Session. > $f; done"
         )
+        executable(tmp_path / "smudge", SMUDGE.replace("exit 1", f"{saves}; exit 1"))
+        offline.touch()
         with pytest.raises(GitError) as failed:
             repo.merge()
-        assert "not today" in failed.value.said
         assert failed.value.said.endswith("left as they are: edited.md")
         assert (instance / ".git" / "merged").read_text() == "1\n3\n2\n"
-        assert not repo.merging()
-        assert content(instance) == before | dict.fromkeys(
-            ("ours.md", "edited.md", "staged.md"), b"Session.\n"
-        )
-        assert states(repo) == {
-            "ours.md": PathState.MODIFIED,
-            "edited.md": PathState.ADDED,
-            "staged.md": PathState.ADDED,
-        }
+        assert content(instance) == before | dict.fromkeys(("ours.md", "edited.md"), b"Session.\n")
+        assert states(repo) == {"ours.md": PathState.MODIFIED, "edited.md": PathState.UNTRACKED}
 
-    def test_with_a_git_too_old_to_work_it_out_everything_is_left_and_named(
-        self, instance, offline, shim
-    ):
-        shim("merge-tree", "exit 129")
-        with pytest.raises(GitError) as failed:
-            Git(instance).merge()
-        named = failed.value.said.partition("left as they are: ")[2].split(", ")
-        assert "corpus/call.md" in named
-        assert "corpus/new.md" in named
-        assert (instance / "corpus" / "call.md").read_text() == "Theirs.\n"
+    def test_a_file_someone_staged_meanwhile_stays_staged(self, instance, offline, shim):
         offline.unlink()
-
-    def test_with_a_git_too_old_to_work_it_out_a_merge_still_goes_through(
-        self, instance, laptop, shim
-    ):
-        publish(laptop, "from-laptop.md", "x")
-        shim("merge-tree", "exit 129")
         repo = Git(instance)
-        repo.fetch()
-        assert repo.merge().outcome is MergeOutcome.MERGED
+        shim("merge", "echo Session. > corpus/new.md && git add corpus/new.md")
+        with pytest.raises(GitError) as failed:
+            repo.merge()
+        assert failed.value.said.endswith("left as they are: corpus/new.md")
+        assert states(repo) == {"corpus/new.md": PathState.ADDED}
+        assert (instance / "corpus" / "new.md").read_text() == "Session.\n"
 
-    def test_what_cannot_be_put_back_is_said_with_where_what_was_aside_is(
+    def test_what_cannot_be_put_back_is_named_and_the_rest_is(
         self, tmp_path, instance, offline, owner_ignores
     ):
         del offline
@@ -1282,12 +1575,73 @@ class TestAMergeThatDies:
         (instance / "aside").mkdir()
         (instance / "aside" / "export.gz").write_text("Ours, ignored.\n")
         executable(tmp_path / "smudge", "exit 1")
+        before = content(instance)
         with pytest.raises(GitError) as failed:
-            Git(instance, now=lambda: NOW).merge()
+            Git(instance).merge()
         assert "could not all be put back" in failed.value.said
-        place = "cache/set-aside/2026-12-22T054100.000000Z/aside/export.gz"
-        assert failed.value.said.endswith(f"still set aside: {place}")
-        assert (instance / place).read_text() == "Ours, ignored.\n"
+        assert failed.value.said.endswith("still missing: media/item/a.mp4")
+        del before["media/item/a.mp4"]
+        assert content(instance) == before
+
+    def test_with_a_git_too_old_to_work_it_out_a_fast_forward_is_the_same(
+        self, instance, offline, shim
+    ):
+        shim("merge-tree", "exit 129")
+        before = content(instance)
+        repo = Git(instance)
+        with pytest.raises(GitError):
+            repo.merge()
+        assert content(instance) == before
+        offline.unlink()
+        assert repo.merge().outcome is MergeOutcome.MERGED
+
+    def test_with_a_git_too_old_to_work_it_out_what_diverged_merges_in_the_tree(
+        self, instance, laptop, shim, signer
+    ):
+        publish(laptop, "from-laptop.md", "x")
+        (instance / "ours.md").write_text("x")
+        repo = Git(instance)
+        ours = repo.commit("ours", ["ours.md"])
+        repo.fetch()
+        signer(SIGNS)
+        shim("merge-tree", "exit 129")
+        assert repo.merge().outcome is MergeOutcome.MERGED
+        assert said(instance, "log", "-1", "--format=%P|%s") == (
+            f"{ours} {said(laptop, 'rev-parse', 'HEAD').strip()}"
+            "|Merge remote-tracking branch 'origin/main'\n"
+        )
+        assert signed(instance, "HEAD")
+        assert repo.changes() == ()
+
+    def test_with_a_git_too_old_to_work_it_out_a_conflict_is_still_one(
+        self, instance, laptop, shim
+    ):
+        shim("merge-tree", "exit 129")
+        conflicted(instance, laptop)
+
+    def test_with_a_git_too_old_to_work_it_out_nothing_is_put_back_and_it_says_so(
+        self, instance, offline, shim
+    ):
+        del offline
+        (instance / "ours.md").write_text("x")
+        repo = Git(instance)
+        repo.commit("ours", ["ours.md"])
+        shim("merge-tree", "exit 129")
+        with pytest.raises(GitError) as failed:
+            repo.merge()
+        assert "smudge filter media failed" in failed.value.said
+        assert failed.value.said.endswith("so nothing was put back")
+        assert (instance / "corpus" / "call.md").read_text() == "Theirs.\n"
+
+    def test_what_git_cannot_merge_at_all_is_an_error(self, instance, own_git):
+        own_git(instance, "checkout", "-q", "--orphan", "fresh")
+        own_git(instance, "commit", "-q", "-m", "a history of its own")
+        own_git(instance, "branch", "-M", "main")
+        before = content(instance)
+        with pytest.raises(GitError) as failed:
+            Git(instance).merge()
+        assert "unrelated histories" in failed.value.said
+        assert content(instance) == before
 
     def test_lfs_media_that_cannot_be_downloaded_comes_in_as_its_pointer(
         self, tmp_path, instance, laptop, own_git
@@ -1314,6 +1668,173 @@ class TestAMergeThatDies:
         os.utime(instance / "media" / "clip.mp4", (0, 0))
         assert repo.changes() == ()
         assert repo.commit("nothing of it", ["media"]) is None
+
+
+class TestAMergeStoppedOrOvertaken:
+    @pytest.mark.usefixtures("offline")
+    @pytest.mark.parametrize(
+        ("moment", "diverged"),
+        [
+            pytest.param("while it is worked out", True, id="while it is worked out"),
+            pytest.param("while it is signed", True, id="while it is signed"),
+            pytest.param("as git starts", False, id="as git starts, fast-forward"),
+            pytest.param("as git starts", True, id="as git starts, diverged"),
+            pytest.param("among the files", False, id="among the files, fast-forward"),
+            pytest.param("among the files", True, id="among the files, diverged"),
+        ],
+    )
+    def test_a_stop_before_head_moves_leaves_the_tree_as_it_was(
+        self, instance, moments, moment, diverged
+    ):
+        repo = Git(instance)
+        if diverged:
+            (instance / "ours.md").write_text("x")
+            repo.commit("ours", ["ours.md"])
+        before, head = content(instance), said(instance, "rev-parse", "HEAD")
+        moments[moment](STOPS)
+        with pytest.raises(KeyboardInterrupt):
+            repo.merge()
+        assert content(instance) == before
+        assert said(instance, "rev-parse", "HEAD") == head
+        assert said(instance, "status", "--porcelain") == ""
+        assert not repo.merging()
+
+    @pytest.mark.usefixtures("offline")
+    def test_a_second_stop_waits_until_the_first_has_been_put_right(
+        self, tmp_path, instance, moments
+    ):
+        before = content(instance)
+        moments["among the files"](STOPS)
+        smudge = tmp_path / "smudge"
+        again = "touch .git/twice; kill -INT $TESTS; sleep 1"
+        executable(
+            smudge,
+            f"[ ! -e .git/once ] || [ -e .git/twice ] || {{ {again}; }}\n{smudge.read_text()}",
+        )
+        with pytest.raises(KeyboardInterrupt):
+            Git(instance).merge()
+        assert (instance / ".git" / "twice").exists()
+        assert content(instance) == before
+        assert said(instance, "status", "--porcelain") == ""
+
+    @pytest.mark.usefixtures("offline")
+    @pytest.mark.parametrize("diverged", [False, True], ids=["fast-forward", "diverged"])
+    @pytest.mark.parametrize("moment", ["as HEAD moves", "once it has"])
+    def test_a_stop_from_then_on_leaves_all_of_the_merge(
+        self, instance, laptop, moments, moment, diverged
+    ):
+        repo = Git(instance)
+        ours = {}
+        if diverged:
+            ours = {"ours.md": b"x"}
+            (instance / "ours.md").write_text("x")
+            repo.commit("ours", ["ours.md"])
+        (instance.parent / "offline").unlink()
+        moments[moment](STOPS)
+        with pytest.raises(KeyboardInterrupt):
+            repo.merge()
+        assert content(instance) == content(laptop) | ours
+        assert said(instance, "status", "--porcelain") == ""
+        assert repo.merge().outcome is MergeOutcome.CURRENT
+
+    @pytest.mark.parametrize("diverged", [False, True], ids=["fast-forward", "diverged"])
+    def test_one_out_of_time_once_it_was_in_has_merged(
+        self, instance, laptop, monkeypatch, moments, diverged
+    ):
+        publish(laptop, "from-laptop.md", "x")
+        (instance / "ours.md").write_text("x")
+        repo = Git(instance)
+        if diverged:
+            repo.commit("ours", ["ours.md"])
+        repo.fetch()
+        moments["once it has"]("sleep 60")
+        monkeypatch.setattr(run_git, "_LONG_LIMIT", 2)
+        assert repo.merge().outcome is MergeOutcome.MERGED
+        assert (instance / "from-laptop.md").exists()
+
+    def test_nothing_is_put_back_when_where_head_is_cannot_be_read(self, instance, laptop, shim):
+        publish(laptop, "lens.md", "Theirs.\n")
+        repo = Git(instance)
+        repo.fetch()
+        executable(instance / ".git" / "hooks" / "post-merge", "touch .git/merged")
+        shim("merge-base", "[ ! -e .git/merged ] || exit 128")
+        with pytest.raises(GitError) as failed:
+            repo.merge()
+        assert "git merge-base" in str(failed.value)
+        assert (instance / "lens.md").read_text() == "Theirs.\n"
+        assert said(instance, "status", "--porcelain") == ""
+
+    @pytest.mark.parametrize("diverged", [False, True], ids=["fast-forward", "diverged"])
+    @pytest.mark.parametrize("name", ["capture.md", "from-laptop.md"], ids=["its own", "the same"])
+    def test_a_commit_that_lands_first_is_merged_with(
+        self, instance, laptop, moments, diverged, name
+    ):
+        publish(laptop, "from-laptop.md", "x\n")
+        (instance / "ours.md").write_text("x")
+        repo = Git(instance)
+        if diverged:
+            repo.commit("ours", ["ours.md"])
+        repo.fetch()
+        moments["as git starts"](f"echo x > {name}; git add {name}; git commit -q -m capture")
+        assert repo.merge().outcome is MergeOutcome.MERGED
+        assert said(instance, "log", "-1", "--format=%s", "HEAD^1") == "capture\n"
+        assert said(instance, "rev-parse", "HEAD^2") == said(laptop, "rev-parse", "HEAD")
+        assert {name, "from-laptop.md"} <= content(instance).keys()
+        assert states(repo) == ({} if diverged else {"ours.md": PathState.UNTRACKED})
+
+    def test_a_merge_somebody_else_makes_first_is_current(
+        self, instance, laptop, owner_ignores, moments
+    ):
+        owner_ignores("*.gz")
+        publish(laptop, "export.gz", "Theirs.\n")
+        (instance / "export.gz").write_text("Ours, ignored.\n")
+        (instance / "ours.md").write_text("x")
+        repo = Git(instance, now=lambda: NOW)
+        repo.commit("ours", ["ours.md"])
+        repo.fetch()
+        moments["as git starts"]('"$REAL_GIT" merge -q --no-edit origin/main')
+        merge = repo.merge()
+        assert merge.outcome is MergeOutcome.CURRENT
+        assert merge.set_aside == (f"{TestSettingAside.ASIDE}/export.gz",)
+        assert (instance / merge.set_aside[0]).read_text() == "Ours, ignored.\n"
+
+    def test_one_overtaken_every_time_gives_up_and_leaves_nothing(self, instance, laptop, shim):
+        publish(laptop, "from-laptop.md", "x")
+        repo = Git(instance)
+        repo.fetch()
+        shim("merge", "git commit -q --allow-empty -m capture")
+        with pytest.raises(GitError) as failed:
+            repo.merge()
+        assert "another commit landed" in failed.value.said
+        assert said(instance, "log", "--format=%s") == "capture\ncapture\ncapture\nfirst\n"
+        assert said(instance, "status", "--porcelain") == ""
+        assert not (instance / "from-laptop.md").exists()
+
+    @pytest.mark.parametrize("diverged", [False, True], ids=["fast-forward", "diverged"])
+    def test_one_that_could_not_move_head_is_finished_by_the_next(
+        self, instance, laptop, monkeypatch, diverged
+    ):
+        monkeypatch.setattr(run_git, "_LOCK_RETRIES", 2)
+        publish(laptop, "lens.md", "Theirs.\n")
+        publish(laptop, "from-laptop.md", "x")
+        ours = {}
+        repo = Git(instance, sleep=lambda _: None)
+        if diverged:
+            ours = {"ours.md": b"x"}
+            (instance / "ours.md").write_text("x")
+            repo.commit("ours", ["ours.md"])
+        repo.fetch()
+        # What a git killed as it moved a branch leaves behind.
+        lock = instance / ".git" / "refs" / "heads" / "main.lock"
+        lock.touch()
+        with pytest.raises(GitError) as failed:
+            repo.merge()
+        assert "main.lock" in failed.value.said
+        assert content(instance) == content(laptop) | ours
+        lock.unlink()
+        assert repo.merge().outcome is MergeOutcome.MERGED
+        assert content(instance) == content(laptop) | ours
+        assert repo.changes() == ()
 
 
 class TestPush:
@@ -1608,6 +2129,40 @@ class TestUnattended:
             Git(alone).commit("slow", ["lens.md"])
         assert ends(int((alone / ".git" / "hook-pid").read_text()))
 
+    def test_a_stop_as_git_starts_stops_that_git(self, alone):
+        def stop(frame: types.FrameType, event: str, called: object) -> None:
+            del frame
+            if event == "c_return" and getattr(called, "__name__", "") == "fork_exec":
+                sys.setprofile(None)
+                os.kill(os.getpid(), signal.SIGINT)
+
+        sys.setprofile(stop)
+        with pytest.raises(KeyboardInterrupt):
+            Git(alone).changes()
+        # It is no longer a child of this process, running or ended.
+        with pytest.raises(ChildProcessError):
+            os.waitpid(-1, os.WNOHANG)
+
+    def test_a_stop_at_any_moment_of_the_waiting_ends_it(self, alone):
+        stopped = threading.Event()
+
+        def stop(frame: types.FrameType, event: str, called: object) -> None:
+            # As a signal does that comes the moment subprocess has taken the
+            # lock it waits under, and has yet to see to giving it back.
+            taken = event == "c_return" and getattr(called, "__name__", "") == "acquire"
+            if taken and frame.f_code.co_name == "_wait":
+                sys.setprofile(None)
+                raise KeyboardInterrupt
+
+        def ask() -> None:
+            sys.setprofile(stop)
+            with pytest.raises(KeyboardInterrupt):
+                Git(alone).changes()
+            stopped.set()
+
+        threading.Thread(target=ask, daemon=True).start()
+        assert stopped.wait(20)
+
     def test_what_a_hook_leaves_running_is_not_waited_for(self, alone, monkeypatch):
         monkeypatch.setattr(run_git, "_LONG_LIMIT", 10)
         executable(
@@ -1712,6 +2267,7 @@ class TestSigning:
         assert not signed(instance, commit)
         repo.fetch()
         assert repo.merge().outcome is MergeOutcome.MERGED
+        assert not signed(instance, "HEAD")
         assert not repo.merging()
         assert repo.changes() == ()
         assert not list((instance / ".git").rglob("*.lock"))
@@ -1755,9 +2311,7 @@ class TestSigning:
         assert said(alone, "rev-parse", "HEAD^").strip() == commit
         assert not signed(alone, "HEAD")
 
-    def test_one_that_lands_on_a_merge_before_the_signing_is_left_alone(
-        self, instance, laptop, signer
-    ):
+    def test_one_that_lands_on_a_merge_is_left_alone(self, instance, laptop, signer):
         publish(laptop, "from-laptop.md", "x")
         (instance / "ours.md").write_text("x")
         repo = Git(instance)
@@ -1768,6 +2322,7 @@ class TestSigning:
         assert repo.merge().outcome is MergeOutcome.MERGED
         assert said(instance, "log", "-1", "--format=%an|%s") == "James Carter|capture\n"
         assert not signed(instance, "HEAD")
+        assert signed(instance, "HEAD^")
 
 
 # Another process's commit, made while the hook runs.
