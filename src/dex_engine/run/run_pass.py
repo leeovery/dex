@@ -7,7 +7,8 @@ injected, so a test drives a whole pass with nothing of the world in it.
 
 Another session may be working in the instance at the same time. Between
 the check for leftovers and the last commit, the pass commits only what it
-wrote itself.
+wrote itself. Before it, a session back from its list has everything in the
+tree committed as its work.
 """
 
 import contextlib
@@ -15,6 +16,7 @@ import dataclasses
 import datetime
 import functools
 import re
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from importlib.resources.abc import Traversable
@@ -35,12 +37,14 @@ from dex_engine.pipeline.results import RunResult
 from dex_engine.pipeline.run import RunContext, run_result
 from dex_engine.pipeline.types import Config, Instance, Need
 from dex_engine.render import kernel, surfaces
-from dex_engine.run import health, jobs, memory, state, tree
-from dex_engine.run.branch import astray
+from dex_engine.run import handover, health, jobs, memory, state, tree
+from dex_engine.run.branch import astray, misplaced
 from dex_engine.run.git import Change, Git, GitError, MergeOutcome, PathState, PushOutcome
+from dex_engine.run.handover import Reckoning
 from dex_engine.run.jobs import Job, JobKind, one_line
 from dex_engine.run.listing import Left, what_is_left
 from dex_engine.run.lock import LockHeldError, PassLock
+from dex_engine.run.unfinished import file_unfinished
 from dex_engine.sync import SyncResult, switch_row
 
 __all__ = ["PassResult", "Seams", "run_pass"]
@@ -97,13 +101,22 @@ class _Pass:
     each capture that became an item to the item's id, and ``pushed`` counts
     the commits that reached the origin, an earlier run's included.
     ``push_refused`` is why the last push did not land, while none has since.
+    ``back`` says a session came back from its list, ``worked_on`` what it
+    was given, ``None`` when no list was open, and ``its_work`` the subject its
+    work was committed under. ``reckonings`` are what each step made of the
+    jobs it found, and ``closed`` what a session's word alone closed.
+    ``unfiled_before`` is what earlier passes could not file, ``filed`` says
+    what became of what this one did, and ``unchecked`` are the jobs handed
+    out that it ended too early to check, as ``cut_short`` says it may have.
     """
 
     instance: Instance
     seams: Seams
     lock: PassLock
     asked_to_check: bool
+    back: bool
     remembered: memory.Memory
+    unfiled_before: tuple[memory.Unfinished, ...]
     doing: str = "Starting"
     resumed: bool = False
     synced: SyncResult | None = None
@@ -118,13 +131,20 @@ class _Pass:
     committed: int = 0
     pushed: int = 0
     push_refused: str | None = None
+    worked_on: tuple[memory.Job, ...] | None = None
+    its_work: str | None = None
+    closed: tuple[memory.Job, ...] = ()
+    reckonings: list[Reckoning] = field(default_factory=list)
     jobs: list[Job] = field(default_factory=list)
+    filed: tuple[str, ...] = ()
+    unchecked: tuple[memory.Job, ...] = ()
     wrong: list[str] = field(default_factory=list)
     failed: bool = False
+    cut_short: bool = False
 
 
 def run_pass(
-    instance: Instance, seams: Seams, *, asked_to_check: bool = False
+    instance: Instance, seams: Seams, *, asked_to_check: bool = False, back: bool = False
 ) -> PassResult | None:
     """Make one pass over ``instance``.
 
@@ -132,6 +152,8 @@ def run_pass(
         instance: The instance.
         seams: Everything the pass reaches outside it through.
         asked_to_check: The health check is due now, and always a job.
+        back: A session is back from the list it was given: what is in the
+            tree is its work.
 
     Returns:
         How it ended, or ``None`` where sync re-executed the command at a
@@ -140,19 +162,22 @@ def run_pass(
     try:
         lock = PassLock.take(instance.root, now=seams.now(), doing="starting")
     except LockHeldError as held:
-        return PassResult(report=_busy(held), exit_code=0)
+        return PassResult(report=_busy(held, back=back), exit_code=0)
     with lock:
+        remembered = memory.read(instance.cache_dir).memory
         p = _Pass(
             instance=instance,
             seams=seams,
             lock=lock,
             asked_to_check=asked_to_check,
-            remembered=memory.read(instance.cache_dir).memory,
+            back=back,
+            remembered=remembered,
+            unfiled_before=remembered.unfiled,
         )
         _take_steps(p)
         if p.resumed:
             return None
-        _remember_the_check_handed_out(p)
+        _hand_out(p)
         return PassResult(
             report=surfaces.render("run-report", _payload(p)),
             exit_code=1 if _unwell(p) else 0,
@@ -167,9 +192,13 @@ def _take_steps(p: _Pass) -> None:
             stopping = step(p)
             if stopping:
                 p.jobs = list(stopping)
+                p.cut_short = True
+                # Nothing more is committed over the job it stopped at.
+                _file_what_ran_out(p, p.instance.cache_dir)
             if stopping or p.resumed:
                 return
     except Exception as e:  # noqa: BLE001 — the pass's one edge: what fails is reported, never a traceback
+        p.cut_short = True
         broken = _state_that_broke_it(p, e)
         if broken:
             p.jobs = list(broken)
@@ -185,18 +214,110 @@ def _begin(p: _Pass, doing: str) -> None:
     p.seams.say(doing)
 
 
+def _still_owed(
+    p: _Pass, found: Sequence[Job], settles: Callable[[memory.Job], bool] = lambda _one: False
+) -> tuple[Job, ...]:
+    """Those of ``found`` for a session, once held against what sessions were handed.
+
+    ``settles`` says of a job handed out and not found that it is owed no longer.
+    """
+    reckoning = handover.reckon(p.remembered, found, settles=settles)
+    p.reckonings.append(reckoning)
+    _keep(p, reckoning.kept)
+    return reckoning.owed
+
+
+def _any(*kinds: JobKind) -> Callable[[memory.Job], bool]:
+    return lambda one: one.kind in kinds
+
+
 # ---------------------------------------------------------------------------
-# Before anything is built on: the checkout, the engine, and what was left behind
+# A session back from its list
 # ---------------------------------------------------------------------------
 
 
 def _open_the_memory(p: _Pass) -> tuple[Job, ...]:
-    """Date a memory that starts from nothing, and keep what was asked for before anything stops."""
+    """Date a memory that starts from nothing, and keep what was said before anything stops."""
     if p.remembered.begun is None:
         _remember(p, begun=p.seams.today())
     if p.asked_to_check:
         _remember(p, check_asked=True, check_handed=None)
+    if p.back and p.remembered.handover is not None:
+        kept, p.closed = handover.came_back(p.remembered)
+        _keep(p, kept)
+        # An earlier list's work can still be in the tree, when what this one
+        # was given is why it could not be committed.
+        lists = [given for given in handover.given(kept) if given.back]
+        p.worked_on = (*p.closed, *(one for given in lists for one in given.jobs))
     return ()
+
+
+def _settle_the_conflict(p: _Pass) -> tuple[Job, ...]:
+    """Finish the merge a session has resolved, or list what is still in conflict in it."""
+    git = p.seams.git
+    given = [one for given in handover.given(p.remembered) for one in given.jobs]
+    named = {one.subject for one in given if one.kind == JobKind.CONFLICT}
+    if not git.merging():
+        committed = git.committed_in_conflict(sorted(named)) if named else ()
+        if not committed:
+            return ()
+        wrong = dict.fromkeys(committed, "still holds conflict markers")
+        return _still_owed(p, [jobs.conflict(wrong, merging=False)], _any(JobKind.CONFLICT))
+    if not p.back or misplaced(git, p.instance.root):
+        return ()
+    _begin(p, "Finishing the merge")
+    unmerged = set(git.unmerged())
+    if any(one.kind == JobKind.BRANCH for one in p.worked_on or ()):
+        # That job names every file in conflict too.
+        named |= unmerged
+    if unmerged & _COMPILED and _recompiled(p.instance):
+        named |= _COMPILED
+    wrong = git.unsettled(named)
+    if wrong:
+        still = jobs.conflict(wrong, settled=sorted(named - wrong.keys()))
+        return _still_owed(p, [still], _any(JobKind.CONFLICT))
+    settled = sorted(named)
+    git.finish_merge(_message("merge: the pull's conflict settled", settled), settled)
+    p.committed += 1
+    return ()
+
+
+_SESSIONS_WORK = "nothing of the session's work is committed until it reads"
+
+
+def _take_the_sessions_work(p: _Pass) -> tuple[Job, ...]:
+    """Commit everything in the tree as the work of the session just back, once all of it reads."""
+    if not p.back:
+        return ()
+    _begin(p, "Taking in the session's work")
+    found = tree.uncommitted(p.seams.git)
+    unread = (*state.unreadable(p.instance), *state.unreadable_among(p.instance, found))
+    if unread:
+        repairs = [jobs.unreadable_state(one, holds_up=_SESSIONS_WORK) for one in unread]
+        return _still_owed(p, repairs)
+    subject, named = handover.work_done(p.worked_on or (), _directives_by_number(p))
+    # Every path by name, those git's status hides included: without them a
+    # file the owner's own rules ignore would come back as a leftover for good.
+    if p.seams.git.commit(_message(subject, named), sorted(found)) is not None:
+        p.its_work = subject
+        p.committed += 1
+    return ()
+
+
+def _directives_by_number(p: _Pass) -> dict[str, str]:
+    """What a commit calls each directive, which a session may have come back from undone."""
+    shipped = directives.discover() if p.seams.shipped is None else p.seams.shipped
+    undone = {one.number for one in _pending(p)}
+    return {
+        str(one.number): f"{one.number}{', not finished' if one.number in undone else ''}: "
+        f"{one.intent}"
+        for one in shipped
+    }
+
+
+# ---------------------------------------------------------------------------
+# Before anything is built on: the checkout, the engine, and what was left behind
+# ---------------------------------------------------------------------------
 
 
 def _look_at_the_checkout(p: _Pass) -> tuple[Job, ...]:
@@ -209,18 +330,17 @@ def _look_at_the_checkout(p: _Pass) -> tuple[Job, ...]:
     git = p.seams.git
     wrong = astray(git, p.instance.root)
     if not wrong:
-        return ()
+        return _still_owed(p, (), _any(JobKind.BRANCH))
     found = tree.uncommitted(git)
-    return (
-        jobs.astray(
-            p.instance,
-            wrong,
-            found,
-            hidden=tree.hidden(git, found),
-            handover=p.remembered.handover,
-            now=p.seams.now(),
-        ),
+    job = jobs.astray(
+        p.instance,
+        wrong,
+        found,
+        hidden=tree.hidden(git, found),
+        given=handover.given(p.remembered),
+        now=p.seams.now(),
     )
+    return _still_owed(p, [job])
 
 
 _SYNC_WRITES = frozenset(
@@ -290,21 +410,21 @@ def _stop_at_leftovers(p: _Pass) -> tuple[Job, ...]:
     _begin(p, "Looking for work left uncommitted")
     found = tree.uncommitted(p.seams.git)
     if not found:
-        return ()
-    return (
-        jobs.leftovers(
-            p.instance,
-            found,
-            hidden=tree.hidden(p.seams.git, found),
-            pending=_pending(p),
-            handover=p.remembered.handover,
-            now=p.seams.now(),
-        ),
+        return _still_owed(p, (), _any(JobKind.LEFTOVERS))
+    job = jobs.leftovers(
+        p.instance,
+        found,
+        hidden=tree.hidden(p.seams.git, found),
+        pending=_pending(p),
+        given=handover.given(p.remembered),
+        now=p.seams.now(),
     )
+    return _still_owed(p, [job])
 
 
 def _stop_at_anomalies(p: _Pass) -> tuple[Job, ...]:
-    return tuple(jobs.anomaly(said) for said in p.remembered.anomalies)
+    found = [jobs.anomaly(said) for said in p.remembered.anomalies]
+    return _still_owed(p, found, _any(JobKind.ANOMALY))
 
 
 # ---------------------------------------------------------------------------
@@ -320,11 +440,15 @@ _PUSH_ROUNDS = 3
 
 def _pull(p: _Pass) -> tuple[Job, ...]:
     """Merge what the origin holds, and push what an earlier run could not."""
-    if not p.seams.git.has_origin():
-        return ()
-    _begin(p, "Pulling")
-    p.seams.git.fetch()
-    return _merge(p) or _push(p)
+    if p.seams.git.has_origin():
+        _begin(p, "Pulling")
+        p.seams.git.fetch()
+        conflict = _merge(p)
+        if conflict:
+            return conflict
+    # Only now: one a session backed out of would have come up again.
+    _still_owed(p, (), _any(JobKind.CONFLICT))
+    return _push(p)
 
 
 def _merge(p: _Pass) -> tuple[Job, ...]:
@@ -335,7 +459,8 @@ def _merge(p: _Pass) -> tuple[Job, ...]:
     if _COMPILED.issuperset(merge.conflicts) and _recompiled(p.instance):
         p.seams.git.finish_merge("merge: the map and index compiled afresh", sorted(_COMPILED))
         return ()
-    return (jobs.conflict(merge.conflicts),)
+    found = jobs.conflict(dict.fromkeys(merge.conflicts))
+    return _still_owed(p, [found], _any(JobKind.CONFLICT))
 
 
 def _recompiled(instance: Instance) -> bool:
@@ -392,7 +517,7 @@ def _unpushed_commits(instance: Instance) -> int:
 def _stop_at_unreadable_state(p: _Pass) -> tuple[Job, ...]:
     """After the pull, because a merge can bring a torn line in."""
     _begin(p, "Reading the state files")
-    return _unreadable_state(p)
+    return _still_owed(p, _unreadable_state(p))
 
 
 def _unreadable_state(p: _Pass) -> tuple[Job, ...]:
@@ -406,7 +531,8 @@ def _pending(p: _Pass) -> list[Directive]:
 def _stop_at_a_directive(p: _Pass) -> tuple[Job, ...]:
     """The first pending one: the pull may have brought another machine's record of it."""
     _begin(p, "Checking for directives")
-    return tuple(jobs.directive(one) for one in _pending(p)[:1])
+    first = [jobs.directive(one) for one in _pending(p)[:1]]
+    return _still_owed(p, first, _any(JobKind.DIRECTIVE))
 
 
 def _bring_in_staged_files(p: _Pass) -> tuple[Job, ...]:
@@ -425,7 +551,7 @@ def _bring_in_staged_files(p: _Pass) -> tuple[Job, ...]:
             )
         return ()
     p.inbox = reconcile(p.instance, p.seams.github)
-    p.jobs += _lost_files(p)
+    p.jobs += _still_owed(p, _lost_files(p))
     if any(failure.capture is None for failure in p.inbox.failures):
         p.failed = True
     if not p.inbox.written:
@@ -477,12 +603,19 @@ def _take_in_captures(p: _Pass) -> tuple[Job, ...]:
     """Turn every capture into an item; one that can't be is a job, and stops no other."""
     _begin(p, "Taking in captures")
     in_use = tree.uncommitted(p.seams.git)
+    refused: list[Job] = []
     for capture in sorted(p.instance.inbox_dir.glob("*.md")):
         path = str(capture.relative_to(p.instance.root))
         # One not committed yet is another session's, half way through capturing.
         if path not in in_use and not _still_staged(capture):
-            _take_in(p, capture, path)
+            refused += _take_in(p, capture, path)
+    p.jobs += _still_owed(p, refused, functools.partial(_settled_capture, p.instance))
     return ()
+
+
+def _settled_capture(instance: Instance, one: memory.Job) -> bool:
+    """Whether ``one`` is a capture that is gone from the inbox, which is what settles it."""
+    return one.kind == JobKind.CAPTURE and not (instance.root / one.subject).exists()
 
 
 def _still_staged(capture: Path) -> bool:
@@ -494,7 +627,8 @@ def _still_staged(capture: Path) -> bool:
     return "asset" in fields and "media" not in fields
 
 
-def _take_in(p: _Pass, capture: Path, path: str) -> None:
+def _take_in(p: _Pass, capture: Path, path: str) -> list[Job]:
+    """Make an item of the capture, or say why it can't be one."""
     context = _context(p)
     try:
         item = create_item(
@@ -505,11 +639,11 @@ def _take_in(p: _Pass, capture: Path, path: str) -> None:
             shared_by=p.seams.git.added_by(path) or "owner",
         )
     except (OSError, ValueError) as e:
-        p.jobs.append(jobs.refused_capture(p.instance, path, str(e)))
-        return
+        return [jobs.refused_capture(p.instance, path, str(e))]
     p.held.update((str(item_path(p.instance, item.id).relative_to(p.instance.root)), path))
     p.taken[path] = item.id
     capture.unlink()
+    return []
 
 
 def _context(p: _Pass) -> RunContext:
@@ -583,15 +717,16 @@ def _check_health(p: _Pass) -> tuple[Job, ...]:
     """Run the health check when it is due, once no item waits, and list it if it needs a session.
 
     One a session was given stays owed, and runs again at every pass, until
-    a session logs it or it comes back needing none. It waits on the jobs
-    still listed by now, so one taken off the list before this step, because
-    nobody can finish it, holds no check up.
+    a session logs it or it comes back needing none. It runs again too once
+    a session is back from it, to see what was repaired and what was left.
+    It waits on the jobs still listed by now, so one taken off the list
+    before this step, because nobody can finish it, holds no check up.
     """
     today = p.seams.today()
     logged = health.lint_days(p.instance, today=today)
     judged = max(logged, default=None)
     _settle_the_check_handed_out(p, logged, today)
-    owed = p.remembered.check_asked or p.remembered.check_handed is not None
+    owed = p.remembered.check_asked or p.remembered.check_handed is not None or _back_from_one(p)
     if not owed and not health.due(p.remembered.last_mechanical_check, judged, today=today):
         return ()
     if any(job.kind in _BEFORE_A_CHECK for job in p.jobs):
@@ -605,13 +740,49 @@ def _check_health(p: _Pass) -> tuple[Job, ...]:
     _begin(p, "Checking the instance's health")
     outcome = _tidied(p)
     _commit(p, "health check: page headers and ledger tidied")
-    why = _why_judge(p, outcome, judged)
-    if why:
-        p.jobs.append(jobs.health_check(outcome, why=why))
-    else:
-        _remember(p, last_mechanical_check=today, check_handed=None)
-        p.health = "ran the health check: nothing failing, and nothing new to judge"
+    failing = jobs.failures(outcome)
+    new = handover.not_looked_at(p.remembered, failing)
+    left = [one for one in failing if one not in new]
+    why = _why_judge(p, len(new), judged)
+    found = jobs.health_check(outcome, why=why, left=left)
+    if p.remembered.check_handed is None:
+        # Logged since, so listing it now is no second try at the same one.
+        _keep(p, handover.check_logged(p.remembered, back=True))
+    listed = _still_owed(p, [found] if found.findings else [], _any(JobKind.CHECK))
+    if listed:
+        p.jobs += listed
+        return ()
+    _be_done_with_the_check(p, today)
+    p.health = (
+        "the health check was handed out three times and never logged, so it is next due in seven "
+        "days"
+        if why
+        else f"ran the health check: nothing {'else ' if left else ''}failing, and nothing new to "
+        "judge"
+    )
     return ()
+
+
+def _be_done_with_the_check(p: _Pass, today: datetime.date) -> None:
+    """End a check that needs no session, or that none could finish: the next is another."""
+    kept = p.remembered
+    _remember(
+        p,
+        last_mechanical_check=today,
+        check_asked=False,
+        check_handed=None,
+        tries=tuple(tries for tries in kept.tries if tries.job != jobs.CHECK),
+        set_aside=tuple(one for one in kept.set_aside if one != jobs.CHECK),
+    )
+
+
+def _back_from_one(p: _Pass) -> bool:
+    return any(
+        one.kind == JobKind.CHECK
+        for given in handover.given(p.remembered)
+        if given.back
+        for one in given.jobs
+    )
 
 
 def _settle_the_check_handed_out(
@@ -625,20 +796,41 @@ def _settle_the_check_handed_out(
         # Dated by a clock set wrong, which no line logged now would answer.
         _remember(p, check_handed=None)
     elif _logged_since(logged, handed.day) > handed.lines:
-        _remember(p, check_asked=False, check_handed=None)
+        kept = handover.check_logged(p.remembered, back=False)
+        _keep(p, dataclasses.replace(kept, check_asked=False, check_handed=None))
 
 
 def _logged_since(logged: Sequence[datetime.date], day: datetime.date) -> int:
     return sum(one >= day for one in logged)
 
 
-def _remember_the_check_handed_out(p: _Pass) -> None:
-    """Keep the day a check was first given to a session: a list that goes out, never one lost."""
-    given = any(job.kind is JobKind.CHECK for job in p.jobs)
-    if given and p.remembered.check_handed is None:
+def _hand_out(p: _Pass) -> None:
+    """Keep the list this pass ends with, for the next to hold what it finds against.
+
+    What an earlier list had on it that this pass ended too early to check
+    stays on that one. A list that can't be kept still goes out.
+    """
+    if p.cut_short:
+        lists = handover.given(p.remembered)
+        p.unchecked = tuple(one for given in lists for one in given.jobs)
+    if not p.jobs:
+        return
+    listed = dict.fromkeys(one for job in p.jobs for one in jobs.as_remembered(job))
+    check = p.remembered.check_handed
+    if check is None and any(job.kind is JobKind.CHECK for job in p.jobs):
         today = p.seams.today()
         lines = _logged_since(health.lint_days(p.instance, today=today), today)
-        _remember(p, check_handed=memory.HandedCheck(day=today, lines=lines))
+        check = memory.HandedCheck(day=today, lines=lines)
+    try:
+        _remember(
+            p,
+            handover=memory.Handover(at=p.seams.now(), jobs=tuple(listed)),
+            carried=handover.given(p.remembered),
+            check_handed=check,
+        )
+    except OSError as e:
+        p.failed = True
+        p.wrong.append(f"this list could not be remembered: {one_line(str(e))}")
 
 
 def _tidied(p: _Pass) -> LintOutcome:
@@ -662,10 +854,10 @@ def _nothing_cognitive(_need: Need, _fmt: object) -> bool:
     return False
 
 
-def _why_judge(p: _Pass, outcome: LintOutcome, judged: datetime.date | None) -> str:
+def _why_judge(p: _Pass, new: int, judged: datetime.date | None) -> str:
     """Why this check needs a session, or nothing when the code's part was all of it."""
-    if outcome.exit_code:
-        return kernel.plural(len(outcome.failures), "failure")
+    if new:
+        return kernel.plural(new, "failure")
     if p.remembered.check_asked:
         return "asked for"
     if not health.items_added_since(p.instance, judged):
@@ -679,10 +871,67 @@ def _why_judge(p: _Pass, outcome: LintOutcome, judged: datetime.date | None) -> 
 def _list_jobs(p: _Pass) -> tuple[Job, ...]:
     """Read off the instance everything it owes a session, this pass's work included."""
     _begin(p, "Listing what is left")
-    if p.enriched is not None:
-        p.left = what_is_left(_context(p), p.enriched)
-    p.jobs += p.left.jobs
+    if p.enriched is None:
+        return ()
+    p.left = what_is_left(_context(p), p.enriched, p.remembered)
+    left = dict.fromkeys((*p.remembered.left, *p.left.judged))
+    _remember(p, writing=p.left.writing, left=tuple(left))
+    p.jobs += _still_owed(p, [*p.left.jobs, *_unfit_for_lfs(p)], functools.partial(_settled, p))
     return ()
+
+
+_ON_DISK = frozenset(
+    {JobKind.WRITE_UP, JobKind.READ, JobKind.DESCRIBE, JobKind.PARKED, JobKind.REPAIR}
+)
+
+
+def _settled(p: _Pass, one: memory.Job) -> bool:
+    """Whether a job read off the instance, and not found there now, is owed no longer."""
+    if one.subject == jobs.GIT_LFS:
+        return not any(map(_still_staged, p.instance.inbox_dir.glob("*.md")))
+    return one.kind in _ON_DISK
+
+
+def _unfit_for_lfs(p: _Pass) -> list[Job]:
+    """What to do about files git took in whole, where it should have taken a pointer."""
+    waiting = sum(failure.unstaged for failure in p.inbox.failures)
+    if not waiting:
+        return []
+    installed = git_output(p.instance.root, ["lfs", "version"]) is not None
+    return [jobs.unfit_for_lfs(waiting, installed=installed)]
+
+
+def _file_the_rest(p: _Pass) -> tuple[Job, ...]:
+    """File the kinds of job this pass gave up on, and commit the record of it."""
+    if p.remembered.unfiled:
+        _file_what_ran_out(p, p.instance.state_dir)
+        p.held.add(f"state/{issues.MEMORY_FILE}")
+        _commit(p, "run: record the jobs no session could finish")
+    return ()
+
+
+def _file_what_ran_out(p: _Pass, records: Path) -> None:
+    """File each kind of job nobody could finish, once, with the record of it in ``records``.
+
+    One that can't be filed now is tried again by later passes, which say so
+    only once it is: a machine that can never file says it once.
+    """
+    waiting = p.remembered.unfiled
+    enabled = _reporting(p) if waiting else None
+    if enabled is None:
+        return
+    filing = file_unfinished(
+        waiting,
+        enabled=enabled,
+        state_dir=records,
+        engine_version=p.seams.engine_version,
+        today=p.seams.today,
+        gh=p.seams.gh,
+    )
+    _remember(p, unfiled=filing.unfiled)
+    p.filed += filing.notes
+    if any(one not in p.unfiled_before for one in waiting):
+        p.wrong += filing.trouble
 
 
 def _push_the_rest(p: _Pass) -> tuple[Job, ...]:
@@ -694,7 +943,9 @@ def _push_the_rest(p: _Pass) -> tuple[Job, ...]:
 
 _STEPS: tuple[Callable[[_Pass], tuple[Job, ...]], ...] = (
     _open_the_memory,
+    _settle_the_conflict,
     _look_at_the_checkout,
+    _take_the_sessions_work,
     _sync,
     _stop_at_leftovers,
     _stop_at_anomalies,
@@ -707,6 +958,7 @@ _STEPS: tuple[Callable[[_Pass], tuple[Job, ...]], ...] = (
     _compile_the_map,
     _list_jobs,
     _check_health,
+    _file_the_rest,
     _push_the_rest,
 )
 
@@ -738,15 +990,24 @@ def _commit(p: _Pass, subject: str, named: Iterable[str] = ()) -> None:
     """Commit what the pass holds, if anything of it changed."""
     if not p.held:
         return
-    body = "\n".join(f"- {one}" for one in named)
-    if p.seams.git.commit("\n\n".join(filter(None, (subject, body))), sorted(p.held)) is not None:
+    if p.seams.git.commit(_message(subject, named), sorted(p.held)) is not None:
         p.committed += 1
     p.held.clear()
 
 
+def _message(subject: str, named: Iterable[str]) -> str:
+    body = "\n".join(f"- {one}" for one in named)
+    return "\n\n".join(filter(None, (subject, body)))
+
+
 def _remember(p: _Pass, **said: object) -> None:
-    p.remembered = dataclasses.replace(p.remembered, **said)
-    memory.write(p.instance.cache_dir, p.remembered)
+    _keep(p, dataclasses.replace(p.remembered, **said))
+
+
+def _keep(p: _Pass, kept: memory.Memory) -> None:
+    if kept != p.remembered:
+        memory.write(p.instance.cache_dir, kept)
+        p.remembered = kept
 
 
 # What the engine raises with a message of its own: state that won't read, a
@@ -759,7 +1020,7 @@ def _state_that_broke_it(p: _Pass, e: Exception) -> tuple[Job, ...]:
     if isinstance(e, GitError) or not isinstance(e, _STATED):
         return ()
     try:
-        return _unreadable_state(p)
+        return _still_owed(p, _unreadable_state(p))
     except OSError:
         return ()
 
@@ -784,13 +1045,19 @@ def _commit_what_it_holds(p: _Pass) -> None:
         p.wrong.append(f"what the pass had done is not committed: {one_line(str(refused))}")
 
 
+def _reporting(p: _Pass) -> bool | None:
+    """Whether the owner has defects reported, or ``None`` when that can't be told."""
+    try:
+        return Config.load(p.instance.config_path).report_issues
+    except (OSError, ValueError):
+        return None
+
+
 def _file(p: _Pass, e: Exception) -> list[str]:
     """File a crash upstream, as an enrich run files a source's; what the filer did."""
-    try:
-        enabled = Config.load(p.instance.config_path).report_issues
-    except (OSError, ValueError) as unread:
-        # Whether the owner wants it filed can't be told.
-        return [f"the error below was not filed: {one_line(str(unread))}"]
+    enabled = _reporting(p)
+    if enabled is None:
+        return ["the error below was not filed, because the config will not read"]
     p.held.add(f"state/{issues.MEMORY_FILE}")
     return issues.report_errors(
         [issues.error_event(exc=e)],
@@ -808,17 +1075,26 @@ def _file(p: _Pass, e: Exception) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def _busy(held: LockHeldError) -> str:
+def _busy(held: LockHeldError, *, back: bool) -> str:
     holder = held.holder
-    said = {} if holder is None else {"since": jobs.utc_minute(holder.since), "doing": holder.doing}
+    said: dict[str, object] = {"done": True} if back else {}
+    if holder is not None:
+        said |= {"since": jobs.utc_minute(holder.since), "doing": holder.doing}
     return surfaces.render("run-report", {"busy": said})
 
 
 def _payload(p: _Pass) -> dict[str, object]:
     payload: dict[str, object] = {
         "jobs": _sections(p.jobs),
+        "closed": _closed(p),
         "did": _did(p),
         "waiting": [{"on": wait.on, "count": len(wait.urls)} for wait in p.left.waits],
+        "left": _looked_at_and_left(p),
+        "set_aside": [
+            {"kind": one.kind, "name": one_line(one.subject), "missing": list(missing)}
+            for one, missing in _set_aside(p).items()
+        ],
+        "unchecked": [{"kind": one.kind, "name": one_line(one.subject)} for one in p.unchecked],
         "owner": _for_the_owner(p),
         "wrong": _went_wrong(p),
     }
@@ -833,7 +1109,36 @@ def _payload(p: _Pass) -> dict[str, object]:
             payload["switch"] = switch_row(p.synced.switch)
     if _unwell(p):
         payload["failed"] = True
+    if p.back and p.jobs and all(one.spent for one in p.reckonings if one.owed):
+        payload["end"] = True
     return payload
+
+
+def _closed(p: _Pass) -> list[dict[str, object]]:
+    """What sessions were handed and is done, by kind."""
+    names: dict[str, list[str]] = {}
+    for one in (*p.closed, *(one for made in p.reckonings for one in made.closed)):
+        # An item can wait on a source its own session found, and the check
+        # has a line of its own.
+        waits = one.kind == JobKind.WRITE_UP and one.subject in p.left.held
+        if not waits and one != jobs.CHECK:
+            names.setdefault(one.kind, []).append(one_line(one.subject))
+    return [{"kind": kind, "names": named} for kind, named in names.items()]
+
+
+def _looked_at_and_left(p: _Pass) -> list[dict[str, object]]:
+    counts = Counter(one.kind for made in p.reckonings for one in made.left)
+    return [{"kind": kind, "count": count} for kind, count in counts.items()]
+
+
+def _set_aside(p: _Pass) -> dict[memory.Job, tuple[str, ...]]:
+    """What still stands of the jobs set aside, with what each lacks."""
+    return {
+        one: missing
+        for made in p.reckonings
+        for one, missing in made.set_aside.items()
+        if one in p.remembered.set_aside
+    }
 
 
 def _unwell(p: _Pass) -> bool:
@@ -851,7 +1156,7 @@ def _sections(left: Sequence[Job]) -> list[dict[str, object]]:
         section: dict[str, object] = {
             "kind": kind.value,
             "rows": [row for job in alike for row in job.rows],
-            "notes": [note for job in alike for note in job.notes],
+            "notes": list(dict.fromkeys(note for job in alike for note in job.notes)),
         }
         reports = [job.report for job in alike if job.report is not None]
         if reports:
@@ -861,7 +1166,8 @@ def _sections(left: Sequence[Job]) -> list[dict[str, object]]:
 
 
 def _did(p: _Pass) -> list[str]:
-    done = [] if p.synced is None else _synced(p.synced)
+    done = _said_of_lists(p)
+    done += [] if p.synced is None else _synced(p.synced)
     brought_in = _brought_in(p.inbox)
     if brought_in:
         done.append(f"brought in {kernel.plural(brought_in, 'staged file')}")
@@ -881,7 +1187,25 @@ def _did(p: _Pass) -> list[str]:
         f"moved a file git ignores out of the pull's way, to {kernel.code(place)}"
         for place in p.set_aside
     ]
-    return [*done, *_committed(p)]
+    return [*done, *p.filed, *_committed(p)]
+
+
+def _said_of_lists(p: _Pass) -> list[str]:
+    """What became of the lists sessions were given, and of the work of one that is back."""
+    said = []
+    if p.back and p.worked_on is None:
+        said.append("no list was open, so what is in the tree is taken for this session's work")
+    if p.its_work is not None:
+        said.append(f"committed the session's work as {kernel.code(p.its_work)}")
+    # Uncommitted files are listed with every list they may belong to.
+    if not any(job.kind in {JobKind.BRANCH, JobKind.LEFTOVERS} for job in p.jobs):
+        times = dict.fromkeys(one.at for made in p.reckonings for one in made.unanswered)
+        said += [
+            f"the list given at {jobs.utc_minute(at)} never came back, which counts as a try at "
+            "each job on it still owed"
+            for at in times
+        ]
+    return said
 
 
 def _parked_now(p: _Pass) -> list[str]:
@@ -931,10 +1255,15 @@ def _for_the_owner(p: _Pass) -> list[str]:
 
 def _went_wrong(p: _Pass) -> list[str]:
     release_check = None if p.synced is None else p.synced.release_check
-    listed = {job.subject for job in p.jobs if job.kind is JobKind.CAPTURE}
+    listed = {job.subject for job in p.jobs} | {one.subject for one in _set_aside(p)}
     return [
         *([one_line(release_check)] if release_check else []),
-        *(_inbox_failure(one) for one in p.inbox.failures if f"inbox/{one.capture}" not in listed),
+        *(
+            _inbox_failure(one)
+            for one in p.inbox.failures
+            if f"inbox/{one.capture}" not in listed
+            and not (one.unstaged and jobs.GIT_LFS in listed)
+        ),
         *(() if p.enriched is None else _troubles(p.enriched)),
         *p.wrong,
         *_unlanded(p),

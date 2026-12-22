@@ -18,12 +18,14 @@ from dex_engine import atomic
 __all__ = [
     "MEMORY_FILE",
     "HandedCheck",
+    "HandedItem",
     "Handover",
     "Job",
     "Memory",
     "MissingFile",
     "Recalled",
     "Tries",
+    "Unfinished",
     "Unread",
     "read",
     "write",
@@ -45,10 +47,15 @@ class Job:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Handover:
-    """A list of jobs given to a session, and when."""
+    """A list of jobs given to a session, and when.
+
+    ``jobs`` are those of it nothing has checked since, and ``back`` says
+    whether the session came back from it.
+    """
 
     at: datetime
     jobs: tuple[Job, ...]
+    back: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -57,6 +64,23 @@ class Tries:
 
     job: Job
     count: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Unfinished:
+    """A job to be filed as one nobody could finish: its kind, and what it still lacked."""
+
+    kind: str
+    missing: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HandedItem:
+    """An item to write up, with the digest and wiki passes it had when that fell due."""
+
+    item: str
+    digests: int
+    wikis: int
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -79,19 +103,27 @@ class MissingFile:
 class Memory:
     """Everything a run remembers.
 
-    ``handover`` is the open one, ``None`` once a session has come back from
-    it. ``left`` is what was looked at and left as it stood, ``anomalies``
-    what migrations reported that nobody has closed, and
-    ``last_mechanical_check`` the day of the last health check that needed
-    no Claude. ``check_asked`` says someone asked for a check, and
+    ``handover`` is the last list given out, ``None`` once every job on it was
+    checked, and ``carried`` are earlier ones with a job no pass has got far
+    enough to check. ``left`` is what was looked at and left as it stood,
+    ``set_aside`` what was handed over too often and is listed no more, and
+    ``unfiled`` what was handed over too often and is still to be filed.
+    ``writing`` are the items whose write-up has fallen due and is not known
+    to be finished, ``anomalies`` what migrations reported that nobody has
+    closed, and ``last_mechanical_check`` the day of the last health check
+    that needed no Claude. ``check_asked`` says someone asked for a check, and
     ``check_handed`` is the one a session was given; both stand until it is
     answered. ``missing`` are the staged files nobody could find, and
     ``begun`` is the day this memory started from nothing.
     """
 
     handover: Handover | None = None
+    carried: tuple[Handover, ...] = ()
     tries: tuple[Tries, ...] = ()
     left: tuple[Job, ...] = ()
+    set_aside: tuple[Job, ...] = ()
+    unfiled: tuple[Unfinished, ...] = ()
+    writing: tuple[HandedItem, ...] = ()
     anomalies: tuple[str, ...] = ()
     last_mechanical_check: date | None = None
     check_asked: bool = False
@@ -139,8 +171,14 @@ def write(cache_dir: Path, memory: Memory) -> None:
     fields = {
         "version": _VERSION,
         "handover": None if memory.handover is None else _handover_fields(memory.handover),
+        "carried": [_handover_fields(handover) for handover in memory.carried],
         "tries": [{"job": _job_fields(tried.job), "count": tried.count} for tried in memory.tries],
         "left": [_job_fields(job) for job in memory.left],
+        "set_aside": [_job_fields(job) for job in memory.set_aside],
+        "unfiled": [{"kind": one.kind, "missing": list(one.missing)} for one in memory.unfiled],
+        "writing": [
+            {"item": one.item, "digests": one.digests, "wikis": one.wikis} for one in memory.writing
+        ],
         "anomalies": list(memory.anomalies),
         "last_mechanical_check": _day_field(memory.last_mechanical_check),
         "check_asked": memory.check_asked,
@@ -163,7 +201,11 @@ def _handed_fields(handed: HandedCheck | None) -> dict[str, object] | None:
 
 
 def _handover_fields(handover: Handover) -> dict[str, object]:
-    return {"at": handover.at.isoformat(), "jobs": [_job_fields(job) for job in handover.jobs]}
+    return {
+        "at": handover.at.isoformat(),
+        "jobs": [_job_fields(job) for job in handover.jobs],
+        "back": handover.back,
+    }
 
 
 def _job_fields(job: Job) -> dict[str, str]:
@@ -174,8 +216,12 @@ def _memory(fields: dict[str, object]) -> Memory:
     handover = fields["handover"]
     return Memory(
         handover=None if handover is None else _handover(handover),
+        carried=tuple(_handover(raw) for raw in _array(fields["carried"])),
         tries=tuple(_tries(raw) for raw in _array(fields["tries"])),
         left=tuple(_job(raw) for raw in _array(fields["left"])),
+        set_aside=tuple(_job(raw) for raw in _array(fields["set_aside"])),
+        unfiled=tuple(_unfinished(raw) for raw in _array(fields["unfiled"])),
+        writing=tuple(_handed_item(raw) for raw in _array(fields["writing"])),
         anomalies=tuple(_text(raw) for raw in _array(fields["anomalies"])),
         last_mechanical_check=_day(fields["last_mechanical_check"]),
         check_asked=_flag(fields["check_asked"]),
@@ -208,6 +254,24 @@ def _handover(raw: object) -> Handover:
     return Handover(
         at=datetime.fromisoformat(_text(fields["at"])),
         jobs=tuple(_job(job) for job in _array(fields["jobs"])),
+        back=_flag(fields["back"]),
+    )
+
+
+def _unfinished(raw: object) -> Unfinished:
+    fields = _object(raw)
+    return Unfinished(
+        kind=_text(fields["kind"]),
+        missing=tuple(_text(word) for word in _array(fields["missing"])),
+    )
+
+
+def _handed_item(raw: object) -> HandedItem:
+    fields = _object(raw)
+    return HandedItem(
+        item=_text(fields["item"]),
+        digests=_number(fields["digests"]),
+        wikis=_number(fields["wikis"]),
     )
 
 

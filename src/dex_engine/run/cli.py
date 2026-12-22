@@ -2,8 +2,10 @@
 
 ``bin/dex run`` brings the instance up to date, takes in what was captured,
 fetches what is owed, and prints either that nothing is left or a list of
-the jobs that need reading and deciding. ``--check`` has the health check
-run now and be judged, whenever the last one was.
+the jobs that need reading and deciding. ``--done`` is how a session comes
+back from that list: its work is committed, each job is checked, and the
+same pass is made again. ``--check`` has the health check run now and be
+judged, whenever the last one was.
 
 The report goes to stdout. Progress goes to stderr, a line as each step
 begins.
@@ -34,12 +36,18 @@ _STOPPED_BY = (signal.SIGTERM, signal.SIGHUP)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """The argparse tree: dex-run [--check]."""
+    """The argparse tree: dex-run [--done] [--check]."""
     parser = argparse.ArgumentParser(
         prog="dex-run",
         description="Do the code's part of a run in the instance at cwd: sync, pull, take in "
         "captures, fetch their sources, compile the map, check its health when due, commit and "
         "push. Prints the jobs that need a session, or that nothing is left.",
+    )
+    parser.add_argument(
+        "--done",
+        action="store_true",
+        help="the session has worked the list the last pass printed: commit everything in the "
+        "tree as its work, check each job, and make the pass again",
     )
     parser.add_argument(
         "--check",
@@ -106,6 +114,8 @@ def _seams(instance: Instance, args: argparse.Namespace) -> Seams:
             channel=default_channel(),
             echo=_say,
             previous_pin=args.previous_pin,
+            # Never `--done`: by then the session's work is committed and its
+            # return remembered, and the tree holds a new pin that is not its.
             resume=("dex-run", *(["--check"] if args.check else [])),
         ),
         github=inbox.GithubSeams(
@@ -133,7 +143,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(f"dex-run: {refusal}")
     for one in _STOPPED_BY:
         signal.signal(one, _stop)
-    result = run_pass(instance, _seams(instance, args), asked_to_check=args.check)
+    result = run_pass(instance, _seams(instance, args), asked_to_check=args.check, back=args.done)
     if result is None:
         return
     sys.stdout.write(result.report)

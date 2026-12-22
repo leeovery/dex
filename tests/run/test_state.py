@@ -2,7 +2,7 @@
 
 import pytest
 
-from dex_engine.run.state import Unreadable, unreadable
+from dex_engine.run.state import Unreadable, unreadable, unreadable_among
 
 
 def test_an_instance_with_no_state_yet_has_none_that_will_not_read(instance):
@@ -52,3 +52,26 @@ def test_a_configs_fault_is_as_the_config_gives_it(instance, written, fault):
     [found] = unreadable(instance)
     [said] = found.faults
     assert said.startswith(fault)
+
+
+class TestAmongThePathsASessionWrote:
+    ITEM = "corpus/2026/2026-12-20-a-call-ab12cd.md"
+    DIGEST = "state/digests/2026-12-20-a-call-ab12cd.md"
+
+    @pytest.mark.parametrize("path", [ITEM, DIGEST])
+    def test_an_item_or_a_digest_that_will_not_read_is_found(self, instance, path):
+        (instance.root / path).parent.mkdir(parents=True)
+        (instance.root / path).write_text("no frontmatter\n")
+        [found] = unreadable_among(instance, [path])
+        assert found.path == path
+        assert found.faults
+
+    @pytest.mark.parametrize(
+        "path",
+        [ITEM, DIGEST, "corpus/2026/.draft.md", "state/digests/notes.txt", "wiki/topics/a.md"],
+    )
+    def test_one_that_is_gone_and_any_other_file_is_not(self, instance, path):
+        if path not in {self.ITEM, self.DIGEST}:
+            (instance.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (instance.root / path).write_text("no frontmatter\n")
+        assert unreadable_among(instance, [path]) == ()

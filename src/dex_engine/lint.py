@@ -108,7 +108,15 @@ from .pipeline.types import Config, Format, Instance, LedgerEntry, Need, Status
 from .render import surfaces
 from .template import bundled_template
 
-__all__ = ["LintFailure", "LintFault", "LintOutcome", "build_parser", "main", "run_lint"]
+__all__ = [
+    "LintFailure",
+    "LintFault",
+    "LintOutcome",
+    "build_parser",
+    "digest_fault",
+    "main",
+    "run_lint",
+]
 
 # The strict id grammar is classify's ITEM_ID_PATTERN — one spelling,
 # shared with the scrubber and the observed-report rejectors; this regex
@@ -1290,16 +1298,7 @@ def _digest_checks(instance: Instance, topic_members: dict[str, set[str]]) -> _D
     for path in sorted(instance.digests_dir.glob("*.md")):
         scan.count += 1
         item = path.stem or path.name
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as e:
-            scan.errors.append({"item": item, "why": f"unreadable ({e.__class__.__name__})"})
-            continue
-        fields, body = _digest_parts(text)
-        if fields is None:
-            scan.errors.append({"item": item, "why": "no complete frontmatter fence"})
-            continue
-        why = _digest_frontmatter_fault(item, fields) or _digest_body_fault(body)
+        fields, why = _read_digest(path)
         if why is not None:
             scan.errors.append({"item": item, "why": why})
             continue
@@ -1307,6 +1306,24 @@ def _digest_checks(instance: Instance, topic_members: dict[str, set[str]]) -> _D
             scan.media_drift.append(item)
         scan.unrecorded += _unrecorded_topics(item, fields, topic_members)
     return scan
+
+
+def digest_fault(path: Path) -> str | None:
+    """What is wrong with the digest at ``path``, or ``None`` when it conforms."""
+    return _read_digest(path)[1]
+
+
+def _read_digest(path: Path) -> tuple[dict[str, str | list[str]], str | None]:
+    """A digest's frontmatter fields, and the first way it breaks the contract."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        return {}, f"unreadable ({e.__class__.__name__})"
+    fields, body = _digest_parts(text)
+    if fields is None:
+        return {}, "no complete frontmatter fence"
+    item = path.stem or path.name
+    return fields, _digest_frontmatter_fault(item, fields) or _digest_body_fault(body)
 
 
 def _unrecorded_topics(

@@ -7,14 +7,13 @@ import pytest
 from dex_engine.lint import LintFailure, LintFault, LintOutcome
 from dex_engine.pipeline.types import Need, Status
 from dex_engine.render import surfaces
-from dex_engine.run import jobs
+from dex_engine.run import jobs, memory
 from dex_engine.run.git import Change, PathState
-from dex_engine.run.jobs import JobKind
+from dex_engine.run.jobs import JobKind, Missing
 from dex_engine.run.state import Unreadable
 
 NOW = datetime.datetime(2026, 12, 22, 5, 41, tzinfo=datetime.UTC)
 ITEM = "2026-12-20-renewals-slip-ab12cd"
-OTHER = "2026-12-21-invoice-terms-cd34ef"
 
 
 def unit(url: str = "https://example.test/a", *, status=Status.MANUAL, reason="a paywall", **more):
@@ -62,32 +61,43 @@ class TestParked:
 
 
 class TestWriteUps:
-    def test_an_item_several_reasons_raised_is_one_job(self, instance):
+    @staticmethod
+    def job(instance, *, named=(), owing_digest=(), part_written=(), missing=(Missing.DIGEST,)):
         [job] = jobs.write_ups(
+            instance,
+            named=named,
+            owing_digest=owing_digest,
+            part_written=part_written,
+            missing=lambda _item: missing,
+        )
+        return job
+
+    def test_an_item_several_reasons_raised_is_one_job(self, instance):
+        job = self.job(
             instance,
             named=[{"id": ITEM, "reason": "2 rewritten"}, {"id": ITEM, "reason": "a lost page"}],
             owing_digest=[ITEM],
-            owing_units=(),
+            part_written=[ITEM],
         )
         assert job.rows == ({"name": ITEM, "details": ["2 rewritten", "a lost page"]},)
 
     def test_one_the_state_on_disk_alone_owes_says_why(self, instance):
-        [job] = jobs.write_ups(instance, named=[], owing_digest=[ITEM], owing_units=())
+        job = self.job(instance, owing_digest=[ITEM], part_written=[ITEM])
         assert job.rows[0].get("details") == ["its digest is missing, or older than what it holds"]
+        job = self.job(instance, part_written=[ITEM])
+        assert job.rows[0].get("details") == [
+            "its digest is in, and the rest of its write-up is not"
+        ]
 
-    def test_one_still_owed_a_source_waits(self, instance):
-        found = jobs.write_ups(
-            instance,
-            named=[{"id": ITEM, "reason": "1 new enrichment file"}],
-            owing_digest=[OTHER],
-            owing_units={ITEM},
-        )
-        assert [job.subject for job in found] == [OTHER]
+    def test_it_is_another_job_once_a_step_of_it_is_done(self, instance):
+        before = self.job(instance, owing_digest=[ITEM], missing=(Missing.DIGEST, Missing.WIKI))
+        after = self.job(instance, owing_digest=[ITEM], missing=(Missing.WIKI,))
+        assert after.missing == (Missing.WIKI,)
+        assert before.fingerprint != after.fingerprint
 
     def test_what_the_engine_did_not_write_there_is_no_part_of_it(self, instance):
         def fingerprint() -> str:
-            [job] = jobs.write_ups(instance, named=[], owing_digest=[ITEM], owing_units=())
-            return job.fingerprint
+            return self.job(instance, owing_digest=[ITEM]).fingerprint
 
         fetched = instance.enrichment_dir / ITEM
         fetched.mkdir(parents=True)
@@ -100,8 +110,7 @@ class TestWriteUps:
     @pytest.mark.parametrize("path", [f"corpus/2026/{ITEM}.md", f"enrichment/{ITEM}/web-1.md"])
     def test_it_is_another_job_once_what_it_is_written_from_changes(self, instance, path):
         def fingerprint() -> str:
-            [job] = jobs.write_ups(instance, named=[], owing_digest=[ITEM], owing_units=())
-            return job.fingerprint
+            return self.job(instance, owing_digest=[ITEM]).fingerprint
 
         (instance.root / path).parent.mkdir(parents=True)
         (instance.root / path).write_text("as it was\n")
@@ -117,9 +126,22 @@ class TestLeftovers:
         return self.given(instance, change)
 
     @staticmethod
-    def given(instance, change, *, hidden=()):
+    def given(instance, change, *, hidden=(), lists=()):
         return jobs.leftovers(
-            instance, {change.path: change}, hidden=hidden, pending=[], handover=None, now=NOW
+            instance, {change.path: change}, hidden=hidden, pending=[], given=lists, now=NOW
+        )
+
+    def test_each_list_they_may_belong_to_says_what_became_of_it(self, instance):
+        earlier = NOW - datetime.timedelta(days=1)
+        write_up = memory.Job(kind="write-up", subject=ITEM, fingerprint="a1")
+        lists = [
+            memory.Handover(at=earlier, jobs=(write_up,)),
+            memory.Handover(at=NOW, jobs=(), back=True),
+        ]
+        change = Change(path="lens.md", state=PathState.DELETED, changed_at=None)
+        assert self.given(instance, change, lists=lists).notes[1:] == (
+            f"a list given at 2026-12-21 05:41 UTC never came back: write-up {ITEM}",
+            "a list given at 2026-12-22 05:41 UTC came back, and is not checked yet: no jobs",
         )
 
     def test_they_are_the_same_job_until_a_file_changes(self, instance):
@@ -145,25 +167,36 @@ class TestLeftovers:
 
 class TestHealthCheck:
     @staticmethod
-    def job(*texts: str) -> jobs.Job:
+    def outcome(*texts: str) -> LintOutcome:
         failures = tuple(LintFailure(kind=LintFault.BROKEN_LINK, text=text) for text in texts)
-        outcome = LintOutcome(report=f"{len(texts)} pages", exit_code=1, failures=failures)
-        return jobs.health_check(outcome, why="failing")
+        return LintOutcome(report=f"{len(texts)} pages", exit_code=1, failures=failures)
 
-    def test_it_is_the_same_job_while_it_finds_the_same_faults(self):
-        assert self.job("a -> [[b]]").fingerprint == self.job("a -> [[b]]").fingerprint
-        assert self.job("a -> [[b]]").fingerprint != self.job("a -> [[c]]").fingerprint
+    def job(self, *texts: str, why: str = "failing") -> jobs.Job:
+        return jobs.health_check(self.outcome(*texts), why=why)
+
+    def test_the_check_is_the_same_whatever_it_finds(self):
+        [check, *_] = jobs.as_remembered(self.job("a -> [[b]]"))
+        [again, *_] = jobs.as_remembered(self.job("a -> [[c]]"))
+        assert check == again == jobs.CHECK
+        assert (check.kind, check.subject) == ("check", "health check")
 
     def test_mending_one_failure_leaves_the_others_as_they_are_remembered(self):
         both = jobs.as_remembered(self.job("a -> [[b]]", "a -> [[c]]"))
-        [left] = jobs.as_remembered(self.job("a -> [[c]]"))
-        assert len(both) == 2
+        [_, left] = jobs.as_remembered(self.job("a -> [[c]]"))
+        assert len(both) == 3
         assert left in both
         assert (left.kind, left.subject) == ("check", "broken-link: a -> [[c]]")
 
-    def test_one_that_found_nothing_is_remembered_as_itself(self):
-        [itself] = jobs.as_remembered(self.job())
-        assert (itself.kind, itself.subject) == ("check", "health check")
+    def test_one_no_session_need_judge_is_only_what_it_found(self):
+        assert self.job(why="").findings == ()
+        assert jobs.CHECK not in self.job("a -> [[b]]", why="").findings
+
+    def test_what_was_left_is_named_beside_the_report(self):
+        outcome = self.outcome("a -> [[b]]")
+        job = jobs.health_check(outcome, why="asked for", left=jobs.failures(outcome))
+        assert job.notes == (
+            "looked at before and left, so not to be repaired again: broken-link: a -> [[b]]",
+        )
 
 
 class TestUnreadableState:
@@ -178,6 +211,14 @@ class TestUnreadableState:
             return jobs.unreadable_state(Unreadable(path="state/passes.jsonl", faults=faults))
 
         assert job(9).fingerprint == job(9).fingerprint != job(8).fingerprint
+
+
+def test_a_path_of_a_conflict_is_another_job_once_it_is_settled():
+    both = jobs.conflict(dict.fromkeys(["a.md", "b.md"]))
+    half = jobs.conflict({"b.md": "still unmerged"}, settled=["a.md"])
+    assert [one.subject for one in half.findings] == ["a.md", "b.md"]
+    assert half.findings[0] != both.findings[0]
+    assert half.findings[1] == both.findings[1]
 
 
 def test_media_described_since_is_another_job():

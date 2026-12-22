@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from dex_engine.run.branch import astray
+from dex_engine.run.branch import astray, misplaced
 from dex_engine.run.git import Git, RemoteBranches
 
 
@@ -84,3 +84,21 @@ def test_files_in_conflict_with_no_merge_to_finish_are_found(root, own_git):
     with pytest.raises(Exception, match="stash"):
         own_git(root, "stash", "pop", "-q")
     assert astray(Git(root), root) == ("files are in conflict",)
+
+
+def test_one_with_a_merge_half_done_is_in_its_place_all_the_same(root, own_git):
+    (root / "lens.md").write_text("First.\n")
+    own_git(root, "add", "-A")
+    own_git(root, "commit", "-q", "-m", "a lens")
+    own_git(root, "push", "-q", "origin", "main")
+    own_git(root, "checkout", "-q", "-b", "tidying")
+    (root / "lens.md").write_text("Tidied.\n")
+    own_git(root, "commit", "-q", "-a", "-m", "tidied")
+    assert misplaced(Git(root), root)
+    own_git(root, "checkout", "-q", "main")
+    (root / "lens.md").write_text("Since.\n")
+    own_git(root, "commit", "-q", "-a", "-m", "since")
+    with pytest.raises(Exception, match="merge"):
+        own_git(root, "merge", "-q", "tidying")
+    assert astray(Git(root), root)[0] == "a merge was started and not finished"
+    assert not misplaced(Git(root), root)

@@ -654,6 +654,13 @@ class TestFinishingAMerge:
         repo.finish_merge("Merge the laptop", ["guide.md"])
         assert not repo.merging()
 
+    def test_what_still_holds_it_is_told_a_path_at_a_time(self, instance, laptop):
+        repo = conflicted(instance, laptop)
+        assert repo.unsettled([]) == {"lens.md": "still unmerged"}
+        assert repo.unsettled(["lens.md"]) == {"lens.md": "still holds conflict markers"}
+        (instance / "lens.md").write_text("Both.\n")
+        assert repo.unsettled(["lens.md"]) == {}
+
     def test_what_is_unmerged_and_what_is_marked_are_told_apart(self, instance, laptop):
         (laptop / "corpus" / "call.md").write_text("Theirs.\n")
         Git(laptop).commit("theirs", ["corpus"])
@@ -1968,6 +1975,42 @@ def served(origin: Path, answer: int | None) -> Iterator[str]:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         yield f"http://127.0.0.1:{server.server_port}/origin.git"
         server.shutdown()
+
+
+class TestCommittedInConflict:
+    @staticmethod
+    def committed(instance, laptop, own_git, text: str | None = None) -> Git:
+        """The instance, with its conflicted merge committed by hand."""
+        repo = conflicted(instance, laptop)
+        if text is not None:
+            (instance / "lens.md").write_text(text)
+        own_git(instance, "commit", "-q", "-a", "--no-edit")
+        return repo
+
+    def test_one_the_merge_was_committed_with_is_found_until_it_is_settled(
+        self, instance, laptop, own_git
+    ):
+        repo = self.committed(instance, laptop, own_git)
+        assert repo.committed_in_conflict(["lens.md", "corpus/call.md"]) == ("lens.md",)
+        (instance / "corpus/call.md").write_text("Since.\n")
+        repo.commit("since", ["corpus/call.md"])
+        assert repo.committed_in_conflict(["lens.md"]) == ("lens.md",)
+        (instance / "lens.md").write_text("Both.\n")
+        assert repo.committed_in_conflict(["lens.md"]) == ()
+
+    def test_a_merge_committed_whole_has_none(self, instance, laptop, own_git):
+        repo = self.committed(instance, laptop, own_git, "Both.\n")
+        # Written since, by someone who was writing about one.
+        (instance / "lens.md").write_text(OPENED + CLOSED)
+        assert repo.committed_in_conflict(["lens.md"]) == ()
+
+    def test_one_quoted_in_either_sides_page_is_none(self, instance, laptop, own_git):
+        publish(laptop, "how to.md", OPENED + CLOSED)
+        repo = self.committed(instance, laptop, own_git, "Both.\n")
+        assert repo.committed_in_conflict(["how to.md", "gone.md"]) == ()
+
+    def test_with_no_merge_there_is_none(self, alone):
+        assert Git(alone).committed_in_conflict(["lens.md"]) == ()
 
 
 OPENED = "<<<<<<< HEAD\nOurs.\n"

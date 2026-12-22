@@ -198,6 +198,8 @@ _USAGE = 129
 _COMMITTED = re.compile(r"^\[.*? ([0-9a-f]{40})\] ", re.MULTILINE)
 _IDENTITY = re.compile(r"(.*) <(.*)> (\d+ [+-]\d+)")
 
+_UNMERGED = "still unmerged"
+_MARKED = "still holds conflict markers"
 _CONFLICT_BLOCK = re.compile(
     rb"^<{7}(?=[ \r\n]).*?^>{7}(?=[ \r\n]|\Z)[^\n]*", re.MULTILINE | re.DOTALL
 )
@@ -441,20 +443,42 @@ class Git:
         self._stage(there, [path for path in settled if path not in there])
         return self._commit(message)
 
-    def _refuse_unsettled(self, settled: Collection[str]) -> None:
-        unmerged = [path for path in self.unmerged() if path not in settled]
-        marked = []
+    def unsettled(self, resolved: Collection[str]) -> dict[str, str]:
+        """What still keeps the merge in progress from being finished: each path, and why.
+
+        ``resolved`` are the paths settled on disk, as :meth:`finish_merge`
+        takes them.
+        """
+        found = {path: _UNMERGED for path in self.unmerged() if path not in resolved}
         for path, quoted in self._quoted().items():
-            content = _text(self._root / path) if path in settled else self._blob(f":0:{path}")
+            content = _text(self._root / path) if path in resolved else self._blob(f":0:{path}")
             if not _blocks(content) <= quoted:
-                marked.append(path)
+                found[path] = _MARKED
+        return found
+
+    def committed_in_conflict(self, paths: Iterable[str]) -> tuple[str, ...]:
+        """Which of ``paths`` hold a conflict that this branch's last merge was committed with.
+
+        One already in either side's page is a quotation, as it is to
+        :meth:`finish_merge`.
+        """
+        merge = self._must(["rev-list", "--merges", "--first-parent", "--max-count=1", "HEAD"])
+        if not merge.strip():
+            return ()
+        at = [f"{merge.strip()}{side}" for side in ("", "^1", "^2")]
+        held = []
+        for path in paths:
+            merged, *sides = (_blocks(self._blob(f"{commit}:{path}")) for commit in at)
+            if merged.difference(*sides) & _blocks(_text(self._root / path)):
+                held.append(path)
+        return tuple(held)
+
+    def _refuse_unsettled(self, settled: Collection[str]) -> None:
+        found = self.unsettled(settled)
         problems = [
-            f"{problem}: {', '.join(paths)}"
-            for problem, paths in (
-                ("still unmerged", unmerged),
-                ("still holds conflict markers", marked),
-            )
-            if paths
+            f"{problem}: {', '.join(path for path, why in found.items() if why == problem)}"
+            for problem in (_UNMERGED, _MARKED)
+            if problem in found.values()
         ]
         if problems:
             raise GitError("commit", "; ".join(problems))

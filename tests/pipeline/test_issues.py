@@ -456,7 +456,8 @@ class TestSoftEdge:
             raise subprocess.SubprocessError("gh exploded")
 
         outcome = _report([_event()], broken, tmp_path)
-        assert outcome.filed == 0
+        assert (outcome.filed, outcome.failed) == (0, True)
+        assert not _report([_event()], FakeGh(), tmp_path).failed
         assert any("issue filing failed" in note for note in outcome.notes)
 
     def test_missing_gh_is_a_note_never_fatal(self, tmp_path):

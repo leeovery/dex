@@ -7342,6 +7342,7 @@ class TestRenameAwareDigestBackstop:
         )
         run_mod.run(make_ctx(instance, driver, config=Config(media_fetch=MediaFetch.NONE)))
         assert run_mod.digest_orphans(instance, Config(media_fetch=media)) == owes
+        assert run_mod.never_harvested(instance, Config(media_fetch=media)) == owes
 
     def test_a_directory_matching_no_live_shortid_keeps_its_name(self, instance):
         # Nothing to attribute to — the name stands, as it always did.

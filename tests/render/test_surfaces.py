@@ -1714,6 +1714,15 @@ RUN_PAYLOAD = {
         {"on": "the engine's own retries", "count": 1},
         {"on": "a newer engine release", "count": 2},
     ],
+    "closed": [
+        {"kind": "write-up", "names": [LONG_ID]},
+        {"kind": "leftovers", "names": ["uncommitted files"]},
+    ],
+    "left": [{"kind": "parked", "count": 2}, {"kind": "check", "count": 1}],
+    "set_aside": [
+        {"kind": "write-up", "name": LONG_ID, "missing": ["a digest", "a wiki pass"]},
+    ],
+    "unchecked": [{"kind": "parked", "name": LONG_URL}],
     "switch": {"result": "reloaded"},
     "lens": "`lens.md` still holds the seed's placeholder lines",
     "connect": [{"client": "code", "gap": "unlisted"}],
@@ -1750,10 +1759,21 @@ class TestRunReport:
             "\n"
             "### What the pass did\n"
             "\n"
+            f"- closed 1 write-up: `{LONG_ID}`\n"
+            "- the files left uncommitted were settled\n"
             "- pushed 2 commits\n"
             "- **Shared server** — the shared dex server's launchd job was not loaded, so sync "
             "loaded it again.\n"
             "- 1 source waits on the engine's own retries, 2 on a newer engine release\n"
+            "- 2 parked sources, 1 health check finding looked at and left\n"
+            "\n"
+            "### Set aside after three tries, until something about them changes\n"
+            "\n"
+            f"- write-up `{LONG_ID}`, still missing: a digest, a wiki pass\n"
+            "\n"
+            "### Not checked: handed out before, and this pass ended too early to tell\n"
+            "\n"
+            f"- parked source `{LONG_URL}`\n"
             "\n"
             "### For the owner\n"
             "\n"
@@ -1790,6 +1810,30 @@ class TestRunReport:
         rows = [{"on": on, "count": count} for on, count in waiting.items()]
         assert render("run-report", {**empty, "waiting": rows}) == line
 
+    def test_what_was_left_and_set_aside_keep_it_to_the_line_and_are_named_in_it(self):
+        out = render(
+            "run-report",
+            {
+                "waiting": [{"on": "a release", "count": 1}],
+                "left": [{"kind": "parked", "count": 1}],
+                "set_aside": [
+                    {"kind": "repair", "name": "git-lfs", "missing": ["git-lfs"]},
+                    {"kind": "capture", "name": "inbox/a.md", "missing": ["an item"]},
+                ],
+            },
+        )
+        assert out == (
+            "Nothing left to do; 1 source waits on a release; 1 parked source looked at and left; "
+            "set aside after three tries: repair `git-lfs`, capture `inbox/a.md`.\n"
+        )
+
+    def test_jobs_only_just_tried_end_the_run(self):
+        jobs = [{"kind": "directive", "rows": [{"name": "directive 3"}]}]
+        out = render("run-report", {"jobs": jobs, "end": True})
+        assert "**Next** — what is above was tried just now and is still owed" in out
+        assert "the next run lists it again" in out
+        assert "--done" not in out
+
     def test_a_pass_that_only_did_things_says_nothing_is_left(self):
         out = render("run-report", {"did": ["pushed 1 commit"]})
         assert out.startswith("## Run — nothing left to do\n")
@@ -1798,7 +1842,7 @@ class TestRunReport:
     def test_a_failed_pass_with_no_job_says_what_the_next_one_does(self):
         out = render("run-report", {"failed": True, "wrong": ["no network"]})
         assert out.startswith("## Run — failed\n")
-        assert "**Next** — no job is left. What the pass did is committed" in out
+        assert "**Next** — no job is listed. What the pass did is committed" in out
         # What failed may well fail the next one too.
         assert "tries the rest again" not in out
         assert "until what went wrong has passed or been put right" in out
@@ -1840,6 +1884,13 @@ class TestRunReport:
                 ),
             ),
             ({}, "Another run is already working in this instance, so this one did nothing.\n"),
+            (
+                {"done": True},
+                (
+                    "Another run is already working in this instance, so this one did nothing. Run "
+                    "`bin/dex run --done` again once it has finished.\n"
+                ),
+            ),
         ],
     )
     def test_a_second_pass_says_who_is_working(self, holder, line):
@@ -1854,6 +1905,11 @@ class TestRunReport:
             ({"jobs": [{"kind": "check", "rows": [{"name": "x"}], "report": " "}]}, "report"),
             ({"failed": False}, "failed can only be true"),
             ({"waiting": [{"on": "a release"}]}, "missing"),
+            ({"end": False}, "end can only be true"),
+            ({"left": [{"kind": "errand", "count": 1}]}, r"left\[0\].kind"),
+            ({"closed": [{"kind": "read"}]}, "missing"),
+            ({"set_aside": [{"kind": "read", "name": "x"}]}, "missing"),
+            ({"unchecked": [{"kind": "read", "name": "x", "why": "y"}]}, "unknown key"),
             ({"extra": 1}, "unknown key"),
         ],
     )

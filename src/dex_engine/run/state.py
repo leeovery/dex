@@ -6,17 +6,19 @@ together here, each is something to mend instead.
 """
 
 import json
-from collections.abc import Callable, Iterator
+import re
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from dex_engine import directives, instance_map, migrations, numbered_log
+from dex_engine import corpus, directives, instance_map, migrations, numbered_log
+from dex_engine.lint import digest_fault
 from dex_engine.pin import PIN_FILE, read_pin
 from dex_engine.pipeline import ledger
 from dex_engine.pipeline.types import Config, Instance
 from dex_engine.sync import check_pin
 
-__all__ = ["Unreadable", "unreadable"]
+__all__ = ["Unreadable", "unreadable", "unreadable_among"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -50,6 +52,29 @@ def unreadable(instance: Instance) -> tuple[Unreadable, ...]:
         for path, faults in found
         if faults
     )
+
+
+_ITEM_OR_DIGEST = re.compile(r"(?:corpus/[^/.][^/]*|state/digests)/[^/.][^/]*\.md")
+
+
+def unreadable_among(instance: Instance, paths: Iterable[str]) -> tuple[Unreadable, ...]:
+    """Those of ``paths`` that are items or digests on disk and will not read."""
+    found = (
+        (path, _fault(instance.root / path))
+        for path in sorted(paths)
+        if _ITEM_OR_DIGEST.fullmatch(path) and (instance.root / path).exists()
+    )
+    return tuple(Unreadable(path=path, faults=(fault,)) for path, fault in found if fault)
+
+
+def _fault(path: Path) -> str | None:
+    if path.parent.name == "digests":
+        return digest_fault(path)
+    try:
+        corpus.parse(path.read_text(encoding="utf-8"))
+    except ValueError as e:
+        return str(e)
+    return None
 
 
 def _line_faults(path: Path, read: Callable[[str], object]) -> Iterator[str]:

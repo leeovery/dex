@@ -7,7 +7,7 @@ without anyone having remembered it.
 
 import dataclasses
 import hashlib
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum, unique
@@ -32,14 +32,18 @@ from dex_engine.run.state import Unreadable
 from dex_engine.run.tree import marks
 
 __all__ = [
+    "CHECK",
+    "GIT_LFS",
     "Job",
     "JobKind",
     "JobRow",
+    "Missing",
     "anomaly",
     "as_remembered",
     "astray",
     "conflict",
     "directive",
+    "failures",
     "health_check",
     "leftovers",
     "lost_file",
@@ -47,6 +51,7 @@ __all__ = [
     "parked",
     "refused_capture",
     "undescribed",
+    "unfit_for_lfs",
     "unreadable_item",
     "unreadable_state",
     "utc_minute",
@@ -75,6 +80,33 @@ class JobKind(StrEnum):
     CHECK = "check"
 
 
+@unique
+class Missing(StrEnum):
+    """What a job still lacks.
+
+    Filed upstream when nobody could finish one, so each is fixed wording
+    that holds nothing of the instance's, and remembered between runs by
+    value.
+    """
+
+    BRANCH = "a checkout on its own branch with nothing half done in it"
+    COMMIT = "a commit of the files left uncommitted"
+    MIGRATION = "a session that came back from repairing it"
+    MERGE = "a merge with no path left in conflict"
+    READABLE = "a file that reads"
+    LFS = "git-lfs set up in the clone"
+    DIRECTIVE = "a record that it was done"
+    CAPTURE = "an item made of the capture, or the capture settled without one"
+    DIGEST = "a digest"
+    HARVEST = "a harvest pass"
+    PLACE = "a place in the taxonomy"
+    WIKI = "a wiki pass"
+    READING = "a reading of the source that closes it"
+    DESCRIPTION = "a description of every media file"
+    JUDGMENT = "a session that came back from judging the source"
+    LINT = "a health check logged by a session"
+
+
 class JobRow(TypedDict):
     """One line of a job's report section: what it names, whole, then what is said of it."""
 
@@ -88,16 +120,20 @@ class Job:
     """One thing only a session can do.
 
     ``subject`` says which of its kind it is, and ``fingerprint`` stays the
-    same while nothing about it changes. ``findings`` are what it covers
-    that is settled or left one by one, each as it is remembered. ``notes``
-    and ``report`` are what its section says beside its rows.
+    same while nothing about it changes. ``missing`` is what would finish
+    it. ``findings`` are what it covers that is settled or left one by one,
+    each as it is remembered. ``stands`` says it is listed however often it
+    was tried, because all that comes after it in a run would build on it.
+    ``notes`` and ``report`` are what its section says beside its rows.
     """
 
     kind: JobKind
     subject: str
     fingerprint: str
     rows: tuple[JobRow, ...]
+    missing: tuple[Missing, ...]
     findings: tuple[memory.Job, ...] = ()
+    stands: bool = False
     notes: tuple[str, ...] = ()
     report: str | None = None
 
@@ -106,6 +142,10 @@ def as_remembered(job: Job) -> tuple[memory.Job, ...]:
     """What a run remembers ``job`` by: each thing it found, or itself when it is one thing."""
     itself = memory.Job(kind=job.kind.value, subject=job.subject, fingerprint=job.fingerprint)
     return job.findings or (itself,)
+
+
+def _fingerprint(*parts: str) -> str:
+    return hashlib.sha1("\0".join(parts).encode("utf-8")).hexdigest()[:12]  # noqa: S324 — a change key, not a security context
 
 
 def utc_minute(instant: datetime) -> str:
@@ -124,7 +164,7 @@ def astray(  # noqa: PLR0913 — everything a session needs to tell whose the fi
     changes: Mapping[str, Change],
     *,
     hidden: Collection[str],
-    handover: Handover | None,
+    given: Sequence[Handover],
     now: datetime,
 ) -> Job:
     """A checkout a run must not work in: what is wrong with it, and what is uncommitted there."""
@@ -134,21 +174,22 @@ def astray(  # noqa: PLR0913 — everything a session needs to tell whose the fi
         subject="the checkout",
         fingerprint=_fingerprint(*wrong, *_content(instance, changes)),
         rows=(checkout, *_uncommitted(changes, hidden)),
+        missing=(Missing.BRANCH,),
+        stands=True,
         notes=(
             "nothing was synced, fetched, committed or pushed",
-            *(_whose(handover, now) if changes else ()),
+            *(_whose(given, now) if changes else ()),
         ),
     )
 
 
-def _whose(handover: Handover | None, now: datetime) -> list[str]:
-    """What says whether another session is still at work on uncommitted files."""
+def _whose(given: Sequence[Handover], now: datetime) -> list[str]:
+    """What says whose uncommitted files are, and whether another session is still at them."""
     notes = [f"it is {utc_minute(now)} now, so a file changed within the hour may be in use"]
-    if handover is not None:
-        given = ", ".join(f"{job.kind} {job.subject}" for job in handover.jobs)
-        notes.append(
-            f"a list given at {utc_minute(handover.at)} never came back: {given or 'no jobs'}"
-        )
+    for handover in given:
+        jobs = ", ".join(f"{job.kind} {job.subject}" for job in handover.jobs)
+        became = "came back, and is not checked yet" if handover.back else "never came back"
+        notes.append(f"a list given at {utc_minute(handover.at)} {became}: {jobs or 'no jobs'}")
     return notes
 
 
@@ -163,7 +204,7 @@ def leftovers(  # noqa: PLR0913 — everything a session needs to tell whose the
     *,
     hidden: Collection[str],
     pending: Sequence[Directive],
-    handover: Handover | None,
+    given: Sequence[Handover],
     now: datetime,
 ) -> Job:
     """The uncommitted files nobody has claimed, and what says whose they are."""
@@ -173,7 +214,9 @@ def leftovers(  # noqa: PLR0913 — everything a session needs to tell whose the
         subject="uncommitted files",
         fingerprint=_fingerprint(*_content(instance, changes)),
         rows=_uncommitted(changes, hidden),
-        notes=(*_whose(handover, now), *halfway),
+        missing=(Missing.COMMIT,),
+        stands=True,
+        notes=(*_whose(given, now), *halfway),
     )
 
 
@@ -193,18 +236,52 @@ def _uncommitted(changes: Mapping[str, Change], hidden: Collection[str]) -> tupl
 def anomaly(said: str) -> Job:
     """One thing a migration skipped or found odd, as it said it."""
     return Job(
-        kind=JobKind.ANOMALY, subject=said, fingerprint=_fingerprint(said), rows=({"name": said},)
+        kind=JobKind.ANOMALY,
+        subject=said,
+        fingerprint=_fingerprint(said),
+        rows=({"name": said},),
+        missing=(Missing.MIGRATION,),
     )
 
 
-def conflict(paths: Sequence[str]) -> Job:
-    """A pull that stopped part way: the files both sides changed."""
+_SETTLED = "settled, and committed once the rest are"
+
+
+def conflict(
+    paths: Mapping[str, str | None], *, settled: Collection[str] = (), merging: bool = True
+) -> Job:
+    """A pull's conflict: each path both sides changed, and what is still wrong with it.
+
+    ``settled`` are those a session has resolved while others stand. They
+    stay on the list, because a merge is committed whole and git does not
+    say which paths were settled. ``merging`` is false when a session
+    committed the merge with a conflict still in it.
+    """
+    said = {**dict.fromkeys(settled, _SETTLED), **paths}
     return Job(
         kind=JobKind.CONFLICT,
         subject="the pull",
-        fingerprint=_fingerprint(*paths),
-        rows=tuple({"name": path} for path in paths),
-        notes=("the merge is still in progress, and is finished by committing it",),
+        fingerprint=_fingerprint(*said),
+        findings=tuple(
+            memory.Job(
+                kind=JobKind.CONFLICT.value,
+                subject=path,
+                fingerprint=_fingerprint(path, *([_SETTLED] if path in settled else [])),
+            )
+            for path in said
+        ),
+        rows=tuple(
+            {"name": path, "details": [what]} if what else {"name": path}
+            for path, what in said.items()
+        ),
+        missing=(Missing.MERGE,),
+        stands=True,
+        notes=(
+            "the merge is still in progress, and `bin/dex run --done` commits it once every file "
+            "is settled on disk"
+            if merging
+            else "the merge was committed with these still in conflict",
+        ),
     )
 
 
@@ -212,7 +289,10 @@ def conflict(paths: Sequence[str]) -> Job:
 _FAULTS_SHOWN = 5
 
 
-def unreadable_state(found: Unreadable) -> Job:
+_NOTHING_AFTER = "nothing after this has run, because it would build on it"
+
+
+def unreadable_state(found: Unreadable, *, holds_up: str = _NOTHING_AFTER) -> Job:
     """A file a run is built on that will not read, with the lines at fault."""
     shown = [one_line(fault) for fault in found.faults[:_FAULTS_SHOWN]]
     more = len(found.faults) - len(shown)
@@ -226,7 +306,9 @@ def unreadable_state(found: Unreadable) -> Job:
                 "details": [*shown, *([f"and {kernel.plural(more, 'more line')}"] if more else [])],
             },
         ),
-        notes=("nothing after this has run, because it would build on it",),
+        missing=(Missing.READABLE,),
+        stands=True,
+        notes=(holds_up,),
     )
 
 
@@ -237,6 +319,8 @@ def directive(pending: Directive) -> Job:
         subject=str(pending.number),
         fingerprint=_fingerprint(str(pending.number)),
         rows=({"name": f"directive {pending.number}", "details": [pending.intent]},),
+        missing=(Missing.DIRECTIVE,),
+        stands=True,
     )
 
 
@@ -252,6 +336,7 @@ def refused_capture(instance: Instance, path: str, why: str) -> Job:
         subject=path,
         fingerprint=_fingerprint(why, *marks(instance.root, [path]).values()),
         rows=({"name": path, "details": [one_line(why)]},),
+        missing=(Missing.CAPTURE,),
     )
 
 
@@ -263,6 +348,37 @@ def lost_file(instance: Instance, path: str, why: str, note: str) -> Job:
     return dataclasses.replace(refused, rows=({"name": path, "details": details},))
 
 
+GIT_LFS = "git-lfs"
+
+
+def unfit_for_lfs(waiting: int, *, installed: bool) -> Job:
+    """A clone or a machine git-lfs is not set up for, which takes no staged file in."""
+    fix = (
+        "run `git lfs install --local` at the instance's root"
+        if installed
+        else "git-lfs is not on this machine: install it, then run `git lfs install --local` at "
+        "the instance's root"
+    )
+    return Job(
+        kind=JobKind.REPAIR,
+        subject=GIT_LFS,
+        fingerprint=_fingerprint(fix),
+        rows=(
+            {
+                "name": GIT_LFS,
+                "details": [
+                    fix,
+                    (
+                        f"{kernel.plural(waiting, 'staged file')} waiting on the inbox release "
+                        "until git can stage it as an LFS pointer"
+                    ),
+                ],
+            },
+        ),
+        missing=(Missing.LFS,),
+    )
+
+
 def unreadable_item(file: BrokenFile) -> Job:
     """A file of one item's that every run passes over until it is mended."""
     return Job(
@@ -270,10 +386,12 @@ def unreadable_item(file: BrokenFile) -> Job:
         subject=file["path"],
         fingerprint=_fingerprint(file["why"]),
         rows=({"name": file["path"], "details": [file["why"]]},),
+        missing=(Missing.READABLE,),
     )
 
 
 _STANDING = "its digest is missing, or older than what it holds"
+_PART_WRITTEN = "its digest is in, and the rest of its write-up is not"
 
 
 def write_ups(
@@ -281,7 +399,8 @@ def write_ups(
     *,
     named: Iterable[WriteupItem],
     owing_digest: Iterable[str],
-    owing_units: Collection[str],
+    part_written: Iterable[str],
+    missing: Callable[[str], tuple[Missing, ...]],
 ) -> list[Job]:
     """The items to write up, one job each however many reasons raised it.
 
@@ -289,24 +408,34 @@ def write_ups(
         instance: The instance.
         named: What this pass's enrich run named, each with its reason.
         owing_digest: The items the state on disk says owe a digest.
-        owing_units: The items a source is still owed on, which nobody
-            writes up until it lands or is closed.
+        part_written: The items listed before that have a digest since, and
+            not all that comes with one.
+        missing: The steps an item's write-up still lacks.
     """
     reasons: dict[str, list[str]] = {}
     for item in named:
         reasons.setdefault(item["id"], []).append(item["reason"])
     for item_id in owing_digest:
         reasons.setdefault(item_id, [_STANDING])
+    for item_id in part_written:
+        reasons.setdefault(item_id, [_PART_WRITTEN])
     return [
-        Job(
-            kind=JobKind.WRITE_UP,
-            subject=item_id,
-            fingerprint=_item_state(instance, item_id),
-            rows=({"name": item_id, "details": why},),
-        )
+        _write_up(instance, item_id, why, missing(item_id))
         for item_id, why in sorted(reasons.items())
-        if item_id not in owing_units
     ]
+
+
+def _write_up(
+    instance: Instance, item_id: str, why: list[str], missing: tuple[Missing, ...]
+) -> Job:
+    """One item's write-up, another job once a source of it or a step of it is in."""
+    return Job(
+        kind=JobKind.WRITE_UP,
+        subject=item_id,
+        fingerprint=_fingerprint(_item_state(instance, item_id), *missing),
+        rows=({"name": item_id, "details": why},),
+        missing=missing,
+    )
 
 
 def _item_state(instance: Instance, item_id: str) -> str:
@@ -350,6 +479,7 @@ def _to_read(unit: ParkedUnit) -> Job:
                 "details": [unit["url"]],
             },
         ),
+        missing=(Missing.READING,),
     )
 
 
@@ -359,6 +489,7 @@ def _to_judge(unit: ParkedUnit) -> Job:
         subject=unit["url"],
         fingerprint=_fingerprint(unit["status"], unit["reason"]),
         rows=({"name": unit["item"], "details": [unit["reason"], unit["url"]]},),
+        missing=(Missing.JUDGMENT,),
     )
 
 
@@ -375,6 +506,7 @@ def undescribed(items: Iterable[UndescribedItem]) -> list[Job]:
                     "details": [_shortfall(item)],
                 },
             ),
+            missing=(Missing.DESCRIPTION,),
         )
         for item in items
     ]
@@ -384,13 +516,12 @@ def _shortfall(item: UndescribedItem) -> str:
     return f"{item['described']} of {kernel.plural(item['binaries'], 'media file')} described"
 
 
-def health_check(outcome: LintOutcome, *, why: str) -> Job:
-    """The health check, with the report it printed.
+def failures(outcome: LintOutcome) -> tuple[memory.Job, ...]:
+    """What the check found failing, each remembered on its own.
 
-    Each failure is a finding of its own, so that mending one leaves the
-    others as they were left.
+    So that mending one leaves the others as they were left.
     """
-    findings = tuple(
+    return tuple(
         memory.Job(
             kind=JobKind.CHECK.value,
             subject=f"{fault.kind}: {fault.text}",
@@ -398,12 +529,32 @@ def health_check(outcome: LintOutcome, *, why: str) -> Job:
         )
         for fault in outcome.failures
     )
+
+
+# A health check a session is to log, whatever it finds failing.
+CHECK = memory.Job(
+    kind=JobKind.CHECK.value,
+    subject="health check",
+    fingerprint=_fingerprint("health check"),
+)
+
+
+def health_check(outcome: LintOutcome, *, why: str, left: Collection[memory.Job] = ()) -> Job:
+    """The health check, with the report it printed.
+
+    ``why`` is why a session is to judge it and log that it did; empty when
+    it needs none. ``left`` are the failures a session has looked at and left.
+    """
     return Job(
         kind=JobKind.CHECK,
-        subject="health check",
-        fingerprint=_fingerprint(*(finding.fingerprint for finding in findings)),
-        findings=findings,
-        rows=({"name": "health check", "details": [why]},),
+        subject=CHECK.subject,
+        fingerprint=CHECK.fingerprint,
+        findings=(*([CHECK] if why else []), *failures(outcome)),
+        rows=({"name": CHECK.subject, "details": [why]},),
+        missing=(Missing.LINT,),
+        notes=tuple(
+            f"looked at before and left, so not to be repaired again: {one.subject}" for one in left
+        ),
         report=outcome.report,
     )
 
@@ -411,7 +562,3 @@ def health_check(outcome: LintOutcome, *, why: str) -> Job:
 def one_line(text: str) -> str:
     """``text`` on one line, as every line of a report is."""
     return " ".join(text.split())
-
-
-def _fingerprint(*parts: str) -> str:
-    return hashlib.sha1("\0".join(parts).encode("utf-8")).hexdigest()[:12]  # noqa: S324 — a change key, not a security context

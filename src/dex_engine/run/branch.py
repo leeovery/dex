@@ -10,7 +10,7 @@ from pathlib import Path
 from dex_engine.gitread import git_output
 from dex_engine.run.git import Git, GitError, RemoteBranches
 
-__all__ = ["astray"]
+__all__ = ["astray", "misplaced"]
 
 _REMOTE = "refs/remotes/origin/"
 
@@ -33,6 +33,13 @@ def astray(git: Git, root: Path) -> tuple[str, ...]:
         return (wrong, f"captures arrive on `{arrives}`")
     named = ", ".join(f"`{name}`" for name in sorted(origin.names))
     return (wrong, f"which branch captures arrive on isn't known: the origin has {named}")
+
+
+def misplaced(git: Git, root: Path) -> bool:
+    """Whether captures arrive on another branch than the one checked out, half done or not."""
+    origin = _origin(git, root)
+    arrives = None if origin is None else _arrives_on(origin)
+    return _misplaced(git, _checked_out(root), origin, arrives) is not None
 
 
 def _half_done(git: Git, root: Path) -> str | None:

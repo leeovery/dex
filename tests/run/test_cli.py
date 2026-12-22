@@ -64,7 +64,16 @@ class TestMain:
         cli.main([])
         assert capsys.readouterr().out == "Nothing left to do.\n"
         [how] = handed
-        assert (how["instance"].root, how["asked_to_check"]) == (at_an_instance.root, False)
+        assert (how["instance"].root, how["asked_to_check"], how["back"]) == (
+            at_an_instance.root,
+            False,
+            False,
+        )
+
+    def test_done_is_a_session_back_from_its_list(self, monkeypatch):
+        handed = passes(monkeypatch, None)
+        cli.main(["--done"])
+        assert [how["back"] for how in handed] == [True]
 
     def test_a_failed_pass_prints_its_report_and_exits_1(self, monkeypatch, capsys):
         passes(monkeypatch, PassResult(report="## Run — failed\n", exit_code=1))
@@ -79,7 +88,14 @@ class TestMain:
         assert capsys.readouterr().out == ""
 
     @pytest.mark.parametrize(
-        ("argv", "resume"), [([], ("dex-run",)), (["--check"], ("dex-run", "--check"))]
+        ("argv", "resume"),
+        [
+            ([], ("dex-run",)),
+            (["--check"], ("dex-run", "--check")),
+            # The tree the resumed pass finds holds a new pin, which is not a session's work.
+            (["--done"], ("dex-run",)),
+            (["--done", "--check"], ("dex-run", "--check")),
+        ],
     )
     def test_a_new_release_resumes_it_with_its_flags(self, monkeypatch, argv, resume):
         handed = passes(monkeypatch, None)

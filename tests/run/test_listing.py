@@ -3,13 +3,15 @@
 import dataclasses
 import datetime
 import itertools
+import json
 
 import pytest
 
 from dex_engine import corpus
 from dex_engine.capabilities import Capabilities
 from dex_engine.pipeline import ledger
-from dex_engine.pipeline.results import RunResult
+from dex_engine.pipeline.digest import item_digest
+from dex_engine.pipeline.results import RunResult, WriteupItem
 from dex_engine.pipeline.run import MAX_BLOCKED_ATTEMPTS, record_pass
 from dex_engine.pipeline.types import (
     Availability,
@@ -24,11 +26,13 @@ from dex_engine.pipeline.types import (
     Status,
 )
 from dex_engine.pipeline.urls import work_hash
-from dex_engine.run.jobs import JobKind
+from dex_engine.run.jobs import JobKind, Missing
 from dex_engine.run.listing import Left, what_is_left
+from dex_engine.run.memory import HandedItem, Memory
 from tests.conftest import FakeDriver
 from tests.pipeline.test_run import NOW, TODAY, make_ctx
 
+ONE_DAY = datetime.timedelta(days=1)
 PAGE: dict[str, object] = {"kind": Kind.WEB}
 MEDIA = {**PAGE, "job": Job.MEDIA}
 
@@ -85,6 +89,22 @@ def url_of(item: str, place: int) -> str:
     return f"https://example.test/{item}/{place}"
 
 
+def add_item(instance: Instance, item: str, *urls: str) -> None:
+    corpus.write_item(
+        instance.corpus_dir / "2026" / f"{item}.md",
+        corpus.CorpusItem(
+            id=item,
+            source="inbox",
+            channel="inbox",
+            shared_by="Sarah Collins",
+            date=TODAY,
+            urls=list(urls),
+            kinds=["web"],
+            body="Renewals slip.\n",
+        ),
+    )
+
+
 @pytest.fixture
 def items(instance: Instance) -> dict[str, tuple[str, ...]]:
     """One item for each mix, by id, with nothing written up."""
@@ -92,19 +112,7 @@ def items(instance: Instance) -> dict[str, tuple[str, ...]]:
     for number, mix in enumerate(MIXES):
         item = f"2026-08-18-a-{'-and-a-'.join(mix) or 'note'}-{number:06x}"
         urls = [url_of(item, place) for place in range(len(mix))]
-        corpus.write_item(
-            instance.corpus_dir / "2026" / f"{item}.md",
-            corpus.CorpusItem(
-                id=item,
-                source="inbox",
-                channel="inbox",
-                shared_by="Sarah Collins",
-                date=TODAY,
-                urls=urls,
-                kinds=["web"],
-                body="Renewals slip.\n",
-            ),
-        )
+        add_item(instance, item, *urls)
         for url, name in zip(urls, mix, strict=True):
             ledger.append(
                 instance.ledger_path,
@@ -131,7 +139,7 @@ def left(instance: Instance, *, media: MediaFetch, provider: bool) -> Left:
         capabilities=capabilities,
         provider_available=lambda _need, _format: Availability(ok=provider, reason="r"),
     )
-    return what_is_left(ctx, NOTHING_NEW)
+    return what_is_left(ctx, NOTHING_NEW, Memory())
 
 
 def subjects(found: Left, *kinds: JobKind) -> set[str]:
@@ -189,6 +197,81 @@ def test_one_with_no_retry_left_is_for_a_session_and_waits_on_nothing(instance, 
     assert not any(url_of(item, 0) in wait.urls for wait in found.waits)
 
 
+class TestAWriteUpListedBefore:
+    """One no pass has listed owes its digest alone: it may predate the other steps' records."""
+
+    ITEM = "2026-08-18-renewals-slip-ab12cd"
+    DUE = HandedItem(item=ITEM, digests=0, wikis=0)
+
+    @pytest.fixture
+    def digested(self, instance: Instance) -> Instance:
+        add_item(instance, self.ITEM)
+        self.digest(instance)
+        return instance
+
+    def digest(self, instance: Instance) -> None:
+        ctx = make_ctx(instance, FakeDriver())
+        payload = {"id": self.ITEM, "signal": "high", "topics": ["renewals"], "facts": ["Slips."]}
+        instance.cache_dir.mkdir(exist_ok=True)
+        (instance.cache_dir / "digest.json").write_text(json.dumps(payload))
+        item_digest(instance.cache_dir / "digest.json", ctx=ctx)
+
+    @staticmethod
+    def found(instance: Instance, *writing: HandedItem, named: tuple[str, ...] = ()) -> Left:
+        items = tuple(WriteupItem(id=item, reason="1 new enrichment file") for item in named)
+        enriched = dataclasses.replace(NOTHING_NEW, items=items)
+        return what_is_left(make_ctx(instance, FakeDriver()), enriched, Memory(writing=writing))
+
+    def test_owes_every_step_until_the_last(self, digested):
+        found = self.found(digested, self.DUE)
+        assert [job.missing for job in found.jobs] == [(Missing.PLACE, Missing.WIKI)]
+        assert found.writing == (self.DUE,)
+        assert self.found(digested) == Left()
+
+    def test_is_forgotten_once_it_is_whole(self, digested):
+        record_pass(make_ctx(digested, FakeDriver()), self.ITEM, "wiki")
+        topics = {"renewals": {"items": [self.ITEM]}}
+        digested.taxonomy_path.write_text(json.dumps({"topics": topics, "entities": {}}))
+        assert self.found(digested, self.DUE) == Left()
+
+    def test_owes_another_digest_once_a_pass_changed_what_it_holds(self, digested):
+        """On the day of the last, which no date in the state on disk would tell."""
+        found = self.found(digested, self.DUE, named=(self.ITEM,))
+        assert found.writing == (HandedItem(item=self.ITEM, digests=1, wikis=0),)
+        [job] = found.jobs
+        assert Missing.DIGEST in job.missing
+
+    def test_is_credited_with_a_wiki_pass_made_before_its_digest(self, digested):
+        record_pass(make_ctx(digested, FakeDriver()), self.ITEM, "wiki")
+        (digested.digests_dir / f"{self.ITEM}.md").unlink()
+        digested.passes_path.write_text(
+            "".join(
+                line
+                for line in digested.passes_path.read_text().splitlines(keepends=True)
+                if '"digest"' not in line
+            )
+        )
+        found = self.found(digested, self.DUE)
+        assert found.writing == (self.DUE,)
+        assert [job.missing for job in found.jobs] == [(Missing.DIGEST, Missing.PLACE)]
+
+    def test_is_gone_with_its_item(self, digested):
+        (digested.corpus_dir / "2026" / f"{self.ITEM}.md").unlink()
+        assert self.found(digested, self.DUE) == Left()
+
+
+@pytest.mark.usefixtures("items")
+@pytest.mark.parametrize(
+    ("begun", "judged"), [(None, False), (TODAY, False), (TODAY + ONE_DAY, True)]
+)
+def test_only_what_was_parked_before_the_memory_began_was_judged_before(instance, begun, judged):
+    ctx = make_ctx(instance, FakeDriver())
+    found = what_is_left(ctx, NOTHING_NEW, Memory(begun=begun))
+    parked = subjects(found, JobKind.PARKED)
+    assert parked
+    assert {one.subject for one in found.judged} == (parked if judged else set())
+
+
 def test_an_item_that_will_not_read_is_to_be_mended_and_not_written_up(instance):
     item = "2026-08-18-torn-ab12cd"
     path = f"corpus/2026/{item}.md"
@@ -196,5 +279,5 @@ def test_an_item_that_will_not_read_is_to_be_mended_and_not_written_up(instance)
     (instance.root / path).write_text("no frontmatter\n")
     ctx = make_ctx(instance, FakeDriver(), today=lambda: datetime.date(2026, 8, 20))
     broken = dataclasses.replace(NOTHING_NEW, broken=({"path": path, "why": "no fence"},))
-    found = what_is_left(ctx, broken)
+    found = what_is_left(ctx, broken, Memory())
     assert [(job.kind, job.subject) for job in found.jobs] == [(JobKind.REPAIR, path)]

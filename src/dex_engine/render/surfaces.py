@@ -15,7 +15,7 @@ missing, unknown, or mistyped key raises :class:`PayloadError` naming the
 surface and the key — never a half-rendered report.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import NoReturn, TypeVar
 
 from dex_engine.pipeline.results import needs_you
@@ -1398,8 +1398,26 @@ _RUN_JOBS: dict[str, tuple[str, str, str]] = {
 # Kinds that are one job however many rows say what it covers.
 _RUN_ONE_JOB = frozenset({"branch", "leftovers", "conflict"})
 
+# What one of each kind is called where it is only counted or named.
+_RUN_NOUNS: dict[str, tuple[str, str]] = {
+    "branch": ("wrong checkout", "wrong checkouts"),
+    "leftovers": ("lot of uncommitted files", "lots of uncommitted files"),
+    "anomaly": ("migration anomaly", "migration anomalies"),
+    "conflict": ("file in conflict", "files in conflict"),
+    "repair": ("repair", "repairs"),
+    "directive": ("directive", "directives"),
+    "capture": ("capture", "captures"),
+    "write-up": ("write-up", "write-ups"),
+    "read": ("source to read", "sources to read"),
+    "describe": ("item to describe", "items to describe"),
+    "parked": ("parked source", "parked sources"),
+    "check": ("health check finding", "health check findings"),
+}
+
 _RUN_BUSY = "Another run is already working in this instance"
 _RUN_QUIET = "Nothing left to do"
+# What a pass finds standing at every run, and says without making a report of it.
+_RUN_STANDING = frozenset({"waiting", "left", "set_aside"})
 
 
 def _render_run_report(payload: Mapping[str, object]) -> str:
@@ -1409,7 +1427,8 @@ def _render_run_report(payload: Mapping[str, object]) -> str:
 
         {
           "busy": {"since": str,      # optional, and then alone: another pass holds
-                   "doing": str},     #   the instance; both optional, as it said
+                   "doing": str,      #   the instance; both optional, as it said
+                   "done": true},     #   optional: this one came to say a list is done
           "reread": [str],            # optional: instruction files sync replaced
           "jobs": [                   # optional: one per kind of job, in order
             {"kind": str,             #   a key of the kinds this surface knows
@@ -1418,9 +1437,20 @@ def _render_run_report(payload: Mapping[str, object]) -> str:
                        "tags": [str],       # optional
                        "details": [str]}],  # optional
              "report": str}],         #   optional: a rendered report, verbatim
+          "end": true,                # optional: the session has just tried every job
+                                      #   above, and can only end the run
+          "closed": [{"kind": str,    # optional: the jobs handed out and done since,
+                      "names": [str]}],  # by kind, each whole
           "did": [str],               # optional: what the pass did, a line each
           "waiting": [{"on": str,     # optional: what sources wait on, nobody having
                        "count": int}],   #   to act, and how many do
+          "left": [{"kind": str,      # optional: what still stands and was looked at
+                    "count": int}],   #   and left, how many of each kind
+          "set_aside": [{"kind": str,    # optional: what still stands and was tried too
+                         "name": str,    #   often, whole
+                         "missing": [str]}],  # what it still lacks
+          "unchecked": [{"kind": str,    # optional: what was handed out before, and this
+                         "name": str}],  #   pass ended too early to check
           "switch": {...},            # optional: as sync-report carries it
           "lens": str,                # optional: as sync-report carries it
           "connect": [{...}],         # optional: as sync-report carries it
@@ -1429,8 +1459,9 @@ def _render_run_report(payload: Mapping[str, object]) -> str:
           "failed": true,             # optional: the pass itself failed
         }
 
-    Only sections that hold something print, and a pass with nothing to say
-    is one line.
+    Only sections that hold something print. A pass that did nothing and has
+    no job is one line, which says besides what waits, what was left and
+    what was set aside, so that nothing owed goes without a word.
     """
     surface = "run-report"
     _check_keys(
@@ -1442,8 +1473,13 @@ def _render_run_report(payload: Mapping[str, object]) -> str:
                 "busy",
                 "reread",
                 "jobs",
+                "end",
+                "closed",
                 "did",
                 "waiting",
+                "left",
+                "set_aside",
+                "unchecked",
                 "switch",
                 "lens",
                 "connect",
@@ -1455,16 +1491,21 @@ def _render_run_report(payload: Mapping[str, object]) -> str:
     )
     if "busy" in payload:
         return kernel.document([_run_busy(surface, payload)])
-    waiting = _run_waiting(surface, payload)
-    if not any(said for key, said in payload.items() if key != "waiting"):
-        return kernel.document([f"{'; '.join(filter(None, (_RUN_QUIET, waiting)))}."])
+    standing = [*filter(None, (_run_waiting(surface, payload), _run_left(surface, payload)))]
+    set_aside = _run_set_aside(surface, payload)
+    if not any(said for key, said in payload.items() if key not in _RUN_STANDING):
+        named = ", ".join(f"{noun} {kernel.code(name)}" for noun, name, _ in set_aside)
+        aside = [f"set aside after three tries: {named}"] if named else []
+        return kernel.document([f"{'; '.join([_RUN_QUIET, *standing, *aside])}."])
     failed = _marker_at(surface, payload, "failed", "")
+    end = _marker_at(surface, payload, "end", "")
     jobs = _run_jobs(surface, payload)
     count = sum(held for held, _ in jobs)
     did = [
+        *_run_closed(surface, payload),
         *_str_list_at(surface, payload, "did"),
         *filter(None, _sync_switch(surface, payload)),
-        *([waiting] if waiting else []),
+        *standing,
     ]
     owner = [
         *filter(None, _sync_lens(surface, payload)),
@@ -1479,10 +1520,21 @@ def _render_run_report(payload: Mapping[str, object]) -> str:
             ),
             *(block for _, blocks in jobs for block in blocks),
             *_run_section("What the pass did", did),
+            *_run_section(
+                "Set aside after three tries, until something about them changes",
+                [
+                    f"{noun} {kernel.code(name)}, still missing: {', '.join(missing)}"
+                    for noun, name, missing in set_aside
+                ],
+            ),
+            *_run_section(
+                "Not checked: handed out before, and this pass ended too early to tell",
+                _run_unchecked(surface, payload),
+            ),
             *_run_section("For the owner", owner),
             *_run_section("What went wrong", _str_list_at(surface, payload, "wrong")),
             "",
-            _run_next(count, failed=failed),
+            _run_next(count, failed=failed, end=end),
         ]
     )
 
@@ -1492,30 +1544,94 @@ def _run_busy(surface: str, payload: Mapping[str, object]) -> str:
     if not isinstance(holder, Mapping) or len(payload) > 1:
         _fail(surface, "busy must be an object, and the only key")
     _check_keys(
-        surface, holder, required=frozenset(), optional=frozenset({"since", "doing"}), where="busy."
+        surface,
+        holder,
+        required=frozenset(),
+        optional=frozenset({"since", "doing", "done"}),
+        where="busy.",
     )
     line = _RUN_BUSY
     if "since" in holder:
         line += f", since {_str_at(surface, holder, 'since', 'busy.')}"
     if "doing" in holder:
         line += f" ({_str_at(surface, holder, 'doing', 'busy.')})"
-    return f"{line}, so this one did nothing."
+    line += ", so this one did nothing."
+    if _marker_at(surface, holder, "done", "busy."):
+        line += " Run `bin/dex run --done` again once it has finished."
+    return line
+
+
+def _run_rows(
+    surface: str, payload: Mapping[str, object], key: str, *fields: str
+) -> Iterator[tuple[str, Mapping[str, object]]]:
+    """Each row under ``key``, holding exactly ``fields``, with where it is for an error to say."""
+    for i, row in enumerate(_obj_list_at(surface, payload, key, required=False)):
+        where = f"{key}[{i}]."
+        _check_keys(surface, row, required=frozenset(fields), optional=frozenset(), where=where)
+        yield where, row
 
 
 def _run_waiting(surface: str, payload: Mapping[str, object]) -> str:
     """What sources wait on, as one clause: ``2 sources wait on the queue, 1 on a provider``."""
-    rows = _obj_list_at(surface, payload, "waiting", required=False)
     said = []
-    for i, row in enumerate(rows):
-        where = f"waiting[{i}]."
-        _check_keys(
-            surface, row, required=frozenset({"on", "count"}), optional=frozenset(), where=where
-        )
-        count = _int_at(surface, row, "count", default=0)
+    for where, row in _run_rows(surface, payload, "waiting", "on", "count"):
+        count = _int_at(surface, row, "count", where)
         on = f"on {_str_at(surface, row, 'on', where)}"
         waits = f"{kernel.plural(count, 'source')} {_agree(count, 'waits', 'wait')}"
         said.append(f"{count} {on}" if said else f"{waits} {on}")
     return ", ".join(said)
+
+
+# Closed whole, so there is nothing to name or count.
+_RUN_CLOSED = {
+    "branch": "the checkout was put right",
+    "leftovers": "the files left uncommitted were settled",
+}
+
+
+def _run_noun(surface: str, row: Mapping[str, object], where: str, count: int = 1) -> str:
+    kind = _str_at(surface, row, "kind", where)
+    if kind not in _RUN_NOUNS:
+        _fail(surface, f"{where}kind must be one of {', '.join(_RUN_NOUNS)}, got {kind!r}")
+    return _agree(count, *_RUN_NOUNS[kind])
+
+
+def _run_left(surface: str, payload: Mapping[str, object]) -> str:
+    """What was looked at and left, as one clause: ``2 parked sources looked at and left``."""
+    counted = []
+    for where, row in _run_rows(surface, payload, "left", "kind", "count"):
+        count = _int_at(surface, row, "count", where)
+        counted.append(f"{count} {_run_noun(surface, row, where, count)}")
+    return f"{', '.join(counted)} looked at and left" if counted else ""
+
+
+def _run_closed(surface: str, payload: Mapping[str, object]) -> list[str]:
+    lines = []
+    for where, row in _run_rows(surface, payload, "closed", "kind", "names"):
+        names = _str_list_at(surface, row, "names", where)
+        called = _run_noun(surface, row, where, len(names))
+        whole = _RUN_CLOSED.get(_str_at(surface, row, "kind", where))
+        lines.append(whole or f"closed {len(names)} {called}: {', '.join(map(kernel.code, names))}")
+    return lines
+
+
+def _run_set_aside(surface: str, payload: Mapping[str, object]) -> list[tuple[str, str, list[str]]]:
+    """Each job set aside, as its noun, its name and what it lacks."""
+    return [
+        (
+            _run_noun(surface, row, where),
+            _str_at(surface, row, "name", where),
+            _str_list_at(surface, row, "missing", where),
+        )
+        for where, row in _run_rows(surface, payload, "set_aside", "kind", "name", "missing")
+    ]
+
+
+def _run_unchecked(surface: str, payload: Mapping[str, object]) -> list[str]:
+    return [
+        f"{_run_noun(surface, row, where)} {kernel.code(_str_at(surface, row, 'name', where))}"
+        for where, row in _run_rows(surface, payload, "unchecked", "kind", "name")
+    ]
 
 
 def _run_head(count: int, *, failed: bool) -> str:
@@ -1525,12 +1641,18 @@ def _run_head(count: int, *, failed: bool) -> str:
     return f"Run — {left or _RUN_QUIET.lower()}"
 
 
-def _run_next(count: int, *, failed: bool) -> str:
+def _run_next(count: int, *, failed: bool, end: bool) -> str:
+    if end:
+        return (
+            f"{kernel.bold('Next')} — what is above was tried just now and is still owed, and "
+            "trying it again in this run gains nothing. End the run here, and say so in the "
+            "closing report: the next run lists it again."
+        )
     if count:
         return f"{kernel.bold('Next')} — do the jobs above, then run `bin/dex run --done`."
     if failed:
         return (
-            f"{kernel.bold('Next')} — no job is left. What the pass did is committed, unless "
+            f"{kernel.bold('Next')} — no job is listed. What the pass did is committed, unless "
             "said above, and a later run gets no further until what went wrong has passed or "
             "been put right."
         )

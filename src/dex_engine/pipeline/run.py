@@ -148,6 +148,7 @@ __all__ = [
     "media_cap",
     "never_harvested",
     "no_providers",
+    "passes_recorded",
     "record_pass",
     "refresh_item_frontmatter",
     "run",
@@ -4124,21 +4125,9 @@ def _digested_on(instance: Instance, live: set[str]) -> dict[str, datetime.date]
 
 def _last_digested(instance: Instance) -> dict[str, datetime.date]:
     """Each item's newest recorded digest pass date."""
-    path = instance.passes_path
-    if not path.exists():
-        return {}
     newest: dict[str, datetime.date] = {}
-    for line in path.read_text(encoding="utf-8").split("\n"):
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue  # lint parses this file loudly; the backstop skips the line
-        if not isinstance(record, dict) or record.get("stage") != "digest":
-            continue
-        item, raw_date = record.get("item"), record.get("date")
-        if not isinstance(item, str) or not isinstance(raw_date, str):
+    for stage, item, raw_date in _pass_records(instance):
+        if stage != "digest" or not isinstance(raw_date, str):
             continue
         try:
             date = datetime.date.fromisoformat(raw_date)
@@ -4148,7 +4137,33 @@ def _last_digested(instance: Instance) -> dict[str, datetime.date]:
     return newest
 
 
-def never_harvested(instance: Instance) -> list[str]:
+def _pass_records(instance: Instance) -> Iterator[tuple[object, str, object]]:
+    """The stage, item and date of each recorded pass that names an item.
+
+    A line that is no such record is skipped: lint parses this file loudly.
+    """
+    path = instance.passes_path
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").split("\n"):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict) and isinstance(record.get("item"), str):
+            yield record.get("stage"), record["item"], record.get("date")
+
+
+def passes_recorded(instance: Instance, live: set[str], stage: str) -> Counter[str]:
+    """How many passes of ``stage`` are on record for each item, by the live id it goes by now."""
+    return Counter(
+        _dir_owner(item, live) for passed, item, _ in _pass_records(instance) if passed == stage
+    )
+
+
+def never_harvested(instance: Instance, config: Config | None = None) -> list[str]:
     """Items whose fetched pages landed with no harvest pass ever recorded.
 
     A recorded pass is what makes "ran and promoted nothing" distinguishable
@@ -4181,6 +4196,8 @@ def never_harvested(instance: Instance) -> list[str]:
 
     Args:
         instance: The instance.
+        config: Its config, where a unit that config keeps resting should
+            excuse no item; without it, every outstanding unit does.
 
     Returns:
         Item ids owing a harvest pass that no record covers, sorted.
@@ -4189,7 +4206,7 @@ def never_harvested(instance: Instance) -> list[str]:
     if not entries:
         return []
     owners = _unit_owners(instance, entries)
-    owing = items_owing_work(instance, entries, owners)
+    owing = items_owing_work(instance, entries, owners, config)
     live = {path.stem for path in instance.corpus_dir.glob("*/*.md")}
     fetched = {
         item_id
@@ -4211,23 +4228,9 @@ def _harvested_shortids(instance: Instance) -> set[str]:
     Any rules version counts: a pass under old rules RAN, which is the
     stale-pass finding, never this one's.
     """
-    path = instance.passes_path
-    if not path.exists():
-        return set()
-    recorded: set[str] = set()
-    for line in path.read_text(encoding="utf-8").split("\n"):
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue  # lint parses this file loudly; this reader skips the line
-        if not isinstance(record, dict) or record.get("stage") != "harvest":
-            continue
-        item = record.get("item")
-        if isinstance(item, str):
-            recorded.add(item.rsplit("-", 1)[-1])
-    return recorded
+    return {
+        item.rsplit("-", 1)[-1] for stage, item, _ in _pass_records(instance) if stage == "harvest"
+    }
 
 
 def _writes_that_did_not_land(

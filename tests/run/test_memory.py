@@ -11,12 +11,14 @@ from dex_engine.run import memory
 from dex_engine.run.memory import (
     MEMORY_FILE,
     HandedCheck,
+    HandedItem,
     Handover,
     Job,
     Memory,
     MissingFile,
     Recalled,
     Tries,
+    Unfinished,
     Unread,
 )
 
@@ -24,8 +26,12 @@ WRITE_UP = Job(kind="write-up", subject="2026-12-21-sales-call", fingerprint="a1
 PARKED = Job(kind="parked", subject="9f3c", fingerprint="manual: paywall")
 FULL = Memory(
     handover=Handover(at=datetime(2026, 12, 22, 5, 41, tzinfo=UTC), jobs=(WRITE_UP, PARKED)),
+    carried=(Handover(at=datetime(2026, 12, 21, 5, 41, tzinfo=UTC), jobs=(PARKED,), back=True),),
     tries=(Tries(job=WRITE_UP, count=2),),
     left=(PARKED,),
+    set_aside=(WRITE_UP,),
+    unfiled=(Unfinished(kind="write-up", missing=("a digest", "a wiki pass")),),
+    writing=(HandedItem(item="2026-12-21-sales-call", digests=1, wikis=0),),
     anomalies=("migration 20 skipped raw/export.json",),
     last_mechanical_check=date(2026, 12, 20),
     check_asked=True,
@@ -41,7 +47,15 @@ STORED = {
             {"kind": "write-up", "subject": "2026-12-21-sales-call", "fingerprint": "a1b2"},
             {"kind": "parked", "subject": "9f3c", "fingerprint": "manual: paywall"},
         ],
+        "back": False,
     },
+    "carried": [
+        {
+            "at": "2026-12-21T05:41:00+00:00",
+            "jobs": [{"kind": "parked", "subject": "9f3c", "fingerprint": "manual: paywall"}],
+            "back": True,
+        }
+    ],
     "tries": [
         {
             "job": {
@@ -53,6 +67,9 @@ STORED = {
         }
     ],
     "left": [{"kind": "parked", "subject": "9f3c", "fingerprint": "manual: paywall"}],
+    "set_aside": [{"kind": "write-up", "subject": "2026-12-21-sales-call", "fingerprint": "a1b2"}],
+    "unfiled": [{"kind": "write-up", "missing": ["a digest", "a wiki pass"]}],
+    "writing": [{"item": "2026-12-21-sales-call", "digests": 1, "wikis": 0}],
     "anomalies": ["migration 20 skipped raw/export.json"],
     "last_mechanical_check": "2026-12-20",
     "check_asked": True,
@@ -80,12 +97,21 @@ def test_an_empty_memory_reads_back_as_one_that_was_kept(tmp_path):
 TEXT = st.text(st.characters())  # lone surrogates too: how a name that isn't UTF-8 reads
 JOBS = st.builds(Job, kind=TEXT, subject=TEXT, fingerprint=TEXT)
 ZONES = st.sampled_from([UTC, timezone(timedelta(hours=-5, minutes=-30))])
+HANDOVERS = st.builds(
+    Handover,
+    at=st.datetimes(timezones=ZONES),
+    jobs=st.lists(JOBS, max_size=3).map(tuple),
+    back=st.booleans(),
+)
+UNFINISHED = st.builds(Unfinished, kind=TEXT, missing=st.lists(TEXT, max_size=3).map(tuple))
+WRITING = st.builds(HandedItem, item=TEXT, digests=st.integers(0, 9), wikis=st.integers(0, 9))
 MEMORIES = st.builds(
     Memory,
-    handover=st.none()
-    | st.builds(
-        Handover, at=st.datetimes(timezones=ZONES), jobs=st.lists(JOBS, max_size=3).map(tuple)
-    ),
+    handover=st.none() | HANDOVERS,
+    carried=st.lists(HANDOVERS, max_size=2).map(tuple),
+    set_aside=st.lists(JOBS, max_size=3).map(tuple),
+    unfiled=st.lists(UNFINISHED, max_size=3).map(tuple),
+    writing=st.lists(WRITING, max_size=3).map(tuple),
     tries=st.lists(st.builds(Tries, job=JOBS, count=st.integers(0, 9)), max_size=3).map(tuple),
     left=st.lists(JOBS, max_size=3).map(tuple),
     anomalies=st.lists(TEXT, max_size=3).map(tuple),
@@ -141,6 +167,8 @@ def test_another_versions_file_reads_as_empty(tmp_path, fields):
         pytest.param(json.dumps(STORED | {"check_asked": "yes"}).encode(), id="text for a flag"),
         pytest.param(json.dumps(STORED | {"check_handed": "2026-12-21"}).encode(), id="a bare day"),
         pytest.param(json.dumps(STORED | {"missing": [{"capture": "a.md"}]}).encode(), id="no day"),
+        pytest.param(json.dumps(STORED | {"unfiled": ["write-up"]}).encode(), id="a bare kind"),
+        pytest.param(json.dumps(STORED | {"writing": [{"item": "a"}]}).encode(), id="no counts"),
     ],
 )
 def test_a_torn_file_reads_as_empty(tmp_path, written):

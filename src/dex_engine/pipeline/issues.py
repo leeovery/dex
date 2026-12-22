@@ -196,7 +196,8 @@ class FilerOutcome:
     ``recorded`` counts the gate-off outcomes: reports written to the
     local memory only, with nothing sent upstream. ``deferred`` counts
     the rate-limited ones — recorded locally this run, eligible to file
-    the next time they are observed.
+    the next time they are observed. ``failed`` says the filing was cut
+    short, so nothing is known of the reports after ``notes``'s last.
     """
 
     filed: int = 0
@@ -204,6 +205,7 @@ class FilerOutcome:
     recorded: int = 0
     deferred: int = 0
     notes: list[str] = field(default_factory=list)
+    failed: bool = False
 
 
 def error_event(
@@ -674,6 +676,7 @@ def file_reports(  # noqa: PLR0913 — every input is injected, none ambient
         today=today,
         enabled=enabled,
     )
+    failed = False
     try:
         # Inside the soft edge on purpose: a malformed override is a filing
         # failure the run notes and survives, never a dead run.
@@ -685,12 +688,14 @@ def file_reports(  # noqa: PLR0913 — every input is injected, none ambient
         # The filer's one soft edge: gh missing/failing, unparseable output, a torn
         # memory line. Never fatal — noted, and the run continues.
         filer.notes.append(f"issue filing failed ({scrub(str(e))}) — run continues")
+        failed = True
     return FilerOutcome(
         filed=filer.filed,
         commented=filer.commented,
         recorded=filer.recorded,
         deferred=filer.deferred,
         notes=filer.notes,
+        failed=failed,
     )
 
 
