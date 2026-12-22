@@ -29,7 +29,6 @@ from functools import cache, partial
 from pathlib import Path, PurePosixPath
 from types import FrameType
 
-from dex_engine.gitread import checkout_bytes, git_output
 from dex_engine.origin import origin_url
 
 __all__ = [
@@ -149,8 +148,12 @@ class _Finished:
     """One git process that ran to its end."""
 
     code: int
-    out: str
+    raw: bytes
     err: str
+
+    @property
+    def out(self) -> str:
+        return os.fsdecode(self.raw)
 
     @property
     def said(self) -> str:
@@ -176,6 +179,13 @@ _POLL = 0.05
 _LOCK_WAIT = 0.5
 _LOCK_RETRIES = 60
 _LOCK_HELD = re.compile(r"Unable to create '[^\n]*\.lock': File exists")
+
+# What git says as it refuses a merge, before it has written anything.
+_REFUSED_MERGE = re.compile(
+    r"^(?:Aborting$|error: Your local changes .* would be overwritten by merge:$"
+    r"|fatal: (?:Not possible to fast-forward|You have not concluded|Exiting because))",
+    re.MULTILINE,
+)
 
 # A porcelain push's line for a ref that did not land: `rejected` is git's own
 # word for a remote that moved, `remote rejected` is the remote's.
@@ -475,7 +485,7 @@ class Git:
     def _blob(self, name: str) -> bytes:
         """The blob ``name`` names, empty when there is none."""
         done = self._git(["cat-file", "blob", name])
-        return os.fsencode(done.out) if done.code == 0 else b""
+        return done.raw if done.code == 0 else b""
 
     # -- the remote ----------------------------------------------------------
 
@@ -621,18 +631,22 @@ class Git:
         with _stops_held() as stops:
             self._held = stops
             try:
-                said = self._run_merge(plan)
+                said, writing = self._run_merge(plan)
                 merge = self._ended(plan)
                 if merge is None:
-                    said += self._put_right(plan)
+                    said += self._put_right(plan, undo=writing)
                     if self._head() == plan.head:
                         raise GitError("merge", said)
                 return merge
             finally:
                 self._held = None
 
-    def _run_merge(self, plan: _Plan) -> str:
-        """Clear the way, run git's merge without the owner's options, and return what was said."""
+    def _run_merge(self, plan: _Plan) -> tuple[str, bool]:
+        """Clear the way and run git's merge without the owner's options for it.
+
+        Returns:
+            What was said, and whether git may have been writing files.
+        """
         branch = self._upstream().ref.removeprefix("refs/heads/")
         config = ["-c", f"branch.{branch}.mergeOptions="]
         merge = ["merge", "--no-autostash", "--no-verify-signatures"]
@@ -645,14 +659,15 @@ class Git:
         try:
             for place, path in plan.aside.items():
                 _move(self._root, path, place)
-            said = self._git([*config, *merge], heed=True).said
+            done = self._git([*config, *merge], heed=True)
             # Nothing to settle after all: HEAD had moved, or git was too old
             # to say so beforehand.
             if not plan.commit and self.merging() and not self.unmerged():
                 self._commit(plan.message)
         except GitError as e:
-            return e.said
-        return said
+            return e.said, isinstance(e, _CutShortError)
+        refused = _REFUSED_MERGE.search(done.said) or _LOCK_HELD.search(done.said)
+        return done.said, not refused
 
     def _ended(self, plan: _Plan) -> Merge | None:
         """How the merge went through, or ``None`` when it did not.
@@ -696,15 +711,16 @@ class Git:
             raise GitError("merge-base", done.said)
         return done.code == 0
 
-    def _put_right(self, plan: _Plan) -> str:
-        """Undo what a merge that did not go through wrote, and say what is left of it."""
-        if plan.tree is None:
-            return "\nthis git is too old to say what it wrote, so nothing was put back"
+    def _put_right(self, plan: _Plan, *, undo: bool) -> str:
+        """Put back what was set aside and, to ``undo`` it, what git wrote, and say what is left."""
+        left = ""
         try:
-            if plan.commit and self._staged_whole(plan.head, plan.commit):
+            if plan.tree is None:
+                left = "\nthis git is too old to say what it wrote, so nothing was put back"
+            elif plan.commit and self._staged_whole(plan.head, plan.commit):
                 left = "\nall of it is staged, so the next merge has only HEAD to move"
-            else:
-                left = _naming("left as they are", self._undo(plan, plan.tree))
+            elif undo:
+                left = self._undo(plan, plan.tree)
         except (GitError, OSError) as e:
             left = f"\nwhat it wrote could not all be put back: {e}"
         for place, path in plan.aside.items():
@@ -714,8 +730,8 @@ class Git:
         still = [place for place in plan.aside if os.path.lexists(self._root / place)]
         return left + _naming("still set aside", still)
 
-    def _undo(self, plan: _Plan, tree: str) -> list[str]:
-        """Put HEAD's files back where the merge's are, and return those that are neither's.
+    def _undo(self, plan: _Plan, tree: str) -> str:
+        """Put HEAD's files back where the merge's are, and name those that are neither's.
 
         A path is the merge's while it holds what the merge writes there, or
         only the start of it, as git leaves a file it was stopped over, or no
@@ -725,30 +741,55 @@ class Git:
         names = _names(self._root, before | after)
         merged, ours = self._on_disk_as(after), self._on_disk_as(before)
         someones = plan.kept | self._staged().keys()
-        merged |= {
-            path
-            for path in names.keys() & after.keys() - merged - ours - someones
-            if _starts(self._root / path, checkout_bytes(self._root, tree, path) or b"")
-        }
+        torn, unread = self._torn(tree, names.keys() & after.keys() - merged - ours - someones)
+        merged |= torn
+        known = {names[path] for path in names.keys() & (merged | ours | plan.kept | unread)}
+        left = {name for name in names.values() if not _is_directory(self._root / name)} - known
+        said = _naming("left as they are", sorted(left)) + _naming(
+            "left as they are, as what the merge writes there could not be read",
+            sorted(names[path] for path in unread),
+        )
         for path in merged - someones:
             _remove(self._root, path)
         had = before.keys() - someones - plan.gone
-        self._restore(sorted(had - _names(self._root, had).keys()))
-        known = {names[path] for path in names.keys() & (merged | ours | plan.kept)}
-        return sorted(
-            name for name in {*names.values()} - known if not _is_directory(self._root / name)
-        )
+        return said + self._restore(sorted(had - _names(self._root, had).keys()))
 
-    def _restore(self, missing: Sequence[str]) -> None:
-        """Write out what the index holds at ``missing``, each although another fails."""
+    def _torn(self, tree: str, paths: Iterable[str]) -> tuple[set[str], set[str]]:
+        """The ``paths`` that hold the start of what ``tree`` has, and those whose can't be read.
+
+        Read as the merge's git reads it, so that what LFS leaves as a pointer
+        for one is a pointer for the other.
+        """
+        torn, unread = set(), set()
+        for path in paths:
+            if not _is_file(self._root / path):
+                continue
+            whole = None
+            with contextlib.suppress(_CutShortError):
+                whole = self._git(["cat-file", "--filters", f"{tree}:{path}"], limit=_FETCH_LIMIT)
+            if whole is None or whole.code != 0:
+                unread.add(path)
+            elif _starts(self._root / path, whole.raw):
+                torn.add(path)
+        return torn, unread
+
+    def _restore(self, missing: Sequence[str]) -> str:
+        """Write out what the index holds at ``missing``, each although another fails.
+
+        Returns:
+            What to say of those that could not be, empty when all were.
+        """
         if not missing:
-            return
+            return ""
         done = self._git(["checkout-index", "-z", "--stdin"], stdin=_nul_joined(missing))
-        if done.code != 0:
-            for path in missing:
-                self._git(["checkout-index", "--quiet", "--", path])
-            still = [path for path in missing if not os.path.lexists(self._root / path)]
-            raise GitError("checkout-index", done.said + _naming("still missing", still))
+        if done.code == 0:
+            return ""
+        for path in missing:
+            self._git(["checkout-index", "--quiet", "--", path])
+        still = [path for path in missing if not os.path.lexists(self._root / path)]
+        return f"\nwhat it wrote could not all be put back: {done.said}" + _naming(
+            "still missing", still
+        )
 
     def _on_disk_as(self, expected: Mapping[str, str]) -> set[str]:
         """The paths whose file on disk is what its entry says, as git would store it."""
@@ -857,8 +898,13 @@ class Git:
     # -- running git ---------------------------------------------------------
 
     def _query(self, args: Sequence[str]) -> str | None:
-        with _stops_held():
-            return git_output(self._root, args)
+        """What git printed, or ``None`` when it could not answer.
+
+        Not asked through gitread, whose git is in this process's group: a stop
+        signal sent to all of it would end that git, and read as no answer.
+        """
+        done = self._git(args)
+        return done.raw.decode("utf-8", "replace") if done.code == 0 else None
 
     def _must(
         self,
@@ -941,9 +987,7 @@ class Git:
                 raise _CutShortError(args[0], why)
             out.seek(0)
             err.seek(0)
-            return _Finished(
-                code=code, out=os.fsdecode(out.read()), err=err.read().decode("utf-8", "replace")
-            )
+            return _Finished(code=code, raw=out.read(), err=err.read().decode("utf-8", "replace"))
 
 
 # A file the other machine added stays where it put it, even when its
@@ -1058,10 +1102,12 @@ def _is_directory(path: Path) -> bool:
     return path.is_dir() and not path.is_symlink()
 
 
+def _is_file(path: Path) -> bool:
+    return path.is_file() and not path.is_symlink()
+
+
 def _starts(path: Path, whole: bytes) -> bool:
     """Whether the file at ``path`` is the start of ``whole``, and not all of it."""
-    if path.is_symlink() or not path.is_file():
-        return False
     with path.open("rb") as f:
         here = f.read(len(whole))
     return len(here) < len(whole) and whole.startswith(here)
