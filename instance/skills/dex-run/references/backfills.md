@@ -82,9 +82,19 @@ whole normalize summary before treating a backfill as complete: the
 `channel incomplete` line. A silently short cohort is the failure this
 reports.
 
-`bin/dex normalize` → `bin/dex enrich run` → the per-item work at scale.
+## The flow
+
+1. `bin/dex normalize` turns the exports into corpus items. If it refuses
+   because a directive is pending, go straight to step 2, which hands you
+   the directive, and normalize once that is done.
+2. `bin/dex run --done`, as dex-run's **Every run** says. It commits the
+   exports and the items, fetches what they link to, and lists what to write
+   up.
+3. Work the list and run `bin/dex run --done` again, until it says nothing
+   is left to do.
+
 A pulled item meets the same lens verdict a shared one does
-(`ingest-item.md`, step 5), after its enrichment and harvest and with no
+(`ingest-item.md`, step 3), after its enrichment and harvest and with no
 stricter bar, because chatter yields nothing through any lens and is
 dropped by the same question. A dropped conversation stays dropped when
 the next pull re-exports its channel: `bin/dex exclude` records it in
@@ -93,9 +103,9 @@ that record.
 
 Per-driver politeness sleeps make large cohorts slow by design, and the
 pacing is automatic: fresh work drains first, then rerun cohorts
-(migration reseeds and other requeues) at most 50 per run — the report
-states the cohort position, and the remainder drains itself across
-subsequent runs. No `--limit` babysitting needed. For 500+ items: work in
+(migration reseeds and other requeues) at most 50 per pass — the report
+says how many sources wait their turn, and the remainder drains itself
+across later passes and runs. No `--limit` babysitting needed. For 500+ items: work in
 waves; write work manifests BEFORE dispatching any parallel agents; every
 agent contract includes "if an input is missing, STOP — do not improvise";
 verify coverage mechanically between waves.

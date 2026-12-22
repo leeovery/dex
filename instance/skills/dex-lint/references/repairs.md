@@ -33,6 +33,40 @@ other repairs need):
   `references/state-formats.md` — restoring a readable shape is healing,
   not hand-writing state — and every write after that goes through
   `bin/dex enrich place`.
+- **A config that will not read** — a run and the health check both stop at
+  `state/config.json`. The file is the owner's, so the sanction is narrow.
+  Where it does not parse, mend the syntax alone, with no key or value
+  changed. Where it parses and the message names an unknown key or a bad
+  value, put that one thing right only if the file's own history
+  (`git log -p -- state/config.json`) or the message leaves one reading: a
+  misspelt key it names beside the known ones, a value that was good a
+  commit ago. Otherwise leave it, and put what it says and what it could
+  have meant in the report, for the owner to settle.
+- **A pin that will not read** — `.dex-engine-pin` is one line, `<tag>
+  <commit>`, that sync writes. Put back its last good line from the file's
+  own history (`git log -p -- .dex-engine-pin`), never one you compose. The
+  next sync moves it on.
+- **A corpus item that will not parse** — the message names the fault in its
+  frontmatter. The body is the owner's words, verbatim: never touch it. Where
+  the file read well at an earlier commit, take the frontmatter from there;
+  otherwise mend only the line named, to the shape in dex-run's
+  `references/schema.md`. Every other line stays as it stands, and `status`
+  and `enrichment:` are derived again by the next run.
+- **An enrichment file whose name cannot be listed** — a name in
+  `enrichment/<item>/` holding a comma or a square bracket, which the item's
+  frontmatter cannot carry. Rename it without them, through `git mv` where
+  git tracks it. Where a ledger line names the file as a unit's output,
+  close the unit again on the new name with `bin/dex enrich mark <url> done
+  --path <file>`, which moves it to the name the unit's output stands at.
+- **A media file that will not read** — run `git lfs pull` for content this
+  clone never fetched, and check the file's permissions. One git-lfs cannot
+  find anywhere is lost: say so in the report, naming the item.
+- **git-lfs missing, or never set up in this clone** — a binary then stages
+  as itself and not as an LFS pointer, and must never enter git history that
+  way, so staged files wait on the release until this is mended. Run
+  `git lfs install --local`. If git answers that `lfs` is no command,
+  git-lfs is not on this machine: an unattended run installs nothing, so
+  report it to the owner by name.
 - **Ledger items with no corpus file** — one row per item and cause;
   the row's parenthesis says which of three, and they want different
   things. **Excluded on record** — ruled out on purpose: write the id as
@@ -130,7 +164,7 @@ other repairs need):
   document already extracted, and owe nothing. The repair is the work
   itself — view or read the media and write the missing descriptions
   through `bin/dex enrich item describe` per dex-run's
-  `references/ingest-item.md` (step 3), one per file; the verb takes the
+  `references/ingest-item.md` (step 1), one per file; the verb takes the
   slot and refreshes the item's frontmatter. Nothing mechanical clears
   this row; a bulk-ingested backlog stands here until a session looks at
   it.
@@ -192,7 +226,8 @@ other repairs need):
   per the same reference (media described with eyes, `enrich mark`
   closing each). **Waiting on a capability** is the engine's cohort,
   not yours: those units drain when a provider appears (transcription
-  backlogs: `bin/dex enrich transcribe --limit N`), and the ones that
+  backlogs: `bin/dex enrich transcribe --limit N`, with `--model small` for
+  a long queue and the default for dense technical audio), and the ones that
   resolve to you are already listed under **read these yourself**.
 - **Enrichment newer than digest** — an interrupted session, or a rerun
   that took a page away since the digest: finish digest → place → wiki
@@ -201,8 +236,8 @@ other repairs need):
 A repair can also surface a defect in the ENGINE itself: the lint
 report states something false, a verb writes the wrong thing, a
 documented behaviour does not happen. File it with `bin/dex issue` per
-the "Engine defects" rubric in
-`.claude/skills/dex-run/references/processing.md` — engine misbehaviour
+the rubric in
+`.claude/skills/dex-run/references/engine-defects.md` — engine misbehaviour
 only, mechanics only (never slugs, ids, URLs or paths; the verb refuses
 leaks and names the field to abstract) — then carry on with the check:
 filing is a side errand, never a stop.

@@ -223,8 +223,9 @@ each one, and writes them in a single command.
 
 #### If the owner has exports to ingest
 
-Exports go in `{instance}/raw/`; then follow the Backfills section of the
-instance's dex-run skill (`.claude/skills/dex-run/SKILL.md`).
+Exports go in `{instance}/raw/`; then follow
+`{instance}/.claude/skills/dex-run/references/backfills.md`, which says how
+each kind of export is taken in and written up.
 
 ---
 

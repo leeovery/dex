@@ -1,4 +1,4 @@
-"""dex-sync: pin-aware engine sync — step 0 of every dex-run session.
+"""dex-sync: pin-aware engine sync — the first thing every run does.
 
 Flow::
 

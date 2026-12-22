@@ -78,8 +78,8 @@ evidence the item no longer carries.
 When the ENGINE misbehaves with nothing raised — output contradicting
 state on disk, a documented behaviour that did not happen, a verb
 writing the wrong thing — file it upstream through the verb (when to
-file, and when never, is the "Engine defects" rubric in
-`processing.md`, this directory). The observation goes in as JSON:
+file, and when never, is in `engine-defects.md`, this directory). The
+observation goes in as JSON:
 
 ```json
 {"verb": "enrich run",
@@ -124,7 +124,7 @@ JSON list of records:
 ```
 
 then `bin/dex exclude cache/exclusions.json`. A lens drop always states
-its reason in lens terms, since the run report names it; left out, `reason`
+its reason in lens terms, since the closing report names it; left out, `reason`
 defaults to "yields nothing through this instance's lens". The batch is
 validated whole and refused whole — an id must be a corpus item id, never
 a path — and one id twice collapses to one entry with the count stated.
@@ -151,8 +151,8 @@ payload through `bin/dex enrich place` (below).
 A directive is work the engine ships for the run to perform on this
 instance's own files: work that needs judgment, which a migration is not
 allowed to do. Each has a number, a one-line intent, instructions, and a
-check written in code. Sync lists the pending ones on its report, and the
-run performs them after the pull (`preparation.md`, step 5). While any is
+check written in code. The run hands them over after its pull, one at a
+time, each as the only job on its list. While any is
 pending, the content commands (`bin/dex inbox`, `normalize`, `enrich` and
 `exclude`) refuse before touching anything, exit non-zero and point at
 `bin/dex directive list`, save a `bin/dex enrich` verb the pending
@@ -321,7 +321,7 @@ content with nothing in it at all. A `lens.md` still holding any of the
 seed's placeholder lines (the lines that are only `<...>`) reads the same
 way until the placeholders are replaced or the file is deleted, since a
 placeholder line is never read as a lens, and so does one that cannot be
-read. `bin/dex lint` and the sync report carry a **Lens note** for those
+read. `bin/dex lint` and the run's report carry a **Lens note** for those
 two cases and never fail on it; a missing or empty `lens.md` gets no note
 at all.
 
@@ -329,9 +329,11 @@ at all.
 
 Renamed from `normalize-config.json` (migration 1). Parsed loudly: an
 unknown key is an error, never silently dead. Unattended runs NEVER edit
-this file — they propose changes in the run report. That rule governs the
-run's own judgment and does not apply to a directive whose instructions
-name this file: a directive is the engine's decision, not the run's.
+this file — they propose changes in the closing report. That rule governs
+the run's own judgment and does not apply to a directive whose instructions
+name this file: a directive is the engine's decision, not the run's. Nor
+does it stop a run mending a file that will not read, within the limits
+dex-lint's `references/repairs.md` sets.
 
 | key | meaning |
 |---|---|
