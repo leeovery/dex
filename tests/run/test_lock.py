@@ -1,5 +1,6 @@
 """Tests for run/lock.py: one holder at a time, and none left behind by a dead process."""
 
+import shutil
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -63,8 +64,6 @@ def test_the_holder_says_what_it_is_doing_now(tmp_path):
         lock.doing("pushing")
         with pytest.raises(LockHeldError) as held:
             PassLock.take(tmp_path, now=LATER, doing="syncing")
-        # The shorter line replaced the longer whole.
-        assert (tmp_path / LOCK_FILE).read_text().count("\n") == 1
     assert held.value.holder == Holder(since=STARTED, doing="pushing")
 
 
@@ -94,6 +93,7 @@ def test_a_holder_that_cannot_be_read_still_holds_it(tmp_path, written):
 
 
 def test_a_file_left_behind_stops_nobody(tmp_path):
+    (tmp_path / "cache").mkdir()
     (tmp_path / LOCK_FILE).write_text('{"since": "2026-12-01T00:00:00+00:00", "doing": "x"}\n')
     with PassLock.take(tmp_path, now=STARTED, doing="syncing"):
         with pytest.raises(LockHeldError) as held:
@@ -105,7 +105,7 @@ def test_releasing_lets_the_next_pass_in_and_forgets_this_one(tmp_path):
     lock = PassLock.take(tmp_path, now=STARTED, doing="syncing")
     lock.release()
     lock.release()
-    assert (tmp_path / LOCK_FILE).read_bytes() == b""
+    assert not (tmp_path / LOCK_FILE).exists()
     with PassLock.take(tmp_path, now=LATER, doing="syncing"):
         pass
 
@@ -124,6 +124,21 @@ def test_a_released_lock_has_nothing_to_say(tmp_path):
         lock.doing("pushing")
 
 
-def test_an_instance_with_no_cache_gets_one(tmp_path):
-    with PassLock.take(tmp_path / "cache", now=STARTED, doing="syncing"):
-        assert (tmp_path / "cache" / LOCK_FILE).exists()
+def test_emptying_the_cache_lets_no_second_pass_in(tmp_path):
+    with PassLock.take(tmp_path, now=STARTED, doing="syncing") as lock:
+        shutil.rmtree(tmp_path / "cache")
+        with pytest.raises(LockHeldError) as held:
+            PassLock.take(tmp_path, now=LATER, doing="syncing")
+        assert held.value.holder is None
+        lock.doing("pushing")
+        with pytest.raises(LockHeldError) as held:
+            PassLock.take(tmp_path, now=LATER, doing="syncing")
+        assert held.value.holder == Holder(since=STARTED, doing="pushing")
+
+
+def test_a_pass_that_cannot_say_what_it_is_doing_still_holds_it(tmp_path):
+    (tmp_path / "cache").write_text("a file where the directory belongs")
+    with PassLock.take(tmp_path, now=STARTED, doing="syncing"), pytest.raises(LockHeldError):
+        PassLock.take(tmp_path, now=LATER, doing="syncing")
+    with PassLock.take(tmp_path, now=LATER, doing="syncing"):
+        pass

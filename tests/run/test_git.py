@@ -6,9 +6,15 @@ the other machine that moves it.
 """
 
 import datetime
+import http.server
 import os
 import shutil
-from collections.abc import Callable
+import signal
+import subprocess
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -80,6 +86,26 @@ def laptop(tmp_path: Path, instance: Path, own_git: Callable[..., None]) -> Path
     return instance.parent / "laptop"
 
 
+@pytest.fixture
+def owner_ignores(tmp_path: Path, own_git: Callable[..., None]) -> Callable[[str], None]:
+    """Ignore a pattern in every repository of the owner's, as a global excludes file does."""
+
+    def ignore(pattern: str) -> None:
+        (tmp_path / "excludes").write_text(f"{pattern}\n")
+        own_git(tmp_path, "config", "--global", "core.excludesFile", str(tmp_path / "excludes"))
+
+    return ignore
+
+
+def embed(root: Path, own_git: Callable[..., None], name: str) -> None:
+    """A repository of its own inside the instance, with one commit."""
+    inner = root / name
+    inner.mkdir(parents=True)
+    own_git(inner, "init", "-q")
+    (inner / "note.md").write_text("x")
+    commit_all(inner, own_git)
+
+
 def publish(root: Path, name: str, text: str) -> None:
     """Commit ``text`` as ``name`` in ``root`` and push it."""
     (root / name).write_text(text)
@@ -99,6 +125,32 @@ def conflicted(instance: Path, laptop: Path, name: str = "lens.md") -> Git:
     assert merge.outcome is MergeOutcome.CONFLICTED
     assert merge.conflicts == (name,)
     return repo
+
+
+def ends(pid: int) -> bool:
+    """Whether the process is gone: one that was killed lingers until the system reaps it."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def commit_all(root: Path, own_git: Callable[..., None], message: str = "set up") -> None:
+    own_git(root, "add", "-A")
+    own_git(root, "commit", "-q", "-m", message)
+
+
+def content(root: Path) -> dict[str, bytes]:
+    """Every file in the tree but git's own, with its bytes."""
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file() and ".git" not in path.relative_to(root).parts
+    }
 
 
 class TestChanges:
@@ -163,6 +215,44 @@ class TestChanges:
         (alone / "cache").mkdir()
         (alone / "cache" / "run.json").write_text("{}")
         assert states(Git(alone)) == {".gitignore": PathState.UNTRACKED}
+
+    def test_a_named_file_is_listed_whatever_ignores_it(self, alone, owner_ignores):
+        owner_ignores("*.gz")
+        (alone / ".gitignore").write_text("cache/\n")
+        (alone / "cache").mkdir()
+        for name in ("cache/run.json", "export.gz"):
+            (alone / name).write_text("x")
+        repo = Git(alone)
+        listed = repo.changes(["cache/run.json", "export.gz", "corpus/none.gz"])
+        assert {change.path for change in listed} == {"cache/run.json", "export.gz"}
+        assert states(repo) == {".gitignore": PathState.UNTRACKED}
+
+    def test_a_directory_is_read_by_the_instances_own_ignore_rules_alone(
+        self, alone, owner_ignores
+    ):
+        owner_ignores("*.gz")
+        (alone / ".git" / "info" / "exclude").write_text("*.zip\n")
+        (alone / ".gitignore").write_text(".DS_Store\n")
+        for name in ("a.gz", "b.zip", ".DS_Store"):
+            (alone / "corpus" / name).write_text("x")
+        listed = Git(alone).changes(["corpus"])
+        assert {change.path for change in listed} == {"corpus/a.gz", "corpus/b.zip"}
+
+    def test_a_repository_of_its_own_inside_is_never_listed(self, alone, own_git):
+        embed(alone, own_git, "clone")
+        embed(alone, own_git, "corpus/linked")
+        (alone / "empty").mkdir()
+        own_git(alone / "empty", "init", "-q")
+        (alone / ".claude" / "worktrees").mkdir(parents=True)
+        own_git(alone, "worktree", "add", "-q", ".claude/worktrees/agent", "-b", "agent")
+        (alone / ".claude" / "worktrees" / "agent" / "note.md").write_text("x")
+        # One an earlier session recorded a link to, and then worked in.
+        own_git(alone, "add", "corpus/linked")
+        own_git(alone, "commit", "-q", "-m", "link")
+        (alone / "corpus" / "linked" / "note.md").write_text("changed")
+        repo = Git(alone)
+        assert repo.changes() == ()
+        assert repo.changes(["clone", "clone/note.md", "corpus", "empty", ".claude"]) == ()
 
     def test_a_change_says_when_it_was_made_while_it_is_on_disk(self, alone):
         (alone / "lens.md").write_text("Changed.\n")
@@ -259,6 +349,13 @@ class TestCommitPaths:
         commit = Git(alone).commit("flatten", ["corpus/call.md", "corpus"])
         assert files_in(alone, commit) == {"corpus": "A", "corpus/call.md": "D"}
 
+    def test_a_file_replaced_by_a_directory_is_committed(self, alone):
+        (alone / "lens.md").unlink()
+        (alone / "lens.md").mkdir()
+        (alone / "lens.md" / "part.md").write_text("x")
+        commit = Git(alone).commit("split", ["lens.md"])
+        assert files_in(alone, commit) == {"lens.md": "D", "lens.md/part.md": "A"}
+
     def test_a_directory_commits_what_changed_under_it(self, alone):
         (alone / "corpus" / "call.md").unlink()
         (alone / "corpus" / "brief.md").write_text("x")
@@ -307,11 +404,47 @@ class TestCommitPaths:
         assert Git(alone).changes() == ()
 
     def test_a_repository_inside_the_instance_is_passed_over(self, alone, own_git):
-        (alone / "corpus" / "nested").mkdir()
-        own_git(alone / "corpus" / "nested", "init", "-q")
+        embed(alone, own_git, "corpus/nested")
         (alone / "corpus" / "brief.md").write_text("x")
         commit = Git(alone).commit("items", ["corpus"])
         assert files_in(alone, commit) == {"corpus/brief.md": "A"}
+
+    def test_what_the_owner_ignores_on_their_machine_is_committed(self, alone, owner_ignores):
+        owner_ignores("*.gz")
+        (alone / "media").mkdir()
+        for name in ("media/export.gz", "corpus/clip.gz"):
+            (alone / name).write_text("x")
+        repo = Git(alone)
+        commit = repo.commit("named and under a directory", ["media/export.gz", "corpus"])
+        assert files_in(alone, commit) == {"corpus/clip.gz": "A", "media/export.gz": "A"}
+
+    def test_a_rename_of_case_alone_is_committed(self, alone, own_git):
+        if not (alone / "LENS.md").exists():
+            pytest.skip("this disk tells names apart by case")
+        own_git(alone, "mv", "lens.md", "Lens.md")
+        repo = Git(alone)
+        commit = repo.commit("rename", ["lens.md", "Lens.md"])
+        assert files_in(alone, commit) == {"lens.md": "D", "Lens.md": "A"}
+        assert repo.changes() == ()
+
+    def test_a_file_no_longer_tracked_leaves_and_stays_on_disk(self, alone, own_git):
+        (alone / ".gitignore").write_text("call.md\n")
+        own_git(alone, "rm", "-q", "--cached", "corpus/call.md")
+        commit = Git(alone).commit("untrack", ["corpus"])
+        assert files_in(alone, commit) == {"corpus/call.md": "D"}
+        assert (alone / "corpus" / "call.md").exists()
+
+    def test_one_no_longer_tracked_waits_while_something_else_is_staged(self, alone, own_git):
+        (alone / ".gitignore").write_text("call.md\n")
+        (alone / "lens.md").write_text("Theirs, staged.\n")
+        own_git(alone, "add", "lens.md")
+        own_git(alone, "rm", "-q", "--cached", "corpus/call.md")
+        before = said(alone, "rev-parse", "HEAD")
+        with pytest.raises(GitError) as refused:
+            Git(alone).commit("untrack", ["corpus"])
+        assert "corpus/call.md" in refused.value.said
+        assert "lens.md" in refused.value.said
+        assert said(alone, "rev-parse", "HEAD") == before
 
     def test_media_the_attributes_give_to_lfs_commits_without_git_lfs(self, alone):
         shutil.copy(GITATTRIBUTES, alone / ".gitattributes")
@@ -335,11 +468,33 @@ class TestCommitPaths:
             Git(alone).commit("refused", ["lens.md"])
         assert refused.value.said == "not on a Tuesday"
 
-    def test_an_owner_who_signs_commits_is_never_asked_to(self, alone, own_git):
-        own_git(alone, "config", "commit.gpgSign", "true")
-        own_git(alone, "config", "gpg.program", "/usr/bin/false")
-        (alone / "lens.md").write_text("Changed.\n")
-        assert Git(alone).commit("unsigned", ["lens.md"]) is not None
+    def test_a_path_in_conflict_with_no_merge_in_progress_is_refused(self, alone, own_git):
+        (alone / "lens.md").write_text("Stashed.\n")
+        own_git(alone, "stash")
+        (alone / "lens.md").write_text("Committed.\n")
+        repo = Git(alone)
+        repo.commit("ours", ["lens.md"])
+        with pytest.raises(subprocess.CalledProcessError):
+            own_git(alone, "stash", "pop")
+        for paths in (["lens.md"], None):
+            with pytest.raises(GitError) as refused:
+                repo.commit("too soon", paths)
+            assert refused.value.said == "still in conflict: lens.md"
+
+    def test_one_there_before_a_merge_is_not_taken_for_the_merges(self, instance, laptop, own_git):
+        (instance / "lens.md").write_text("Stashed.\n")
+        own_git(instance, "stash")
+        publish(laptop, "lens.md", "Theirs.\n")
+        repo = Git(instance)
+        repo.fetch()
+        repo.merge()
+        publish(laptop, "from-laptop.md", "x")
+        with pytest.raises(subprocess.CalledProcessError):
+            own_git(instance, "stash", "pop")
+        repo.fetch()
+        with pytest.raises(GitError):
+            repo.merge()
+        assert repo.unmerged() == ("lens.md",)
 
 
 class TestCommitEverything:
@@ -359,40 +514,112 @@ class TestCommitEverything:
         }
         assert repo.changes() == ()
 
+    def test_what_the_owner_ignores_is_left_out(self, alone, owner_ignores):
+        owner_ignores("*.gz")
+        (alone / "export.gz").write_text("x")
+        assert Git(alone).commit("nothing") is None
+
+    def test_a_file_no_longer_tracked_leaves_and_stays_on_disk(self, alone, own_git):
+        (alone / ".gitignore").write_text("lens.md\n")
+        own_git(alone, "rm", "-q", "--cached", "lens.md")
+        commit = Git(alone).commit("untrack")
+        assert files_in(alone, commit) == {".gitignore": "A", "lens.md": "D"}
+        assert (alone / "lens.md").exists()
+
+    def test_no_link_to_a_repository_inside_is_recorded(self, alone, own_git):
+        embed(alone, own_git, "clone")
+        embed(alone, own_git, "staged clone")
+        own_git(alone, "add", "staged clone")
+        repo = Git(alone)
+        assert repo.commit("only a clone") is None
+        (alone / "lens.md").write_text("Changed.\n")
+        assert files_in(alone, repo.commit("the rest")) == {"lens.md": "M"}
+        assert repo.changes() == ()
+
     def test_a_clean_tree_is_no_commit(self, alone):
         assert Git(alone).commit("nothing") is None
 
 
 class TestFinishingAMerge:
-    def test_committing_the_resolved_paths_finishes_it(self, instance, laptop):
+    def test_the_paths_resolved_on_disk_finish_it(self, instance, laptop):
         repo = conflicted(instance, laptop)
+        assert repo.merging()
         (instance / "lens.md").write_text("Both.\n")
         (instance / "corpus" / "call.md").write_text("Theirs, not staged.\n")
-        repo.commit("Merge the laptop", ["lens.md"])
+        commit = repo.finish_merge("Merge the laptop", ["lens.md"])
+        assert said(instance, "rev-parse", "HEAD").strip() == commit
         assert len(said(instance, "log", "-1", "--format=%P").split()) == 2
+        assert not repo.merging()
         assert states(repo) == {"corpus/call.md": PathState.MODIFIED}
         assert said(instance, "show", "HEAD:lens.md") == "Both.\n"
         assert repo.push().outcome is PushOutcome.PUSHED
 
-    def test_committing_everything_finishes_it(self, instance, laptop):
+    def test_one_already_staged_needs_no_naming(self, instance, laptop, own_git):
         repo = conflicted(instance, laptop)
         (instance / "lens.md").write_text("Both.\n")
-        repo.commit("Merge the laptop")
-        assert len(said(instance, "log", "-1", "--format=%P").split()) == 2
+        own_git(instance, "add", "lens.md")
+        repo.finish_merge("Merge the laptop", [])
         assert repo.changes() == ()
 
     def test_one_resolved_to_what_we_had_is_still_finished(self, instance, laptop):
         repo = conflicted(instance, laptop)
         (instance / "lens.md").write_text("Ours.\n")
-        assert repo.commit("Keep ours", ["lens.md"]) is not None
+        repo.finish_merge("Keep ours", ["lens.md"])
         assert repo.merge().outcome is MergeOutcome.CURRENT
 
-    def test_a_path_still_in_conflict_refuses_the_commit(self, instance, laptop):
+    def test_one_resolved_by_deleting_it_is_deleted(self, instance, laptop):
+        repo = conflicted(instance, laptop)
+        (instance / "lens.md").unlink()
+        repo.finish_merge("Drop it", ["lens.md"])
+        assert said(instance, "ls-files").split() == ["corpus/call.md"]
+
+    def test_a_path_still_in_conflict_refuses_it(self, instance, laptop):
         repo = conflicted(instance, laptop)
         with pytest.raises(GitError) as refused:
-            repo.commit("too soon", ["corpus/call.md"])
-        assert "unmerged" in refused.value.said
+            repo.finish_merge("too soon", ["corpus/call.md"])
+        assert refused.value.said == "still in conflict: lens.md"
+
+    def test_one_called_resolved_with_its_markers_in_stays_unmerged(self, instance, laptop):
+        repo = conflicted(instance, laptop)
+        with pytest.raises(GitError) as refused:
+            repo.finish_merge("too soon", ["lens.md"])
+        assert refused.value.said == "still in conflict: lens.md"
         assert repo.unmerged() == ("lens.md",)
+
+    def test_one_staged_with_its_markers_in_refuses_it(self, instance, laptop, own_git):
+        repo = conflicted(instance, laptop)
+        own_git(instance, "add", "lens.md")
+        with pytest.raises(GitError) as refused:
+            repo.finish_merge("too soon", [])
+        assert refused.value.said == "still in conflict: lens.md"
+        assert repo.merging()
+
+    def test_a_page_that_quotes_a_conflict_does_not_hold_the_merge(self, instance, laptop):
+        publish(laptop, "how to merge.md", OPENED + CLOSED)
+        repo = conflicted(instance, laptop)
+        (instance / "lens.md").write_text("Both.\n")
+        repo.finish_merge("Merge the laptop", ["lens.md"])
+        assert not repo.merging()
+
+    def test_with_no_merge_in_progress_it_raises(self, alone):
+        with pytest.raises(GitError):
+            Git(alone).finish_merge("nothing", [])
+
+    def test_no_other_commit_finishes_it(self, instance, laptop, own_git):
+        repo = conflicted(instance, laptop)
+        own_git(instance, "add", "lens.md")
+        (instance / "capture.md").write_text("x")
+        for paths in (["capture.md"], None):
+            with pytest.raises(GitError):
+                repo.commit("capture", paths)
+        assert repo.merging()
+
+    def test_no_other_merge_starts_over_it(self, instance, laptop, own_git):
+        repo = conflicted(instance, laptop)
+        own_git(instance, "add", "lens.md")
+        with pytest.raises(GitError):
+            repo.merge()
+        assert repo.merging()
 
 
 class TestFetchAndMerge:
@@ -416,6 +643,7 @@ class TestFetchAndMerge:
             pytest.param("merge.ff", "only", id="only fast-forwards"),
             pytest.param("branch.main.mergeOptions", "--squash", id="the branch squashes"),
             pytest.param("branch.main.mergeOptions", "--no-commit", id="the branch stops short"),
+            pytest.param("merge.verifySignatures", "true", id="only signed commits"),
         ],
     )
     def test_diverged_histories_merge_whatever_the_owner_set(
@@ -456,7 +684,7 @@ class TestFetchAndMerge:
         own_git(instance, "config", "rerere.autoUpdate", "true")
         repo = conflicted(instance, laptop)
         (instance / "lens.md").write_text("Both.\n")
-        repo.commit("resolve it", ["lens.md"])
+        repo.finish_merge("resolve it", ["lens.md"])
         own_git(instance, "reset", "-q", "--hard", "HEAD~1")
         assert repo.merge().conflicts == ("lens.md",)
 
@@ -482,24 +710,33 @@ class TestFetchAndMerge:
         assert repo.push().outcome is PushOutcome.PUSHED
         assert not repo.unpushed()
 
-    def test_a_branch_tracking_a_local_one_uses_the_origins(self, instance, laptop, own_git):
-        own_git(instance, "branch", "side")
-        own_git(instance, "branch", "--set-upstream-to=side")
+    def test_a_tag_named_like_the_branch_changes_nothing(self, instance, laptop, own_git):
+        own_git(instance, "tag", "main")
+        own_git(instance, "tag", "origin/main")
         publish(laptop, "from-laptop.md", "x")
+        (instance / "ours.md").write_text("x")
+        repo = Git(instance)
+        repo.commit("ours", ["ours.md"])
+        assert repo.push().outcome is PushOutcome.MOVED
+        repo.fetch()
+        assert repo.merge().outcome is MergeOutcome.MERGED
+        assert repo.unpushed()
+        assert repo.push().outcome is PushOutcome.PUSHED
+        assert not repo.unpushed()
+        assert said(instance.parent / "origin.git", "for-each-ref", "--format=%(refname)") == (
+            "refs/heads/main\n"
+        )
+
+    def test_a_file_added_to_a_directory_renamed_here_lands_where_it_was_put(
+        self, instance, laptop, own_git
+    ):
+        publish(laptop, "corpus/new.md", "x")
+        own_git(instance, "mv", "corpus", "items")
+        own_git(instance, "commit", "-q", "-m", "rename")
         repo = Git(instance)
         repo.fetch()
         assert repo.merge().outcome is MergeOutcome.MERGED
-
-    def test_an_upstream_of_another_name_is_the_one_used(self, instance, own_git):
-        own_git(instance, "push", "-q", "origin", "HEAD:refs/heads/trunk")
-        own_git(instance, "fetch", "-q")
-        own_git(instance, "branch", "--set-upstream-to=origin/trunk")
-        (instance / "ours.md").write_text("x")
-        repo = Git(instance)
-        commit = repo.commit("ours", ["ours.md"])
-        repo.push()
-        assert said(instance.parent / "origin.git", "rev-parse", "trunk").strip() == commit
-        assert not repo.unpushed()
+        assert (instance / "corpus" / "new.md").exists()
 
     def test_an_origin_with_no_branch_yet_is_current(self, tmp_path, alone, own_git):
         own_git(tmp_path, "init", "-q", "--bare", "empty.git")
@@ -511,10 +748,215 @@ class TestFetchAndMerge:
         assert repo.push().outcome is PushOutcome.PUSHED
         assert not repo.unpushed()
 
-    def test_with_no_branch_checked_out_it_raises(self, instance, own_git):
+    def test_a_repository_with_no_commit_has_nothing_to_merge_into(
+        self, tmp_path, instance, own_git
+    ):
+        fresh = tmp_path / "fresh"
+        fresh.mkdir()
+        own_git(fresh, "init", "-q", "-b", "main")
+        own_git(fresh, "remote", "add", "origin", str(instance.parent / "origin.git"))
+        repo = Git(fresh)
+        repo.fetch()
+        with pytest.raises(GitError):
+            repo.merge()
+
+
+class TestCheckBranch:
+    def test_a_branch_that_follows_itself_or_nothing_is_fine(self, instance, alone):
+        Git(instance).check_branch()
+        Git(alone).check_branch()
+
+    @pytest.mark.parametrize("follows", ["origin/main", "main"], ids=["the origin's", "a local"])
+    def test_a_branch_that_follows_another_is_refused_and_never_pushed(
+        self, instance, own_git, follows
+    ):
+        own_git(instance, "checkout", "-q", "--track", "-b", "draft", follows)
+        own_git(instance, "commit", "-q", "--allow-empty", "-m", "draft")
+        repo = Git(instance)
+        for call in (repo.check_branch, repo.push, repo.merge, repo.fetch, repo.unpushed):
+            with pytest.raises(GitError) as refused:
+                call()
+            assert "draft is checked out and follows main" in refused.value.said
+        assert said(instance.parent / "origin.git", "log", "--all", "--format=%s") == "first\n"
+
+    def test_no_branch_checked_out_is_refused(self, instance, own_git):
         own_git(instance, "checkout", "-q", "--detach")
+        with pytest.raises(GitError) as refused:
+            Git(instance).check_branch()
+        assert refused.value.said == "no branch is checked out"
+
+
+# A stand-in for LFS: a file whose content the machine can't get fails to
+# check out while `offline` exists beside the repositories.
+SMUDGE = """
+content=$(cat)
+case "$content" in *"not here"*) if [ -e "$ROOT/offline" ]; then exit 1; fi;; esac
+printf '%s\\n' "$content"
+"""
+
+
+@pytest.fixture
+def offline(tmp_path: Path, instance: Path, laptop: Path, own_git, monkeypatch) -> Path:
+    """The instance fetched up to a laptop whose newest media it can't get, and its switch.
+
+    The laptop changed ``corpus/call.md`` and ``media/item/a.mp4``, deleted
+    ``old.md``, and added the rest of what it holds.
+    """
+    monkeypatch.setenv("ROOT", str(tmp_path))
+    executable(tmp_path / "smudge", SMUDGE)
+    own_git(tmp_path, "config", "--global", "filter.media.smudge", str(tmp_path / "smudge"))
+    own_git(tmp_path, "config", "--global", "filter.media.clean", "cat")
+    own_git(tmp_path, "config", "--global", "filter.media.required", "true")
+    (laptop / ".gitattributes").write_text("media/** filter=media\n")
+    (laptop / "media" / "item").mkdir(parents=True)
+    (laptop / "media" / "item" / "a.mp4").write_text("a video\n")
+    (laptop / "old.md").write_text("Old.\n")
+    ours = Git(laptop)
+    ours.commit("before")
+    ours.push()
+    Git(instance).fetch()
+    Git(instance).merge()
+
+    (laptop / "corpus" / "call.md").write_text("Theirs.\n")
+    (laptop / "corpus" / "new.md").write_text("Theirs, new.\n")
+    (laptop / "aside").mkdir()
+    (laptop / "aside" / "export.gz").write_text("Theirs, new.\n")
+    (laptop / "old.md").unlink()
+    (laptop / "media" / "item" / "a.mp4").write_text("a video not here\n")
+    (laptop / "media" / "later").mkdir()
+    (laptop / "media" / "later" / "b.mp4").write_text("another not here\n")
+    ours.commit("after")
+    ours.push()
+    Git(instance).fetch()
+    switch = tmp_path / "offline"
+    switch.touch()
+    return switch
+
+
+class TestAMergeThatDies:
+    @pytest.mark.parametrize("diverged", [False, True], ids=["fast-forward", "diverged"])
+    def test_what_it_wrote_is_put_back_and_it_goes_through_later(
+        self, instance, offline, owner_ignores, diverged
+    ):
+        owner_ignores("*.gz")
+        repo = Git(instance)
+        if diverged:
+            (instance / "ours.md").write_text("x")
+            repo.commit("ours", ["ours.md"])
+        (instance / "lens.md").write_text("Being written.\n")
+        (instance / "notes").mkdir()
+        (instance / "notes" / "draft.md").write_text("Being written.\n")
+        before, listed = content(instance), repo.changes()
+        with pytest.raises(GitError) as failed:
+            repo.merge()
+        assert "smudge filter media failed" in failed.value.said
+        assert content(instance) == before
+        assert repo.changes() == listed
+        assert not (instance / "aside").exists()
+        offline.unlink()
+        assert repo.merge().outcome is MergeOutcome.MERGED
+        assert (instance / "media" / "later" / "b.mp4").read_text() == "another not here\n"
+        assert repo.changes() == listed
+
+    def test_a_staged_edit_is_kept_staged(self, instance, offline, own_git):
+        del offline
+        (instance / "lens.md").write_text("Staged.\n")
+        own_git(instance, "add", "lens.md")
+        repo = Git(instance)
+        with pytest.raises(GitError):
+            repo.merge()
+        assert states(repo) == {"lens.md": PathState.MODIFIED}
+        assert said(instance, "diff", "--cached", "--name-only") == "lens.md\n"
+
+    def test_a_file_the_owner_ignores_is_not_taken_for_the_merges(
+        self, instance, offline, owner_ignores
+    ):
+        del offline
+        owner_ignores("*.gz")
+        (instance / "aside").mkdir()
+        (instance / "aside" / "export.gz").write_text("Ours, ignored.\n")
         with pytest.raises(GitError):
             Git(instance).merge()
+        assert (instance / "aside" / "export.gz").exists()
+
+    @pytest.mark.parametrize("diverged", [False, True], ids=["fast-forward", "diverged"])
+    def test_one_out_of_time_is_put_back_too(
+        self, tmp_path, instance, offline, monkeypatch, diverged
+    ):
+        del offline
+        repo = Git(instance)
+        if diverged:
+            (instance / "ours.md").write_text("x")
+            repo.commit("ours", ["ours.md"])
+        script = SMUDGE.replace("exit 1", "sleep 60")
+        executable(tmp_path / "smudge", script)
+        monkeypatch.setattr(run_git, "_LONG_LIMIT", 2)
+        before = content(instance)
+        with pytest.raises(GitError) as failed:
+            repo.merge()
+        assert failed.value.said == "did not finish within 2 seconds"
+        assert content(instance) == before
+        assert repo.changes() == ()
+
+    def test_one_the_process_is_stopped_in_is_put_back_too(self, tmp_path, instance, offline):
+        del offline
+        executable(
+            tmp_path / "smudge", SMUDGE.replace("exit 1", f"kill -INT {os.getpid()}; sleep 60")
+        )
+        before = content(instance)
+        with pytest.raises(KeyboardInterrupt):
+            Git(instance).merge()
+        assert content(instance) == before
+        assert Git(instance).changes() == ()
+
+    def test_a_merge_commit_a_hook_refuses_is_taken_back(self, instance, laptop):
+        publish(laptop, "from-laptop.md", "x")
+        (instance / "ours.md").write_text("x")
+        repo = Git(instance)
+        repo.commit("ours", ["ours.md"])
+        repo.fetch()
+        executable(instance / ".git" / "hooks" / "pre-merge-commit", "echo 'not today'; exit 1")
+        (instance / "lens.md").write_text("Being written.\n")
+        with pytest.raises(GitError) as failed:
+            repo.merge()
+        assert "not today" in failed.value.said
+        assert not repo.merging()
+        assert not (instance / "from-laptop.md").exists()
+        assert states(repo) == {"lens.md": PathState.MODIFIED}
+        assert (instance / "lens.md").read_text() == "Being written.\n"
+
+    def test_what_cannot_be_put_back_is_said(self, tmp_path, instance, offline):
+        del offline
+        executable(tmp_path / "smudge", "exit 1")
+        with pytest.raises(GitError) as failed:
+            Git(instance).merge()
+        assert "what it wrote is still there" in failed.value.said
+
+    def test_lfs_media_that_cannot_be_downloaded_comes_in_as_its_pointer(
+        self, tmp_path, instance, laptop, own_git
+    ):
+        if shutil.which("git-lfs") is None:
+            pytest.skip("git-lfs is not installed")
+        own_git(tmp_path, "lfs", "install", "--skip-repo")
+        origin = tmp_path / "origin.git"
+        own_git(laptop, "remote", "set-url", "origin", origin.as_uri())
+        own_git(instance, "remote", "set-url", "origin", origin.as_uri())
+        own_git(laptop, "lfs", "install", "--local")
+        shutil.copy(GITATTRIBUTES, laptop / ".gitattributes")
+        (laptop / "media").mkdir()
+        (laptop / "media" / "clip.mp4").write_bytes(b"\x00\xff video")
+        theirs = Git(laptop)
+        theirs.commit("clip")
+        assert theirs.push().outcome is PushOutcome.PUSHED
+        shutil.rmtree(origin / "lfs")
+        repo = Git(instance)
+        repo.fetch()
+        assert repo.merge().outcome is MergeOutcome.MERGED
+        assert (instance / "media" / "clip.mp4").read_bytes().startswith(b"version https://git-lfs")
+        assert repo.changes() == ()
+        os.utime(instance / "media" / "clip.mp4", (0, 0))
+        assert repo.changes() == ()
+        assert repo.commit("nothing of it", ["media"]) is None
 
 
 class TestPush:
@@ -566,6 +1008,36 @@ class TestPush:
             repo.push()
         assert "main is protected" in refused.value.said
 
+    @pytest.mark.parametrize("answer", [401, 403, 413, 500, None], ids=str)
+    def test_a_push_that_fails_part_way_over_http_is_unreachable(
+        self, instance, own_git, monkeypatch, answer
+    ):
+        monkeypatch.setenv("no_proxy", "127.0.0.1")
+        own_git(instance, "commit", "-q", "--allow-empty", "-m", "ours")
+        with served(instance.parent / "origin.git", answer) as url:
+            own_git(instance, "remote", "set-url", "origin", url)
+            push = Git(instance).push()
+        assert push.outcome is PushOutcome.UNREACHABLE
+        assert push.said
+
+    def test_an_upload_that_fails_before_the_push_is_unreachable_in_its_words(
+        self, instance, own_git
+    ):
+        # Where LFS uploads.
+        executable(
+            instance / ".git" / "hooks" / "pre-push", "echo 'LFS: storage quota' >&2; exit 1"
+        )
+        own_git(instance, "commit", "-q", "--allow-empty", "-m", "ours")
+        push = Git(instance).push()
+        assert push.outcome is PushOutcome.UNREACHABLE
+        assert "LFS: storage quota" in push.said
+
+    def test_a_push_out_of_time_is_unreachable(self, instance, own_git, monkeypatch):
+        monkeypatch.setattr(run_git, "_LONG_LIMIT", 1)
+        executable(instance / ".git" / "hooks" / "pre-push", "sleep 60")
+        own_git(instance, "commit", "-q", "--allow-empty", "-m", "ours")
+        assert Git(instance).push().outcome is PushOutcome.UNREACHABLE
+
     def test_commits_wait_until_they_are_pushed(self, instance):
         repo = Git(instance)
         assert not repo.unpushed()
@@ -581,6 +1053,36 @@ class TestPush:
 
     def test_an_instance_with_an_origin_has(self, instance):
         assert Git(instance).has_origin()
+
+
+@contextmanager
+def served(origin: Path, answer: int | None) -> Iterator[str]:
+    """``origin`` over HTTP on loopback, whose pushes are answered ``answer``, or dropped."""
+    refs = subprocess.run(  # noqa: S603 — test-built args, no shell
+        ["git", "receive-pack", "--stateless-rpc", "--advertise-refs", str(origin)],  # noqa: S607 — PATH resolution is the dependency contract
+        check=True,
+        capture_output=True,
+    ).stdout
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-git-receive-pack-advertisement")
+            self.end_headers()
+            self.wfile.write(b"001f# service=git-receive-pack\n0000" + refs)
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if answer is not None:
+                self.send_error(answer)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002 — the base's name
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_port}/origin.git"
+        server.shutdown()
 
 
 OPENED = "<<<<<<< HEAD\nOurs.\n"
@@ -718,20 +1220,151 @@ class TestUnattended:
         assert refused.value.said == "0||never"
 
     def test_a_call_out_of_time_is_stopped_whole_and_leaves_no_lock(self, alone, monkeypatch):
-        monkeypatch.setattr(run_git, "_LONG_LIMIT", 1)
+        monkeypatch.setattr(run_git, "_LONG_LIMIT", 3)
         hook = alone / ".git" / "hooks" / "pre-commit"
         executable(hook, "echo $$ > .git/hook-pid; exec sleep 60")
         (alone / "lens.md").write_text("Changed.\n")
         with pytest.raises(GitError) as stopped:
             Git(alone).commit("slow", ["lens.md"])
-        assert "1 second" in stopped.value.said
+        assert "3 seconds" in stopped.value.said
         assert not list((alone / ".git").glob("*.lock"))
-        with pytest.raises(ProcessLookupError):
-            os.kill(int((alone / ".git" / "hook-pid").read_text()), 0)
+        assert ends(int((alone / ".git" / "hook-pid").read_text()))
         hook.unlink()
         assert Git(alone, sleep=never_waits).commit("now", ["lens.md"]) is not None
+
+    def test_what_a_stopped_git_leaves_running_is_killed(self, alone, monkeypatch):
+        monkeypatch.setattr(run_git, "_LONG_LIMIT", 3)
+        monkeypatch.setattr(run_git, "_STOP_GRACE", 0.5)
+        executable(
+            alone / ".git" / "hooks" / "pre-commit",
+            "trap '' TERM; echo $$ > .git/hook-pid; sleep 60",
+        )
+        (alone / "lens.md").write_text("Changed.\n")
+        with pytest.raises(GitError):
+            Git(alone).commit("slow", ["lens.md"])
+        assert ends(int((alone / ".git" / "hook-pid").read_text()))
+
+    def test_what_a_hook_leaves_running_is_not_waited_for(self, alone, monkeypatch):
+        monkeypatch.setattr(run_git, "_LONG_LIMIT", 10)
+        executable(
+            alone / ".git" / "hooks" / "post-commit", "sleep 60 & echo $! > .git/left-running"
+        )
+        (alone / "lens.md").write_text("Changed.\n")
+        assert Git(alone).commit("quick", ["lens.md"]) is not None
+        os.kill(int((alone / ".git" / "left-running").read_text()), signal.SIGKILL)
 
     def test_with_no_git_at_all_it_raises(self, tmp_path, monkeypatch):
         monkeypatch.setenv("PATH", str(tmp_path))
         with pytest.raises(GitError):
             Git(tmp_path).changes()
+
+
+# What gpg prints when it has signed.
+SIGNS = (
+    'cat >/dev/null; echo "[GNUPG:] SIG_CREATED " >&2\n'
+    "printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n'"
+)
+
+
+@pytest.fixture
+def signer(tmp_path: Path, own_git: Callable[..., None]) -> Callable[[str], None]:
+    """Have the owner sign every commit, with a script in gpg's place."""
+
+    def signs_with(script: str) -> None:
+        executable(tmp_path / "gpg", script)
+        own_git(tmp_path, "config", "--global", "gpg.program", str(tmp_path / "gpg"))
+        own_git(tmp_path, "config", "--global", "commit.gpgSign", "true")
+
+    return signs_with
+
+
+def signed(root: Path, commit: str | None) -> bool:
+    return "\ngpgsig " in said(root, "cat-file", "commit", str(commit)).partition("\n\n")[0]
+
+
+class TestSigning:
+    def test_a_commit_is_signed_as_the_owner_asks_and_is_otherwise_the_same(self, alone, signer):
+        signer(SIGNS)
+        before = said(alone, "rev-parse", "HEAD").strip()
+        (alone / "lens.md").write_text("Changed.\n")
+        commit = Git(alone).commit("Take it\n\nWhole.", ["lens.md"])
+        assert signed(alone, commit)
+        assert said(alone, "rev-parse", "HEAD", "HEAD^").split() == [commit, before]
+        assert said(alone, "log", "-1", "--format=%an|%B").strip() == (
+            "Sarah Collins|Take it\n\nWhole."
+        )
+        assert files_in(alone, commit) == {"lens.md": "M"}
+        assert Git(alone).changes() == ()
+
+    def test_an_owner_who_does_not_sign_is_not_signed_for(self, alone, signer, own_git):
+        signer(SIGNS)
+        own_git(alone, "config", "commit.gpgSign", "false")
+        (alone / "lens.md").write_text("Changed.\n")
+        assert not signed(alone, Git(alone).commit("plain", ["lens.md"]))
+
+    def test_a_merge_is_signed_and_keeps_both_sides(self, instance, laptop, signer):
+        publish(laptop, "from-laptop.md", "x")
+        (instance / "ours.md").write_text("x")
+        repo = Git(instance)
+        ours = repo.commit("ours", ["ours.md"])
+        signer(SIGNS)
+        repo.fetch()
+        assert repo.merge().outcome is MergeOutcome.MERGED
+        assert signed(instance, "HEAD")
+        parents = said(instance, "log", "-1", "--format=%P").split()
+        assert parents == [ours, said(laptop, "rev-parse", "HEAD").strip()]
+
+    def test_a_merge_finished_by_hand_is_signed(self, instance, laptop, signer):
+        repo = conflicted(instance, laptop)
+        signer(SIGNS)
+        (instance / "lens.md").write_text("Both.\n")
+        assert signed(instance, repo.finish_merge("Merge the laptop", ["lens.md"]))
+
+    def test_a_fast_forward_leaves_the_other_machines_commit_alone(self, instance, laptop, signer):
+        publish(laptop, "from-laptop.md", "x")
+        signer(SIGNS)
+        repo = Git(instance)
+        repo.fetch()
+        repo.merge()
+        assert said(instance, "rev-parse", "HEAD") == said(laptop, "rev-parse", "HEAD")
+
+    @pytest.mark.parametrize(
+        "script",
+        [
+            pytest.param("exit 1", id="fails"),
+            pytest.param("sleep 60; touch .git/waited", id="waits for someone"),
+        ],
+    )
+    def test_signing_that_does_not_work_leaves_commits_and_merges_whole(
+        self, instance, laptop, signer, monkeypatch, script
+    ):
+        monkeypatch.setattr(run_git, "_SIGN_LIMIT", 1)
+        publish(laptop, "from-laptop.md", "x")
+        signer(script)
+        (instance / "ours.md").write_text("x")
+        repo = Git(instance, sleep=never_waits)
+        commit = repo.commit("ours", ["ours.md"])
+        assert commit == said(instance, "rev-parse", "HEAD").strip()
+        assert not signed(instance, commit)
+        repo.fetch()
+        assert repo.merge().outcome is MergeOutcome.MERGED
+        assert not repo.merging()
+        assert repo.changes() == ()
+        assert not list((instance / ".git").rglob("*.lock"))
+        assert not (instance / ".git" / "waited").exists()
+        assert repo.push().outcome is PushOutcome.PUSHED
+
+    def test_a_hook_that_refuses_is_not_taken_for_the_signing(self, alone, signer):
+        signer(SIGNS)
+        executable(alone / ".git" / "hooks" / "pre-commit", "echo x >> .git/runs; exit 1")
+        (alone / "lens.md").write_text("Changed.\n")
+        with pytest.raises(GitError):
+            Git(alone).commit("refused", ["lens.md"])
+        assert (alone / ".git" / "runs").read_text() == "x\n"
+
+    def test_a_commit_made_on_top_while_signing_is_kept(self, alone, signer):
+        signer(f"git commit -q --allow-empty --no-gpg-sign -m capture\n{SIGNS}")
+        (alone / "lens.md").write_text("Changed.\n")
+        commit = Git(alone).commit("ours", ["lens.md"])
+        assert said(alone, "log", "-2", "--format=%s").split() == ["capture", "ours"]
+        assert said(alone, "rev-parse", "HEAD^").strip() == commit

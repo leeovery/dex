@@ -1,11 +1,11 @@
 """One pass at a time in an instance: an exclusive lock its process holds.
 
-The lock is the kernel's (``flock``), so it goes with the process however
-the process dies, and a file left behind stops nobody. The file is never
-replaced or removed: a lock is on the file itself, and a second one under
-the same name would let a second pass in.
+The lock is the kernel's (``flock``), on the instance's own directory, so it
+goes with the process however the process dies and nothing anyone empties
+can let a second pass in. ``cache/run.lock`` only says who holds it.
 """
 
+import contextlib
 import fcntl
 import json
 import os
@@ -15,9 +15,11 @@ from pathlib import Path
 from types import TracebackType
 from typing import Self
 
+from dex_engine import atomic
+
 __all__ = ["LOCK_FILE", "Holder", "LockHeldError", "PassLock"]
 
-LOCK_FILE = "run.lock"
+LOCK_FILE = "cache/run.lock"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -31,8 +33,8 @@ class Holder:
 class LockHeldError(RuntimeError):
     """Another pass is working in this instance.
 
-    ``holder`` is ``None`` when that pass has taken the lock and not yet
-    said who it is.
+    ``holder`` is ``None`` when what that pass said of itself is missing or
+    can't be read.
     """
 
     def __init__(self, holder: Holder | None) -> None:
@@ -49,50 +51,53 @@ class LockHeldError(RuntimeError):
 class PassLock:
     """The lock, held from :meth:`take` until :meth:`release` or the process's end."""
 
-    def __init__(self, fd: int, since: datetime) -> None:
-        """Hold the locked file ``fd``; callers use :meth:`take`."""
+    def __init__(self, root: Path, fd: int, since: datetime) -> None:
+        """Hold the locked directory ``fd``; callers use :meth:`take`."""
+        self._path = root / LOCK_FILE
         self._fd: int | None = fd
         self._since = since
 
     @classmethod
-    def take(cls, cache_dir: Path, *, now: datetime, doing: str) -> Self:
-        """Take the instance's lock, or say at once who has it.
+    def take(cls, root: Path, *, now: datetime, doing: str) -> Self:
+        """Take the lock on the instance at ``root``, or say at once who has it.
 
         Args:
-            cache_dir: The instance's ``cache/``, created if it is missing.
+            root: The instance's root.
             now: When the pass started, with its timezone.
             doing: What the pass is doing first.
 
         Raises:
             LockHeldError: Another pass holds it.
         """
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        fd = os.open(cache_dir / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
+        fd = os.open(root, os.O_RDONLY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            holder = _read_holder(fd)
             os.close(fd)
-            raise LockHeldError(holder) from None
-        lock = cls(fd, now)
+            raise LockHeldError(_read_holder(root / LOCK_FILE)) from None
+        lock = cls(root, fd, now)
         lock.doing(doing)
         return lock
 
     def doing(self, what: str) -> None:
-        """Say what the pass is doing now, for a second caller to read."""
+        """Say what the pass is doing now, for a second caller to read.
+
+        Best effort: a pass that can't say it still holds the lock.
+        """
         if self._fd is None:
             raise ValueError("the lock was released")
-        line = json.dumps({"since": self._since.isoformat(), "doing": what}).encode() + b"\n"
-        # One write, then the cut: a reader takes the first line, so it never
-        # meets half of one.
-        os.pwrite(self._fd, line, 0)
-        os.ftruncate(self._fd, len(line))
+        text = json.dumps({"since": self._since.isoformat(), "doing": what})
+        with contextlib.suppress(OSError):
+            self._path.parent.mkdir(exist_ok=True)
+            atomic.write_text(self._path, text + "\n")
 
     def release(self) -> None:
         """Let the next pass in; releasing twice does nothing."""
         if self._fd is None:
             return
-        os.ftruncate(self._fd, 0)
+        # While the lock is still held: after it, the file is the next pass's.
+        with contextlib.suppress(OSError):
+            self._path.unlink(missing_ok=True)
         os.close(self._fd)
         self._fd = None
 
@@ -108,13 +113,9 @@ class PassLock:
         self.release()
 
 
-_HOLDER_BYTES = 65536
-
-
-def _read_holder(fd: int) -> Holder | None:
-    line = os.pread(fd, _HOLDER_BYTES, 0).partition(b"\n")[0]
+def _read_holder(path: Path) -> Holder | None:
     try:
-        said = json.loads(line)
+        said = json.loads(path.read_text(encoding="utf-8"))
         return Holder(since=datetime.fromisoformat(said["since"]), doing=str(said["doing"]))
-    except (ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError):
         return None
