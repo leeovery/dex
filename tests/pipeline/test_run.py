@@ -498,8 +498,13 @@ class TestSeedAndDone:
             raise PermissionError("Operation not permitted")
 
         monkeypatch.setattr(run_mod, "_sniff_bytes", unreadable)
-        report = run_mod.run(make_ctx(instance, FakeDriver()))  # completes — no abort
-        flat = " ".join(report.split())
+        ctx = make_ctx(instance, FakeDriver())
+        result = run_mod.run_result(ctx)  # completes — no abort
+        flat = " ".join(result.report.split())
+        assert result.broken == (
+            {"path": "media/aaaaaa/paper.pdf", "why": "Operation not permitted"},
+        )
+        assert result.broken_notes == result.notes
         assert "media file media/aaaaaa/paper.pdf could not be read" in flat
         assert "Operation not permitted" in flat
         entries = ledger.load(instance.ledger_path)
@@ -581,8 +586,11 @@ class TestFrontmatterRefresh:
         bad_dir = instance.enrichment_dir / ITEM
         bad_dir.mkdir(parents=True)
         (bad_dir / "Notes, part 2.md").write_text("hand-written\n", encoding="utf-8")
-        report = run_mod.run(make_ctx(instance, FakeDriver()))  # completes — no abort
-        flat = " ".join(report.split())
+        result = run_mod.run_result(make_ctx(instance, FakeDriver()))  # completes — no abort
+        flat = " ".join(result.report.split())
+        [broken] = result.broken
+        assert broken["path"] == f"enrichment/{ITEM}"
+        assert "Notes, part 2.md" in broken["why"]
         assert f"item {ITEM}: an enrichment file cannot be listed" in flat
         assert "Notes, part 2.md" in flat
         assert "rename it" in flat
@@ -1150,7 +1158,9 @@ class TestHttpOnlySources:
         write_item(instance, urls=[self.HTTP_URL])
         driver = self.scheme_split_driver()
         ctx = make_ctx(instance, driver)
-        report = run_mod.run(ctx)
+        result = run_mod.run_result(ctx)
+        report = result.report
+        assert result.did == result.notes
         assert [unit.url for unit in driver.fetched] == [self.CANONICAL, self.HTTP_URL]
         entry = entry_for(ctx, self.CANONICAL)
         assert entry.status is Status.DONE
@@ -5713,6 +5723,10 @@ class TestResults:
         assert "is unreadable" in unreadable
         assert held.startswith("1 blocked unit waits out its backoff")
         assert result.pacing == (held,)
+        assert result.broken_notes == (unreadable,)
+        [broken] = result.broken
+        assert broken["path"] == "corpus/2026/torn.md"
+        assert broken["why"].startswith("corpus item must open with")
 
     def test_a_refetch_to_the_same_bytes_is_unchanged_and_no_item_to_write_up(self, instance):
         write_item(instance)
@@ -7435,7 +7449,9 @@ class TestRedetection:
         )
         write_item(instance, urls=[self.PDF_URL])
         ctx = make_ctx(instance, FakeDriver(), drivers=self._drivers(instance, transport))
-        report = run_mod.run(ctx)
+        result = run_mod.run_result(ctx)
+        report = result.report
+        assert result.did == result.notes
         entry = entry_for(ctx, self.PDF_URL)
         assert entry.status is Status.DONE
         assert entry.kind is Kind.FILE

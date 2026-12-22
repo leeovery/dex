@@ -14,6 +14,7 @@ from typing import Literal, NotRequired, TypedDict
 from .types import Need, Status
 
 __all__ = [
+    "BrokenFile",
     "CognitiveJob",
     "IncompleteItem",
     "OutstandingUnits",
@@ -113,6 +114,13 @@ class UndescribedItem(TypedDict):
     described: int
 
 
+class BrokenFile(TypedDict):
+    """A file the engine passes over at every run until a session mends it."""
+
+    path: str
+    why: str
+
+
 class RunPayload(TypedDict):
     """The ``enrich-report`` surface's payload."""
 
@@ -155,6 +163,10 @@ class RunResult:
         pacing: Those of ``notes`` that say only what the engine takes up by
             itself later, or what the owner's config holds back: true again
             at every run, and nothing anyone has to act on.
+        did: Those of ``notes`` that say how the run dealt with something,
+            where nothing went wrong and nothing is owed.
+        broken: The files it passed over, and will until they are mended.
+        broken_notes: Those of ``notes`` that say so.
         issues_filed: How many engine issues the run filed upstream.
     """
 
@@ -169,6 +181,9 @@ class RunResult:
     notes: tuple[str, ...]
     issues_filed: int
     pacing: tuple[str, ...] = ()
+    did: tuple[str, ...] = ()
+    broken: tuple[BrokenFile, ...] = ()
+    broken_notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

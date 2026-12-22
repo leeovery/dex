@@ -439,6 +439,28 @@ class TestSyncResult:
         assert result.release_check.startswith("release check failed (offline)")
         assert result.release_check in result.notes
 
+    def test_a_remote_that_lists_no_release_is_said_as_an_unsettled_check(self, inst, template):
+        write_pin(inst.root, "v0.2.0", commit_for("v0.2.0"))
+        result = self.result(inst, template, listing="")
+        assert result.release_check == (
+            "pinned v0.2.0, but the remote lists no release tags — pin left alone; check the remote"
+        )
+
+    def test_what_held_claude_md_and_what_filing_a_switch_did_are_told_apart(self, inst, template):
+        (inst.root / "CLAUDE.md").write_text("The owner's own.\n")
+        result = self.result(
+            inst,
+            template,
+            uncommitted=lambda _path: "it has uncommitted changes",
+            switch=lambda _root, **_seams: Switch(SwitchResult.FAILED, SwitchFailure.NO_ANSWER),
+            gh=FakeGh(),
+        )
+        assert result.held is not None
+        assert result.held.startswith("left CLAUDE.md untouched: it has uncommitted changes")
+        [filing] = result.filing
+        assert filing.startswith("filed engine issue #7")
+        assert {result.held, filing} <= set(result.notes)
+
     def test_the_pin_is_the_one_this_sync_settled_on(self, inst, template):
         result = self.result(inst, template, listing=listing_for("v0.1.0"), running_version="0.1.0")
         assert result.pin == "v0.1.0"

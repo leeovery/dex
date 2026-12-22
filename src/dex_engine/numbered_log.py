@@ -17,7 +17,7 @@ import datetime
 import json
 from pathlib import Path
 
-__all__ = ["append", "read"]
+__all__ = ["append", "number_in", "read"]
 
 
 def read(path: Path, *, record: str, repair: str, error: type[Exception]) -> set[int]:
@@ -46,22 +46,33 @@ def read(path: Path, *, record: str, repair: str, error: type[Exception]) -> set
             continue
         where = f"{path}:{lineno}"
         try:
-            raw = json.loads(line)
+            numbers.add(number_in(line))
         except json.JSONDecodeError as e:
             raise error(
                 f"{where}: unparseable {record} record ({e}) — a half-written line is not "
                 f"a record: {repair}"
             ) from e
-        if not isinstance(raw, dict):
-            raise error(f"{where}: record must be a JSON object: {line!r}")
-        number = raw.get("number")
-        if not isinstance(number, int) or isinstance(number, bool):
-            raise error(
-                f"{where}: record must carry an integer 'number' ({{number, engine, date}}): "
-                f"{line!r}"
-            )
-        numbers.add(number)
+        except ValueError as e:
+            raise error(f"{where}: {e}") from e
     return numbers
+
+
+def number_in(line: str) -> int:
+    """The number one line records.
+
+    Raises:
+        json.JSONDecodeError: The line is torn.
+        ValueError: It is whole, and no ``{number, engine, date}`` record.
+    """
+    raw = json.loads(line)
+    if not isinstance(raw, dict):
+        raise ValueError(f"record must be a JSON object: {line!r}")
+    number = raw.get("number")
+    if not isinstance(number, int) or isinstance(number, bool):
+        raise ValueError(
+            f"record must carry an integer 'number' ({{number, engine, date}}): {line!r}"
+        )
+    return number
 
 
 def append(path: Path, *, number: int, engine: str, date: datetime.date) -> None:

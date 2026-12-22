@@ -13,14 +13,15 @@ wrote itself.
 import contextlib
 import dataclasses
 import datetime
+import functools
 import re
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from importlib.resources.abc import Traversable
 from pathlib import Path
 
-from dex_engine import directives
-from dex_engine.directives import Directive, DirectiveError
+from dex_engine import directives, migrations
+from dex_engine.directives import Directive
 from dex_engine.gitread import git_output
 from dex_engine.inbox import GithubSeams, InboxFailure, InboxResult, reconcile
 from dex_engine.instance_map import write_map
@@ -35,7 +36,8 @@ from dex_engine.pipeline.results import RunResult, StatusResult, needs_you
 from dex_engine.pipeline.run import RunContext, items_owing_work, run_result, status_result
 from dex_engine.pipeline.types import Config, Instance, Need
 from dex_engine.render import kernel, surfaces
-from dex_engine.run import health, jobs, memory, tree
+from dex_engine.run import health, jobs, memory, state, tree
+from dex_engine.run.branch import astray
 from dex_engine.run.git import Change, Git, GitError, MergeOutcome, PathState, PushOutcome
 from dex_engine.run.jobs import Job, JobKind, one_line
 from dex_engine.run.lock import LockHeldError, PassLock
@@ -94,6 +96,7 @@ class _Pass:
     ``held`` is what it has written and not yet committed, ``taken`` maps
     each capture that became an item to the item's id, and ``pushed`` counts
     the commits that reached the origin, an earlier run's included.
+    ``push_refused`` is why the last push did not land, while none has since.
     """
 
     instance: Instance
@@ -101,7 +104,7 @@ class _Pass:
     lock: PassLock
     asked_to_check: bool
     remembered: memory.Memory
-    doing: str = ""
+    doing: str = "Starting"
     resumed: bool = False
     synced: SyncResult | None = None
     context: RunContext | None = None
@@ -109,11 +112,12 @@ class _Pass:
     taken: dict[str, str] = field(default_factory=dict)
     enriched: RunResult | None = None
     standing: StatusResult | None = None
-    checked: LintOutcome | None = None
+    health: str | None = None
     held: set[str] = field(default_factory=set)
     set_aside: list[str] = field(default_factory=list)
     committed: int = 0
     pushed: int = 0
+    push_refused: str | None = None
     jobs: list[Job] = field(default_factory=list)
     wrong: list[str] = field(default_factory=list)
     failed: bool = False
@@ -148,9 +152,10 @@ def run_pass(
         _take_steps(p)
         if p.resumed:
             return None
+        _remember_the_check_handed_out(p)
         return PassResult(
             report=surfaces.render("run-report", _payload(p)),
-            exit_code=1 if p.failed else 0,
+            exit_code=1 if _unwell(p) else 0,
             jobs=tuple(p.jobs),
         )
 
@@ -165,7 +170,12 @@ def _take_steps(p: _Pass) -> None:
             if stopping or p.resumed:
                 return
     except Exception as e:  # noqa: BLE001 — the pass's one edge: what fails is reported, never a traceback
-        _fail(p, e)
+        broken = _state_that_broke_it(p, e)
+        if broken:
+            p.jobs = list(broken)
+            _commit_what_it_holds(p)
+        else:
+            _fail(p, e)
 
 
 def _begin(p: _Pass, doing: str) -> None:
@@ -176,38 +186,74 @@ def _begin(p: _Pass, doing: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Before anything is built on: the tree, the engine, and what was left behind
+# Before anything is built on: the checkout, the engine, and what was left behind
 # ---------------------------------------------------------------------------
 
 
-def _look_at_the_tree(p: _Pass) -> tuple[Job, ...]:
-    """Refuse a checkout the pass must not commit to, and stop at a merge left part way.
+def _open_the_memory(p: _Pass) -> tuple[Job, ...]:
+    """Date a memory that starts from nothing, and keep what was asked for before anything stops."""
+    if p.remembered.begun is None:
+        _remember(p, begun=p.seams.today())
+    if p.asked_to_check:
+        _remember(p, check_asked=True, check_handed=None)
+    return ()
+
+
+def _look_at_the_checkout(p: _Pass) -> tuple[Job, ...]:
+    """Stop at a checkout captures don't arrive on, or with a merge or a rebase half done.
 
     Before sync, which could otherwise migrate state files that hold
     conflict markers.
     """
-    _begin(p, "Looking at the tree")
+    _begin(p, "Looking at the checkout")
     git = p.seams.git
-    try:
-        git.check_branch()
-    except GitError as e:
-        raise GitError(
-            "branch", f"{e.said}. A run commits and pushes its own branch: check that out first"
-        ) from e
-    if not git.merging() and not git.unmerged():
+    wrong = astray(git, p.instance.root)
+    if not wrong:
         return ()
-    try:
-        pending = _pending(p)
-    except DirectiveError:
-        # The log of them may be one of the files in conflict.
-        pending = []
-    return (_leftovers_job(p, tree.uncommitted(git), pending),)
+    return (
+        jobs.astray(
+            p.instance,
+            wrong,
+            tree.uncommitted(git),
+            handover=p.remembered.handover,
+            now=p.seams.now(),
+        ),
+    )
+
+
+_SYNC_WRITES = frozenset(
+    {
+        PIN_FILE,
+        "CLAUDE.md",
+        ".claude/dex-contract.md",
+        ".gitattributes",
+        "bin/dex",
+        # What it filed when a machine's switch to the shared server failed.
+        f"state/{issues.MEMORY_FILE}",
+    }
+)
+_ENGINE_SKILLS = ".claude/skills/dex-"
+
+
+def _syncs_own(p: _Pass, changed: set[str]) -> set[str]:
+    """What sync itself changed, of all that changed while it ran.
+
+    It asks the network which releases there are, and another session may
+    save a page meanwhile. A migration may write anywhere in the instance,
+    so when one was applied everything is taken for its work.
+    """
+    applied = migrations.log_path(p.instance.root).relative_to(p.instance.root)
+    if str(applied) in changed:
+        return changed
+    return {path for path in changed if path in _SYNC_WRITES or path.startswith(_ENGINE_SKILLS)}
 
 
 def _sync(p: _Pass) -> tuple[Job, ...]:
     """Bring the engine and its files up to date, and commit exactly what that changed."""
     _begin(p, "Syncing the engine")
-    with _holding_changes(p, lambda: tree.uncommitted(p.seams.git)):
+    with _holding_changes(
+        p, lambda: tree.uncommitted(p.seams.git), ours=functools.partial(_syncs_own, p)
+    ):
         synced = p.seams.sync()
     if synced is None:
         p.resumed = True
@@ -241,17 +287,16 @@ def _anomalies_of(migration: AppliedMigration) -> list[str]:
 def _stop_at_leftovers(p: _Pass) -> tuple[Job, ...]:
     _begin(p, "Looking for work left uncommitted")
     found = tree.uncommitted(p.seams.git)
-    return (_leftovers_job(p, found, _pending(p)),) if found else ()
-
-
-def _leftovers_job(p: _Pass, found: dict[str, Change], pending: Sequence[Directive]) -> Job:
-    return jobs.leftovers(
-        p.instance,
-        found,
-        merging=p.seams.git.merging(),
-        pending=pending,
-        handover=p.remembered.handover,
-        now=p.seams.now(),
+    if not found:
+        return ()
+    return (
+        jobs.leftovers(
+            p.instance,
+            found,
+            pending=_pending(p),
+            handover=p.remembered.handover,
+            now=p.seams.now(),
+        ),
     )
 
 
@@ -300,7 +345,12 @@ def _recompiled(instance: Instance) -> bool:
 
 
 def _push(p: _Pass) -> tuple[Job, ...]:
-    """Push whatever the origin does not hold, over whatever landed there meanwhile."""
+    """Push whatever the origin does not hold, over whatever landed there meanwhile.
+
+    One that does not land is kept to report, and the pass goes on: a
+    storage quota or a rule on the branch can stand for weeks, and captures
+    are taken in all the same.
+    """
     git = p.seams.git
     if not git.unpushed():
         return ()
@@ -311,13 +361,19 @@ def _push(p: _Pass) -> tuple[Job, ...]:
             if stopping:
                 return stopping
         waiting = _unpushed_commits(p.instance)
-        push = git.push()
+        try:
+            push = git.push()
+        except GitError as refused:
+            p.push_refused = refused.said
+            return ()
         if push.outcome is PushOutcome.PUSHED:
             p.pushed += waiting
+            p.push_refused = None
             return ()
+        p.push_refused = push.said
         if push.outcome is PushOutcome.UNREACHABLE:
-            break
-    raise GitError("push", push.said)
+            return ()
+    return ()
 
 
 def _unpushed_commits(instance: Instance) -> int:
@@ -328,6 +384,16 @@ def _unpushed_commits(instance: Instance) -> int:
 # ---------------------------------------------------------------------------
 # The content
 # ---------------------------------------------------------------------------
+
+
+def _stop_at_unreadable_state(p: _Pass) -> tuple[Job, ...]:
+    """After the pull, because a merge can bring a torn line in."""
+    _begin(p, "Reading the state files")
+    return _unreadable_state(p)
+
+
+def _unreadable_state(p: _Pass) -> tuple[Job, ...]:
+    return tuple(jobs.unreadable_state(one) for one in state.unreadable(p.instance))
 
 
 def _pending(p: _Pass) -> list[Directive]:
@@ -341,9 +407,22 @@ def _stop_at_a_directive(p: _Pass) -> tuple[Job, ...]:
 
 
 def _bring_in_staged_files(p: _Pass) -> tuple[Job, ...]:
-    """Bring staged files in, and push them at once: their release copies are gone."""
+    """Bring staged files in, and push them at once: their release copies are gone.
+
+    Left where they are while no push lands, or this machine would hold the
+    only copies.
+    """
     _begin(p, "Bringing in staged files")
+    if p.push_refused is not None:
+        waiting = sum(map(_still_staged, p.instance.inbox_dir.glob("*.md")))
+        if waiting:
+            p.wrong.append(
+                f"{kernel.plural(waiting, 'staged file')} not brought in, because none is "
+                "until a push lands"
+            )
+        return ()
     p.inbox = reconcile(p.instance, p.seams.github)
+    p.jobs += [_lost_file(p, failure) for failure in p.inbox.failures if failure.lost]
     if any(failure.capture is None for failure in p.inbox.failures):
         p.failed = True
     if not p.inbox.written:
@@ -352,6 +431,13 @@ def _bring_in_staged_files(p: _Pass) -> tuple[Job, ...]:
     count = kernel.plural(_brought_in(p.inbox), "staged file")
     _commit(p, f"inbox: {count} brought in", p.inbox.written)
     return _push(p)
+
+
+def _lost_file(p: _Pass, failure: InboxFailure) -> Job:
+    capture = p.instance.inbox_dir / str(failure.capture)
+    _, note = parse_capture(capture.read_text(encoding="utf-8"))
+    path = str(capture.relative_to(p.instance.root))
+    return jobs.lost_file(p.instance, path, failure.why, note)
 
 
 def _brought_in(inbox: InboxResult) -> int:
@@ -408,14 +494,20 @@ _ENRICH_STATE = frozenset({"state/enrichment-ledger.jsonl", f"state/{issues.MEMO
 _DESCRIPTION = re.compile(r"enrichment/[^/]+/media-\d+\.md")
 
 
-def _enrichs_own(change: Change) -> bool:
+def _excluded(instance: Instance, change: Change) -> bool:
+    """Whether a file went because its item did, which another session's exclusion does."""
+    item = change.path.split("/")[1]
+    return change.state is PathState.DELETED and not item_path(instance, item).exists()
+
+
+def _enrichs_own(instance: Instance, change: Change) -> bool:
     """Whether an enrich run could have written this path, or only another session."""
     match change.path.partition("/")[0]:
         case "corpus":
             # It refreshes an item's frontmatter, and neither adds nor removes one.
             return change.state is PathState.MODIFIED
         case "enrichment":
-            return _DESCRIPTION.fullmatch(change.path) is None
+            return _DESCRIPTION.fullmatch(change.path) is None and not _excluded(instance, change)
         case _:
             return change.path in _ENRICH_STATE
 
@@ -425,7 +517,8 @@ def _enrich(p: _Pass) -> tuple[Job, ...]:
     context = _context(p)
 
     def written() -> list[str]:
-        return [path for path, one in tree.uncommitted(p.seams.git).items() if _enrichs_own(one)]
+        found = tree.uncommitted(p.seams.git)
+        return [path for path, change in found.items() if _enrichs_own(p.instance, change)]
 
     with _holding_changes(p, written):
         p.enriched = run_result(context)
@@ -452,22 +545,45 @@ def _work_message(p: _Pass) -> tuple[str, list[str]]:
     return subject, list(dict.fromkeys([*p.taken.values(), *named]))
 
 
+# Work that settles what a check would find: an item not written up yet has
+# no place in the taxonomy, and no page cites it.
+_BEFORE_A_CHECK = frozenset({JobKind.CAPTURE, JobKind.WRITE_UP, JobKind.READ, JobKind.DESCRIBE})
+
+
 def _check_health(p: _Pass) -> tuple[Job, ...]:
-    """Run the mechanical health check when it is due, and list it when it needs a session."""
-    judged = health.last_judged(p.instance)
-    if not p.asked_to_check and not health.due(
-        p.remembered.last_mechanical_check, judged, today=p.seams.today()
-    ):
+    """Run the health check when it is due, once no item waits, and list it if it needs a session.
+
+    One a session was given stays owed, and runs again at every pass, until
+    a session logs it or it comes back needing none.
+    """
+    today = p.seams.today()
+    judged = health.last_judged(p.instance, today=today)
+    handed = p.remembered.check_handed
+    if handed is not None and judged is not None and judged >= handed:
+        _remember(p, check_asked=False, check_handed=None)
+    owed = p.remembered.check_asked or p.remembered.check_handed is not None
+    if not owed and not health.due(p.remembered.last_mechanical_check, judged, today=today):
+        return ()
+    if any(job.kind in _BEFORE_A_CHECK for job in p.jobs):
+        p.health = "the health check is due, and waits until no capture or item does"
         return ()
     _begin(p, "Checking the instance's health")
     outcome = _tidied(p)
-    _remember(p, last_mechanical_check=p.seams.today())
     _commit(p, "health check: page headers and ledger tidied")
-    p.checked = outcome
     why = _why_judge(p, outcome, judged)
     if why:
         p.jobs.append(jobs.health_check(outcome, why=why))
+    else:
+        _remember(p, last_mechanical_check=today, check_handed=None)
+        p.health = "ran the health check: nothing failing, and nothing new to judge"
     return ()
+
+
+def _remember_the_check_handed_out(p: _Pass) -> None:
+    """Keep the day a check was first given to a session: a list that goes out, never one lost."""
+    given = any(job.kind is JobKind.CHECK for job in p.jobs)
+    if given and p.remembered.check_handed is None:
+        _remember(p, check_handed=p.seams.today())
 
 
 def _tidied(p: _Pass) -> LintOutcome:
@@ -495,7 +611,7 @@ def _why_judge(p: _Pass, outcome: LintOutcome, judged: datetime.date | None) -> 
     """Why this check needs a session, or nothing when the code's part was all of it."""
     if outcome.exit_code:
         return kernel.plural(len(outcome.failures), "failure")
-    if p.asked_to_check:
+    if p.remembered.check_asked:
         return "asked for"
     if not health.items_added_since(p.instance, judged):
         return ""
@@ -520,6 +636,8 @@ def _list_jobs(p: _Pass) -> tuple[Job, ...]:
     )
     p.jobs += jobs.parked(p.standing.parked)
     p.jobs += jobs.undescribed(p.standing.undescribed)
+    broken = () if p.enriched is None else p.enriched.broken
+    p.jobs += [jobs.unreadable_item(file) for file in broken]
     return ()
 
 
@@ -531,18 +649,20 @@ def _push_the_rest(p: _Pass) -> tuple[Job, ...]:
 
 
 _STEPS: tuple[Callable[[_Pass], tuple[Job, ...]], ...] = (
-    _look_at_the_tree,
+    _open_the_memory,
+    _look_at_the_checkout,
     _sync,
     _stop_at_leftovers,
     _stop_at_anomalies,
     _pull,
+    _stop_at_unreadable_state,
     _stop_at_a_directive,
     _bring_in_staged_files,
     _take_in_captures,
     _enrich,
     _compile_the_map,
-    _check_health,
     _list_jobs,
+    _check_health,
     _push_the_rest,
 )
 
@@ -553,16 +673,21 @@ _STEPS: tuple[Callable[[_Pass], tuple[Job, ...]], ...] = (
 
 
 @contextlib.contextmanager
-def _holding_changes(p: _Pass, look: Callable[[], Iterable[str]]) -> Iterator[None]:
-    """Hold for the next commit whatever changed among the paths ``look`` gives, even in failing."""
+def _holding_changes(
+    p: _Pass, look: Callable[[], Iterable[str]], ours: Callable[[set[str]], set[str]] = set
+) -> Iterator[None]:
+    """Hold for the next commit what changed among the paths ``look`` gives, even in failing.
+
+    ``ours`` picks out, of those, what the pass itself changed.
+    """
     root = p.instance.root
     before = tree.marks(root, look())
     try:
         yield
     except Exception:
-        p.held |= tree.changed(before, tree.marks(root, look()))
+        p.held |= ours(tree.changed(before, tree.marks(root, look())))
         raise
-    p.held |= tree.changed(before, tree.marks(root, look()))
+    p.held |= ours(tree.changed(before, tree.marks(root, look())))
 
 
 def _commit(p: _Pass, subject: str, named: Iterable[str] = ()) -> None:
@@ -585,6 +710,16 @@ def _remember(p: _Pass, **said: object) -> None:
 _STATED = (OSError, ValueError, RuntimeError)
 
 
+def _state_that_broke_it(p: _Pass, e: Exception) -> tuple[Job, ...]:
+    """The state files that will not read, when they can be why a step failed."""
+    if isinstance(e, GitError) or not isinstance(e, _STATED):
+        return ()
+    try:
+        return _unreadable_state(p)
+    except OSError:
+        return ()
+
+
 def _fail(p: _Pass, e: Exception) -> None:
     """End the pass on ``e``: file it if it is a defect, commit what the pass holds, and say so."""
     p.failed = True
@@ -593,6 +728,11 @@ def _fail(p: _Pass, e: Exception) -> None:
         said = f"{type(e).__name__}: {said}"
         p.wrong += _file(p, e)
     p.wrong.append(f"{p.doing}: {said or type(e).__name__}")
+    _commit_what_it_holds(p)
+
+
+def _commit_what_it_holds(p: _Pass) -> None:
+    """Commit what a pass that ends early had done by then."""
     subject, named = (_sync_message(p), []) if p.synced is None else _work_message(p)
     try:
         _commit(p, subject, named)
@@ -647,9 +787,14 @@ def _payload(p: _Pass) -> dict[str, object]:
             payload["lens"] = p.synced.lens_note
         if p.synced.switch is not None:
             payload["switch"] = switch_row(p.synced.switch)
-    if p.failed:
+    if _unwell(p):
         payload["failed"] = True
     return payload
+
+
+def _unwell(p: _Pass) -> bool:
+    """Whether the pass itself failed, or what it did is still on this machine alone."""
+    return p.failed or p.push_refused is not None
 
 
 def _sections(left: Sequence[Job]) -> list[dict[str, object]]:
@@ -683,8 +828,11 @@ def _did(p: _Pass) -> list[str]:
         counts = p.enriched.counts
         states = ", ".join(f"{count} {status}" for status, count in counts.items())
         done.append(f"fetched {kernel.plural(sum(counts.values()), 'source')}: {states}")
-    if p.checked is not None and all(job.kind is not JobKind.CHECK for job in p.jobs):
-        done.append("ran the health check: nothing failing, and nothing new to judge")
+    done += _parked_now(p)
+    if p.enriched is not None:
+        done += p.enriched.did
+    if p.health is not None:
+        done.append(p.health)
     done += [
         f"moved a file git ignores out of the pull's way, to {kernel.code(place)}"
         for place in p.set_aside
@@ -692,14 +840,33 @@ def _did(p: _Pass) -> list[str]:
     return [*done, *_committed(p)]
 
 
+def _parked_now(p: _Pass) -> list[str]:
+    """Each source this pass parked, but for those a job above says it of."""
+    listed = {job.subject for job in p.jobs}
+    return [
+        f"parked {unit['url']} of {kernel.code(unit['item'])}: {one_line(unit['reason'])}"
+        for unit in (() if p.enriched is None else p.enriched.parked)
+        if unit["url"] not in listed
+    ]
+
+
 def _synced(synced: SyncResult) -> list[str]:
     lines = []
     if synced.previous_pin is not None and synced.previous_pin != synced.pin:
         lines.append(f"took engine release {synced.pin}, from {synced.previous_pin}")
-    if synced.applied:
-        numbers = ", ".join(str(one.number) for one in synced.applied)
-        lines.append(f"applied {kernel.plural(len(synced.applied), 'migration')}: {numbers}")
-    return lines
+    idle = [str(one.number) for one in synced.applied if not one.report.actions]
+    lines += [_migrated(one) for one in synced.applied if one.report.actions]
+    if idle:
+        noun = "migration" if len(idle) == 1 else "migrations"
+        lines.append(f"applied {noun} {', '.join(idle)}, with nothing to change here")
+    return [*lines, *filter(None, [synced.held]), *synced.filing]
+
+
+def _migrated(migration: AppliedMigration) -> str:
+    """What one migration did, by its first action: the sum of the rest, where it has one."""
+    first, *rest = migration.report.actions
+    more = f" (and {len(rest)} more)" if rest else ""
+    return f"migration {migration.number}: {one_line(first)}{more}"
 
 
 def _committed(p: _Pass) -> list[str]:
@@ -721,13 +888,31 @@ def _for_the_owner(p: _Pass) -> list[str]:
 def _went_wrong(p: _Pass) -> list[str]:
     release_check = None if p.synced is None else p.synced.release_check
     listed = {job.subject for job in p.jobs if job.kind is JobKind.CAPTURE}
-    notes = () if p.enriched is None else p.enriched.notes
-    pacing = () if p.enriched is None else p.enriched.pacing
     return [
         *([one_line(release_check)] if release_check else []),
         *(_inbox_failure(one) for one in p.inbox.failures if f"inbox/{one.capture}" not in listed),
-        *(note for note in notes if note not in pacing),
+        *(() if p.enriched is None else _troubles(p.enriched)),
         *p.wrong,
+        *_unlanded(p),
+    ]
+
+
+def _troubles(enriched: RunResult) -> list[str]:
+    """The enrich run's notes that say something went wrong, and are said nowhere else."""
+    elsewhere = {*enriched.pacing, *enriched.did, *enriched.broken_notes}
+    return [note for note in enriched.notes if note not in elsewhere]
+
+
+def _unlanded(p: _Pass) -> list[str]:
+    if p.push_refused is None:
+        return []
+    count = _unpushed_commits(p.instance)
+    held = f"{kernel.plural(count, 'commit')} {'is' if count == 1 else 'are'}"
+    return [
+        (
+            f"the push did not land, so {held} on this machine alone, and the next run tries "
+            f"again: {one_line(p.push_refused)}"
+        )
     ]
 
 

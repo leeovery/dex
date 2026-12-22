@@ -182,6 +182,21 @@ class TestMaterialize:
         assert "malformed asset URL" in gh.out
         assert "may be lost" in gh.out
 
+    @pytest.mark.parametrize(
+        ("capture", "github", "lost"),
+        [
+            ({"asset": "https://evil.example/assets/1"}, {}, True),
+            ({}, {"asset_status": 404}, True),
+            ({}, {"asset_status": 500}, False),
+            ({}, {"lfs_ok": False}, False),
+        ],
+        ids=["malformed", "gone", "no answer", "not an LFS pointer"],
+    )
+    def test_only_a_file_that_can_never_come_is_lost(self, instance, capture, github, lost):
+        write_capture(instance, **capture)
+        [failure] = reconcile(instance, FakeGithub(**github).seams()).failures
+        assert failure.lost == lost
+
     def test_gone_asset_with_local_file_updates_pointer(self, instance):
         capture = write_capture(instance)
         dest = instance.root / REL

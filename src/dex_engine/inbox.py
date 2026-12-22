@@ -112,11 +112,13 @@ class InboxFailure:
 
     ``capture`` is the capture file's name, or ``None`` when no one capture
     is at fault: no GitHub auth for the staged ones, the standing release,
-    or an error that cut the reconcile short.
+    or an error that cut the reconcile short. ``lost`` says no later
+    reconcile can do better: there is no file left to fetch for it.
     """
 
     capture: str | None
     why: str
+    lost: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -318,10 +320,10 @@ class _Reconcile:
     notes: list[str] = field(default_factory=list)
     written: list[str] = field(default_factory=list)
 
-    def fail_capture(self, path: Path, why: str) -> bool:
+    def fail_capture(self, path: Path, why: str, *, lost: bool = False) -> bool:
         """Say and record why one capture failed; False, for the caller to return."""
         self.seams.echo(f"  FAIL {path.name}: {why}")
-        self.failures.append(InboxFailure(capture=path.name, why=why))
+        self.failures.append(InboxFailure(capture=path.name, why=why, lost=lost))
         return False
 
     def fail_release(self, why: str) -> None:
@@ -337,12 +339,15 @@ class _Reconcile:
                 path,
                 f"malformed asset URL {asset_url!r} — the capture "
                 f"client's upload step likely failed; the binary may be lost",
+                lost=True,
             )
         status, meta = self.seams.api(asset_url, token)
         name = frontmatter.get("name") or (str(meta["name"]) if meta else "")
         if not name:
             return self.fail_capture(
-                path, f"pointer has no name and asset lookup returned {status}"
+                path,
+                f"pointer has no name and asset lookup returned {status}",
+                lost=status == 404,  # noqa: PLR2004 — HTTP status codes are self-naming
             )
         rel = _media_path(asset.group(1), name)
         dest = self.instance.root / rel
@@ -368,6 +373,7 @@ class _Reconcile:
             path,
             f"asset is gone and {rel} doesn't exist locally "
             f"— did a prior ingest on another machine push this? git pull first.",
+            lost=True,
         )
 
     def _fetched(self, path: Path, asset_url: str, token: str, dest: Path, size: int) -> bool:

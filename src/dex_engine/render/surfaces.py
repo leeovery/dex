@@ -1333,11 +1333,28 @@ _GATES = (
 )
 _INGEST_ITEM = f"`{_RUN_REFERENCES}/ingest-item.md`"
 
-# Each kind of job: its section's title, what one row of it is, and how it is done.
+# Each kind of job: its section's title, what one row of it is, where they are
+# worth counting, and how it is done.
 _RUN_JOBS: dict[str, tuple[str, str, str]] = {
+    "branch": (
+        "Set the checkout right",
+        "",
+        (
+            f"the rules are in `{_RUN_REFERENCES}/gates.md`; a run works only on the branch "
+            "captures arrive on, with nothing half done in it"
+        ),
+    ),
     "leftovers": ("Settle what was left uncommitted", "file", _GATES),
     "anomaly": ("Repair what a migration could not", "row", _GATES),
     "conflict": ("Resolve the pull's conflict", "file", _GATES),
+    "repair": (
+        "Repair what will not read",
+        "file",
+        (
+            "each repair, and the narrow sanction for it, is in "
+            "`.claude/skills/dex-lint/references/repairs.md`"
+        ),
+    ),
     "directive": (
         "Perform the directive",
         "directive",
@@ -1379,7 +1396,7 @@ _RUN_JOBS: dict[str, tuple[str, str, str]] = {
 }
 
 # Kinds that are one job however many rows say what it covers.
-_RUN_ONE_JOB = frozenset({"leftovers", "conflict"})
+_RUN_ONE_JOB = frozenset({"branch", "leftovers", "conflict"})
 
 _RUN_BUSY = "Another run is already working in this instance"
 _RUN_QUIET = "Nothing left to do"
@@ -1531,8 +1548,8 @@ def _run_job(surface: str, job: Mapping[str, object], where: str) -> tuple[int, 
     title, noun, how = _RUN_JOBS[kind]
     rows = _obj_list_at(surface, job, "rows", required=True)
     if not rows:
-        _fail(surface, f"{where}rows must name at least one {noun}")
-    heading = f"{title} — {kernel.plural(len(rows), noun)}"
+        _fail(surface, f"{where}rows must name at least one {noun or 'row'}")
+    heading = f"{title} — {kernel.plural(len(rows), noun)}" if noun else title
     blocks = ["", kernel.heading(heading, level=3), "", f"{kernel.bold('How')} — {how}."]
     blocks += ["", *map(kernel.bullet, _str_list_at(surface, job, "notes", where)), ""]
     blocks += [_run_row(surface, row, f"{where}rows[{i}].") for i, row in enumerate(rows)]

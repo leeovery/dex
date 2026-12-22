@@ -65,7 +65,9 @@ class Memory:
     it. ``left`` is what was looked at and left as it stood, ``anomalies``
     what migrations reported that nobody has closed, and
     ``last_mechanical_check`` the day of the last health check that needed
-    no Claude.
+    no Claude. ``check_asked`` says someone asked for a check, and
+    ``check_handed`` is the day one was given to a session; both stand until
+    it is answered. ``begun`` is the day this memory started from nothing.
     """
 
     handover: Handover | None = None
@@ -73,6 +75,9 @@ class Memory:
     left: tuple[Job, ...] = ()
     anomalies: tuple[str, ...] = ()
     last_mechanical_check: date | None = None
+    check_asked: bool = False
+    check_handed: date | None = None
+    begun: date | None = None
 
 
 class Unread(StrEnum):
@@ -111,17 +116,23 @@ def write(cache_dir: Path, memory: Memory) -> None:
     Raises:
         OSError: The file can't be written.
     """
-    check = memory.last_mechanical_check
     fields = {
         "version": _VERSION,
         "handover": None if memory.handover is None else _handover_fields(memory.handover),
         "tries": [{"job": _job_fields(tried.job), "count": tried.count} for tried in memory.tries],
         "left": [_job_fields(job) for job in memory.left],
         "anomalies": list(memory.anomalies),
-        "last_mechanical_check": None if check is None else check.isoformat(),
+        "last_mechanical_check": _day_field(memory.last_mechanical_check),
+        "check_asked": memory.check_asked,
+        "check_handed": _day_field(memory.check_handed),
+        "begun": _day_field(memory.begun),
     }
     cache_dir.mkdir(parents=True, exist_ok=True)
     atomic.write_text(cache_dir / MEMORY_FILE, json.dumps(fields, indent=2) + "\n")
+
+
+def _day_field(day: date | None) -> str | None:
+    return None if day is None else day.isoformat()
 
 
 def _handover_fields(handover: Handover) -> dict[str, object]:
@@ -134,14 +145,20 @@ def _job_fields(job: Job) -> dict[str, str]:
 
 def _memory(fields: dict[str, object]) -> Memory:
     handover = fields["handover"]
-    check = fields["last_mechanical_check"]
     return Memory(
         handover=None if handover is None else _handover(handover),
         tries=tuple(_tries(raw) for raw in _array(fields["tries"])),
         left=tuple(_job(raw) for raw in _array(fields["left"])),
         anomalies=tuple(_text(raw) for raw in _array(fields["anomalies"])),
-        last_mechanical_check=None if check is None else date.fromisoformat(_text(check)),
+        last_mechanical_check=_day(fields["last_mechanical_check"]),
+        check_asked=_flag(fields["check_asked"]),
+        check_handed=_day(fields["check_handed"]),
+        begun=_day(fields["begun"]),
     )
+
+
+def _day(raw: object) -> date | None:
+    return None if raw is None else date.fromisoformat(_text(raw))
 
 
 def _handover(raw: object) -> Handover:
@@ -181,6 +198,12 @@ def _array(raw: object) -> list[object]:
 def _text(raw: object) -> str:
     if not isinstance(raw, str):
         raise ValueError(f"expected text, not {raw!r}")
+    return raw
+
+
+def _flag(raw: object) -> bool:
+    if not isinstance(raw, bool):
+        raise ValueError(f"expected true or false, not {raw!r}")
     return raw
 
 

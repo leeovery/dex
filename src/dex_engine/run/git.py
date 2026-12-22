@@ -38,6 +38,7 @@ __all__ = [
     "PathState",
     "Push",
     "PushOutcome",
+    "RemoteBranches",
 ]
 
 
@@ -112,6 +113,14 @@ class Push:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class RemoteBranches:
+    """The branches the origin holds, and which of them is its default, where it says."""
+
+    names: frozenset[str]
+    default: str | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _Upstream:
     """Where a branch's commits come from and go to: the same name on its remote."""
 
@@ -167,6 +176,7 @@ class _Finished:
 _LONG_LIMIT = 3600
 _FETCH_LIMIT = 600
 _SIGN_LIMIT = 60
+_ASK_LIMIT = 60
 # Between asking a git that ran out of time to stop, which lets it remove its
 # own lock files, and killing whatever is left of it.
 _STOP_GRACE = 5
@@ -754,6 +764,25 @@ class Git:
         if self._commit_at(tracking) is None:
             return True
         return bool(self._must(["rev-list", "--max-count=1", f"{tracking}..HEAD"]))
+
+    def remote_branches(self) -> RemoteBranches | None:
+        """The branches the origin holds now, or ``None`` when it can't be asked.
+
+        Asks and brings nothing in: no commit, and no ref here, is changed.
+        """
+        try:
+            done = self._git(
+                ["ls-remote", "--symref", "origin", "HEAD", "refs/heads/*"], limit=_ASK_LIMIT
+            )
+        except _OutOfTimeError:
+            return None
+        if done.code != 0:
+            return None
+        lines = [line.partition("\t")[::2] for line in done.out.splitlines()]
+        heads = "refs/heads/"
+        names = frozenset(ref.removeprefix(heads) for _, ref in lines if ref.startswith(heads))
+        named = [said.removeprefix(f"ref: {heads}") for said, ref in lines if ref == "HEAD"]
+        return RemoteBranches(names=names, default=next(iter(names.intersection(named)), None))
 
     def check_branch(self) -> None:
         """Refuse a checkout the engine must not commit to and push from.

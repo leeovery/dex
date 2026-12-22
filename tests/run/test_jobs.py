@@ -10,6 +10,7 @@ from dex_engine.render import surfaces
 from dex_engine.run import jobs
 from dex_engine.run.git import Change, PathState
 from dex_engine.run.jobs import JobKind
+from dex_engine.run.state import Unreadable
 
 NOW = datetime.datetime(2026, 12, 22, 5, 41, tzinfo=datetime.UTC)
 ITEM = "2026-12-20-renewals-slip-ab12cd"
@@ -83,6 +84,19 @@ class TestWriteUps:
         )
         assert [job.subject for job in found] == [OTHER]
 
+    def test_what_the_engine_did_not_write_there_is_no_part_of_it(self, instance):
+        def fingerprint() -> str:
+            [job] = jobs.write_ups(instance, named=[], owing_digest=[ITEM], owing_units=())
+            return job.fingerprint
+
+        fetched = instance.enrichment_dir / ITEM
+        fetched.mkdir(parents=True)
+        (fetched / "web-1.md").write_text("a page\n")
+        before = fingerprint()
+        (fetched / ".DS_Store").write_text("the desktop's\n")
+        (fetched / "scans").mkdir()
+        assert fingerprint() == before
+
     @pytest.mark.parametrize("path", [f"corpus/2026/{ITEM}.md", f"enrichment/{ITEM}/web-1.md"])
     def test_it_is_another_job_once_what_it_is_written_from_changes(self, instance, path):
         def fingerprint() -> str:
@@ -98,37 +112,59 @@ class TestWriteUps:
 
 
 class TestLeftovers:
-    def job(self, instance, state=PathState.MODIFIED, *, merging=False):
+    def job(self, instance, state=PathState.MODIFIED):
         change = Change(path="lens.md", state=state, changed_at=NOW)
-        return jobs.leftovers(
-            instance, {"lens.md": change}, merging=merging, pending=[], handover=None, now=NOW
-        )
+        return jobs.leftovers(instance, {"lens.md": change}, pending=[], handover=None, now=NOW)
 
-    def test_they_are_the_same_job_until_a_file_or_the_merge_changes(self, instance):
+    def test_they_are_the_same_job_until_a_file_changes(self, instance):
         (instance.root / "lens.md").write_text("Sales.\n")
         before = self.job(instance).fingerprint
         assert self.job(instance).fingerprint == before
-        assert self.job(instance, merging=True).fingerprint != before
         assert self.job(instance, PathState.UNMERGED).fingerprint != before
         (instance.root / "lens.md").write_text("Marketing.\n")
         assert self.job(instance).fingerprint != before
 
     def test_a_deleted_file_has_no_time_to_give(self, instance):
         change = Change(path="lens.md", state=PathState.DELETED, changed_at=None)
-        job = jobs.leftovers(
-            instance, {"lens.md": change}, merging=False, pending=[], handover=None, now=NOW
-        )
+        job = jobs.leftovers(instance, {"lens.md": change}, pending=[], handover=None, now=NOW)
         assert job.rows == ({"name": "lens.md", "tags": ["`deleted`", "no longer on disk"]},)
 
 
-def test_a_health_check_is_the_same_job_while_it_finds_the_same_faults():
-    def found(*texts: str):
+class TestHealthCheck:
+    @staticmethod
+    def job(*texts: str) -> jobs.Job:
         failures = tuple(LintFailure(kind=LintFault.BROKEN_LINK, text=text) for text in texts)
         outcome = LintOutcome(report=f"{len(texts)} pages", exit_code=1, failures=failures)
-        return jobs.health_check(outcome, why="failing").fingerprint
+        return jobs.health_check(outcome, why="failing")
 
-    assert found("a -> [[b]]") == found("a -> [[b]]")
-    assert found("a -> [[b]]") != found("a -> [[c]]")
+    def test_it_is_the_same_job_while_it_finds_the_same_faults(self):
+        assert self.job("a -> [[b]]").fingerprint == self.job("a -> [[b]]").fingerprint
+        assert self.job("a -> [[b]]").fingerprint != self.job("a -> [[c]]").fingerprint
+
+    def test_mending_one_failure_leaves_the_others_as_they_are_remembered(self):
+        both = jobs.as_remembered(self.job("a -> [[b]]", "a -> [[c]]"))
+        [left] = jobs.as_remembered(self.job("a -> [[c]]"))
+        assert len(both) == 2
+        assert left in both
+        assert (left.kind, left.subject) == ("check", "broken-link: a -> [[c]]")
+
+    def test_one_that_found_nothing_is_remembered_as_itself(self):
+        [itself] = jobs.as_remembered(self.job())
+        assert (itself.kind, itself.subject) == ("check", "health check")
+
+
+class TestUnreadableState:
+    def test_it_shows_the_first_lines_at_fault_and_counts_the_rest(self):
+        faults = tuple(f"line {n}: torn" for n in range(1, 8))
+        job = jobs.unreadable_state(Unreadable(path="state/passes.jsonl", faults=faults))
+        assert job.rows[0].get("details") == [*faults[:5], "and 2 more lines"]
+
+    def test_it_is_another_job_once_a_line_past_those_is_mended(self):
+        def job(count: int) -> jobs.Job:
+            faults = tuple(f"line {n}: torn" for n in range(count))
+            return jobs.unreadable_state(Unreadable(path="state/passes.jsonl", faults=faults))
+
+        assert job(9).fingerprint == job(9).fingerprint != job(8).fingerprint
 
 
 def test_media_described_since_is_another_job():

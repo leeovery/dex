@@ -20,11 +20,12 @@ def uncommitted(git: Git) -> dict[str, Change]:
     who ignores ``*.zip`` everywhere would never see a dead run's
     ``media/a.zip``. So the directories the engine writes are asked about
     again by the instance's rules alone. Of what only that finds, a dotfile
-    is the desktop's litter: the engine writes none.
+    or anything in a dot-directory is the desktop's or an editor's litter:
+    the engine writes none.
     """
     found = {change.path: change for change in git.changes()}
     for change in git.changes(_ENGINE_WRITES):
-        if not PurePosixPath(change.path).name.startswith("."):
+        if not any(part.startswith(".") for part in PurePosixPath(change.path).parts):
             found.setdefault(change.path, change)
     return found
 

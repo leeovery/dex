@@ -1785,7 +1785,15 @@ class TestRunReport:
         assert "**Next** — what the pass did is committed" in out
 
     @pytest.mark.parametrize(
-        ("kind", "jobs"), [("leftovers", 1), ("conflict", 1), ("write-up", 2), ("anomaly", 2)]
+        ("kind", "jobs"),
+        [
+            ("branch", 1),
+            ("leftovers", 1),
+            ("conflict", 1),
+            ("repair", 2),
+            ("write-up", 2),
+            ("anomaly", 2),
+        ],
     )
     def test_the_heading_counts_jobs_not_the_files_one_covers(self, kind, jobs):
         rows = [{"name": "one"}, {"name": "two"}]

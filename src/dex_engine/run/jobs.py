@@ -5,6 +5,7 @@ what the pass did, so an item a dead session never finished is listed again
 without anyone having remembered it.
 """
 
+import dataclasses
 import hashlib
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -15,11 +16,19 @@ from typing import NotRequired, TypedDict
 from dex_engine.directives import Directive
 from dex_engine.lint import LintOutcome
 from dex_engine.pipeline.capture import item_path
-from dex_engine.pipeline.results import ParkedUnit, UndescribedItem, WriteupItem, needs_you
+from dex_engine.pipeline.results import (
+    BrokenFile,
+    ParkedUnit,
+    UndescribedItem,
+    WriteupItem,
+    needs_you,
+)
 from dex_engine.pipeline.types import Instance
 from dex_engine.render import kernel
+from dex_engine.run import memory
 from dex_engine.run.git import Change
 from dex_engine.run.memory import Handover
+from dex_engine.run.state import Unreadable
 from dex_engine.run.tree import marks
 
 __all__ = [
@@ -27,14 +36,19 @@ __all__ = [
     "JobKind",
     "JobRow",
     "anomaly",
+    "as_remembered",
+    "astray",
     "conflict",
     "directive",
     "health_check",
     "leftovers",
+    "lost_file",
     "one_line",
     "parked",
     "refused_capture",
     "undescribed",
+    "unreadable_item",
+    "unreadable_state",
     "utc_minute",
     "write_ups",
 ]
@@ -47,9 +61,11 @@ class JobKind(StrEnum):
     Remembered between runs by value, so a value never changes.
     """
 
+    BRANCH = "branch"
     LEFTOVERS = "leftovers"
     ANOMALY = "anomaly"
     CONFLICT = "conflict"
+    REPAIR = "repair"
     DIRECTIVE = "directive"
     CAPTURE = "capture"
     WRITE_UP = "write-up"
@@ -72,16 +88,24 @@ class Job:
     """One thing only a session can do.
 
     ``subject`` says which of its kind it is, and ``fingerprint`` stays the
-    same while nothing about it changes. ``notes`` and ``report`` are what
-    its section says beside its rows.
+    same while nothing about it changes. ``findings`` are what it covers
+    that is settled or left one by one, each as it is remembered. ``notes``
+    and ``report`` are what its section says beside its rows.
     """
 
     kind: JobKind
     subject: str
     fingerprint: str
     rows: tuple[JobRow, ...]
+    findings: tuple[memory.Job, ...] = ()
     notes: tuple[str, ...] = ()
     report: str | None = None
+
+
+def as_remembered(job: Job) -> tuple[memory.Job, ...]:
+    """What a run remembers ``job`` by: each thing it found, or itself when it is one thing."""
+    itself = memory.Job(kind=job.kind.value, subject=job.subject, fingerprint=job.fingerprint)
+    return job.findings or (itself,)
 
 
 def utc_minute(instant: datetime) -> str:
@@ -94,35 +118,60 @@ def utc_minute(instant: datetime) -> str:
 # ---------------------------------------------------------------------------
 
 
-def leftovers(  # noqa: PLR0913 — everything a session needs to tell whose the files are
+def astray(
     instance: Instance,
+    wrong: Sequence[str],
     changes: Mapping[str, Change],
     *,
-    merging: bool,
-    pending: Sequence[Directive],
     handover: Handover | None,
     now: datetime,
 ) -> Job:
-    """The uncommitted files nobody has claimed, and what says whose they are."""
+    """A checkout a run must not work in: what is wrong with it, and what is uncommitted there."""
+    checkout: JobRow = {"name": "the checkout", "details": list(wrong)}
+    return Job(
+        kind=JobKind.BRANCH,
+        subject="the checkout",
+        fingerprint=_fingerprint(*wrong, *_content(instance, changes)),
+        rows=(checkout, *(_leftover(change) for change in changes.values())),
+        notes=(
+            "nothing was synced, fetched, committed or pushed",
+            *(_whose(handover, now) if changes else ()),
+        ),
+    )
+
+
+def _whose(handover: Handover | None, now: datetime) -> list[str]:
+    """What says whether another session is still at work on uncommitted files."""
     notes = [f"it is {utc_minute(now)} now, so a file changed within the hour may be in use"]
-    if merging:
-        notes.append("a merge is in progress")
-    notes += [f"directive {one.number} is pending: {one.intent}" for one in pending]
     if handover is not None:
         given = ", ".join(f"{job.kind} {job.subject}" for job in handover.jobs)
         notes.append(
             f"a list given at {utc_minute(handover.at)} never came back: {given or 'no jobs'}"
         )
+    return notes
+
+
+def _content(instance: Instance, changes: Mapping[str, Change]) -> list[str]:
     content = marks(instance.root, changes)
+    return [f"{path} {changes[path].state} {mark}" for path, mark in content.items()]
+
+
+def leftovers(
+    instance: Instance,
+    changes: Mapping[str, Change],
+    *,
+    pending: Sequence[Directive],
+    handover: Handover | None,
+    now: datetime,
+) -> Job:
+    """The uncommitted files nobody has claimed, and what says whose they are."""
+    halfway = [f"directive {one.number} is pending: {one.intent}" for one in pending]
     return Job(
         kind=JobKind.LEFTOVERS,
         subject="uncommitted files",
-        fingerprint=_fingerprint(
-            str(merging),
-            *(f"{path} {changes[path].state} {mark}" for path, mark in content.items()),
-        ),
+        fingerprint=_fingerprint(*_content(instance, changes)),
         rows=tuple(_leftover(change) for change in changes.values()),
-        notes=tuple(notes),
+        notes=(*_whose(handover, now), *halfway),
     )
 
 
@@ -150,6 +199,28 @@ def conflict(paths: Sequence[str]) -> Job:
     )
 
 
+# A file whose every line an older engine wrote says enough in its first few.
+_FAULTS_SHOWN = 5
+
+
+def unreadable_state(found: Unreadable) -> Job:
+    """A state file that will not read, with the lines at fault."""
+    shown = [one_line(fault) for fault in found.faults[:_FAULTS_SHOWN]]
+    more = len(found.faults) - len(shown)
+    return Job(
+        kind=JobKind.REPAIR,
+        subject=found.path,
+        fingerprint=_fingerprint(*found.faults),
+        rows=(
+            {
+                "name": found.path,
+                "details": [*shown, *([f"and {kernel.plural(more, 'more line')}"] if more else [])],
+            },
+        ),
+        notes=("nothing after this has run, because it would build on it",),
+    )
+
+
 def directive(pending: Directive) -> Job:
     """The first pending directive."""
     return Job(
@@ -172,6 +243,24 @@ def refused_capture(instance: Instance, path: str, why: str) -> Job:
         subject=path,
         fingerprint=_fingerprint(why, *marks(instance.root, [path]).values()),
         rows=({"name": path, "details": [one_line(why)]},),
+    )
+
+
+def lost_file(instance: Instance, path: str, why: str, note: str) -> Job:
+    """A capture whose staged file can never be fetched, with what was written beside it."""
+    said = one_line(note)
+    details = [one_line(why), f"its note: {said}" if said else "it carries no note"]
+    refused = refused_capture(instance, path, why)
+    return dataclasses.replace(refused, rows=({"name": path, "details": details},))
+
+
+def unreadable_item(file: BrokenFile) -> Job:
+    """A file of one item's that every run passes over until it is mended."""
+    return Job(
+        kind=JobKind.REPAIR,
+        subject=file["path"],
+        fingerprint=_fingerprint(file["why"]),
+        rows=({"name": file["path"], "details": [file["why"]]},),
     )
 
 
@@ -214,7 +303,15 @@ def write_ups(
 def _item_state(instance: Instance, item_id: str) -> str:
     """What the item is written up from: its corpus file, and all that was fetched for it."""
     fetched = instance.enrichment_dir / item_id
-    files = [item_path(instance, item_id), *(sorted(fetched.iterdir()) if fetched.is_dir() else ())]
+    files = [
+        item_path(instance, item_id),
+        # The engine writes plain files here: the rest is an editor's or the desktop's.
+        *(
+            file
+            for file in (sorted(fetched.iterdir()) if fetched.is_dir() else ())
+            if file.is_file() and not file.name.startswith(".")
+        ),
+    ]
     content = marks(instance.root, [str(file.relative_to(instance.root)) for file in files])
     return _fingerprint(*(f"{path} {mark}" for path, mark in content.items()))
 
@@ -279,11 +376,24 @@ def _shortfall(item: UndescribedItem) -> str:
 
 
 def health_check(outcome: LintOutcome, *, why: str) -> Job:
-    """The health check, with the report it printed."""
+    """The health check, with the report it printed.
+
+    Each failure is a finding of its own, so that mending one leaves the
+    others as they were left.
+    """
+    findings = tuple(
+        memory.Job(
+            kind=JobKind.CHECK.value,
+            subject=f"{fault.kind}: {fault.text}",
+            fingerprint=_fingerprint(fault.kind, fault.text),
+        )
+        for fault in outcome.failures
+    )
     return Job(
         kind=JobKind.CHECK,
         subject="health check",
-        fingerprint=_fingerprint(*(f"{fault.kind} {fault.text}" for fault in outcome.failures)),
+        fingerprint=_fingerprint(*(finding.fingerprint for finding in findings)),
+        findings=findings,
         rows=({"name": "health check", "details": [why]},),
         report=outcome.report,
     )

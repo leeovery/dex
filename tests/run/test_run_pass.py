@@ -10,8 +10,10 @@ import datetime
 import functools
 import json
 import shutil
+import ssl
 from collections.abc import Callable
 from pathlib import Path
+from subprocess import CalledProcessError
 
 import pytest
 
@@ -21,7 +23,8 @@ from dex_engine.directives import append_done
 from dex_engine.directives import log_path as directives_log
 from dex_engine.gitread import git_output
 from dex_engine.instance_map import write_map
-from dex_engine.migrations import AppliedMigration
+from dex_engine.migrations import AppliedMigration, MigrationError
+from dex_engine.pipeline.classify import classify_connection
 from dex_engine.pipeline.issues import MEMORY_FILE
 from dex_engine.pipeline.types import (
     Config,
@@ -39,6 +42,7 @@ from dex_engine.run.git import Git, Push, PushOutcome
 from dex_engine.run.jobs import JobKind
 from dex_engine.run.lock import PassLock
 from dex_engine.run.run_pass import PassResult, Seams, run_pass
+from dex_engine.serve.connect import Switch, SwitchFailure, SwitchResult
 from dex_engine.sync import PIN_FILE, run_sync, write_pin
 from tests.conftest import FakeDriver
 from tests.directives.conftest import make_directive
@@ -54,6 +58,8 @@ YESTERDAY = TODAY - datetime.timedelta(days=1)
 VERSION = "0.3.0"
 PIN = f"v{VERSION}"
 QUIET = "Nothing left to do.\n"
+# Parks its item at once, so a pass has no write-up to hold the health check up.
+WALLED = Refused(evidence="a paywall", permanent=True)
 PAGE = "wiki/topics/renewals.md"
 
 
@@ -188,6 +194,10 @@ class World:
         self.commit("capture")
         return f"inbox/{name}"
 
+    def capture_unpushed(self, text: str) -> None:
+        self.write("inbox/20261222-050000.md", text)
+        self.commit("capture", push=False)
+
     def record_seen(self, item: str) -> None:
         """Leave ``item`` as a session that wrote it up does."""
         digest = f"---\nid: {item}\ndate: 2026-12-22\nsignal: high\ntopics: [renewals]\n---\n- A.\n"
@@ -271,10 +281,11 @@ class TestQuiet:
     def test_progress_is_a_line_as_each_step_begins(self, dex):
         dex.run()
         assert dex.said == [
-            "Looking at the tree",
+            "Looking at the checkout",
             "Syncing the engine",
             "Looking for work left uncommitted",
             "Pulling",
+            "Reading the state files",
             "Checking for directives",
             "Bringing in staged files",
             "Taking in captures",
@@ -340,6 +351,36 @@ class TestCaptures:
         }
         assert "- fetched 1 source: 1 done" in result.report
 
+    def test_a_source_it_parked_is_named_with_its_item_and_why(self, dex):
+        dex.driver = FakeDriver(fetch_fn=lambda _unit: Refused(evidence="too many requests"))
+        dex.capture("https://example.test/busy\n")
+        result = dex.run()
+        [item] = [path.stem for path in dex.instance.corpus_dir.glob("*/*.md")]
+        assert f"- parked https://example.test/busy of `{item}`: too many requests" in (
+            result.report
+        )
+        assert dex.run().report.startswith("Nothing left to do; 1 source waits")
+
+    def test_a_source_it_parked_for_judgment_is_said_once(self, dex):
+        dex.driver = FakeDriver(fetch_fn=lambda _unit: WALLED)
+        dex.capture("https://example.test/walled\n")
+        result = dex.run()
+        assert kinds(result) == [JobKind.PARKED]
+        assert "- parked " not in result.report
+
+    def test_how_it_got_a_source_is_no_trouble(self, dex):
+        def fetch(unit):
+            if unit.url.startswith("https:"):
+                return classify_connection(ssl.SSLError(1, "handshake failure")).to_outcome()
+            return Content(meta={"title": "Pricing"}, body="What a renewal costs. " * 30)
+
+        dex.driver = FakeDriver(fetch_fn=fetch)
+        dex.capture("http://example.test/pricing\n")
+        report = dex.run().report
+        did = report[report.index("### What the pass did") :]
+        assert "refetched over http" in did
+        assert "### What went wrong" not in report
+
     def test_an_item_nobody_wrote_up_is_listed_again(self, dex):
         dex.capture("https://example.test/pricing\n")
         first = dex.run()
@@ -356,7 +397,7 @@ class TestCaptures:
     def test_an_item_still_owed_a_source_is_no_write_up(self, dex):
         def fetch(unit):
             if "walled" in unit.url:
-                return Refused(evidence="a paywall", permanent=True)
+                return WALLED
             return Content(meta={"title": "Pricing"}, body="What a renewal costs. " * 30)
 
         dex.driver = FakeDriver(fetch_fn=fetch)
@@ -444,6 +485,26 @@ class TestStagedFiles:
         assert "- `inbox/20261222-050000.md`: asset lookup returned 500" in result.report
         assert (staged.root / "inbox/20261222-050000.md").exists()
 
+    @pytest.mark.parametrize(
+        ("asset", "status", "why"),
+        [
+            (ASSET_URL, 404, "asset is gone and media/"),
+            ("https://evil.example/assets/1", 200, "malformed asset URL"),
+        ],
+        ids=["gone", "malformed"],
+    )
+    def test_one_that_can_never_come_is_a_job_with_its_note(self, dex, asset, status, why):
+        path = dex.capture(f"---\nasset: {asset}\nname: {NAME}\n---\n\nThe signed renewal.\n")
+        dex.github.asset_status = status
+        result = dex.run()
+        [job] = result.jobs
+        assert (job.kind, job.subject) == (JobKind.CAPTURE, path)
+        said, note = job.rows[0].get("details", [])
+        assert why in said
+        assert note == "its note: The signed renewal."
+        assert "What went wrong" not in result.report
+        assert result.exit_code == 0
+
     def test_no_sign_in_is_a_failure_and_the_rest_still_runs(self, staged):
         staged.write("inbox/20261222-050100.md", "Renewals slip.\n")
         staged.commit("capture")
@@ -500,6 +561,7 @@ class TestLeftovers:
         own_git(dex.root, "config", "--global", "core.excludesFile", str(tmp_path / "excludes"))
         dex.write("media/ab12cd/a.zip", "zip")
         dex.write("wiki/.idea", "the editor's")
+        dex.write("wiki/.obsidian/pages.zip", "the editor's too")
         [job] = dex.run().jobs
         assert [row["name"] for row in job.rows] == ["media/ab12cd/a.zip"]
 
@@ -519,18 +581,173 @@ class TestLeftovers:
         assert "- directive 4 is pending: rehome the scope" in report
         assert "- a list given at 2026-12-22 02:41 UTC never came back: write-up an-item" in report
 
-    def test_a_merge_left_part_way_is_found_before_sync(self, dex, phone, own_git):
-        dex.write("lens.md", "Ours.\n")
-        dex.commit("ours", push=False)
-        phone.push("lens.md", "Theirs.\n")
-        with pytest.raises(Exception, match="merge"):
-            own_git(dex.root, "pull", "-q", "--no-rebase")
+
+class TestTheCheckout:
+    """A checkout a run must not work in ends the pass before it writes anything."""
+
+    @staticmethod
+    def stopped(dex: World) -> tuple[str, PassResult]:
+        """The pass's one job and what it said, once the pass is known to have touched nothing."""
+
+        def refs() -> str:
+            return dex.git("for-each-ref") + (
+                git_output(dex.root.parent / "origin.git", ["for-each-ref"]) or ""
+            )
+
+        before = (dex.head, dex.dirty, refs())
         result = dex.run()
         [job] = result.jobs
-        assert job.kind is JobKind.LEFTOVERS
+        assert job.kind is JobKind.BRANCH
+        assert result.exit_code == 0
+        assert (dex.head, dex.dirty, refs()) == before
+        assert dex.said == ["Looking at the checkout"]
+        return " / ".join(job.rows[0].get("details", [])), result
+
+    def test_a_branch_the_origin_does_not_have(self, dex, phone, own_git):
+        own_git(dex.root, "checkout", "-q", "-b", "tidying")
+        phone.push("inbox/20261222-050000.md", "Renewals slip.\n")
+        dex.write(PAGE, "Half a page.\n")
+        said, result = self.stopped(dex)
+        assert said == (
+            "`tidying` is checked out, and the origin has no such branch / "
+            "captures arrive on `main`"
+        )
+        assert f"- **{PAGE}** · `untracked`" in result.report
+
+    def test_a_branch_the_origin_has_that_is_not_its_default(self, dex, own_git):
+        own_git(dex.root, "checkout", "-q", "-b", "tidying")
+        own_git(dex.root, "push", "-q", "-u", "origin", "tidying")
+        said, _ = self.stopped(dex)
+        assert said == "`tidying` is checked out / captures arrive on `main`"
+
+    def test_a_branch_that_follows_another(self, dex, own_git):
+        own_git(dex.root, "checkout", "-q", "-b", "tidying", "--track", "origin/main")
+        said, _ = self.stopped(dex)
+        assert said == (
+            "tidying is checked out and follows main on origin, not itself / "
+            "captures arrive on `main`"
+        )
+
+    def test_no_branch_at_all(self, dex, own_git):
+        own_git(dex.root, "checkout", "-q", "--detach")
+        said, result = self.stopped(dex)
+        assert said == "no branch is checked out / captures arrive on `main`"
+        # With nothing uncommitted there is no file whose age matters.
+        assert "may be in use" not in result.report
+        assert "### Set the checkout right\n" in result.report
+
+    def test_a_rebase_nobody_finished_is_named_as_one(self, dex, phone, own_git):
+        phone.push("lens.md", "Theirs.\n")
+        dex.write("lens.md", "Ours.\n")
+        dex.commit("ours", push=False)
+        with pytest.raises(CalledProcessError):
+            own_git(dex.root, "pull", "-q", "--rebase")
+        said, result = self.stopped(dex)
+        assert said == (
+            "a rebase of `main` was started and not finished / captures arrive on `main`"
+        )
         assert "- **lens.md** · `unmerged`" in result.report
-        assert "- a merge is in progress" in result.report
-        assert dex.said == ["Looking at the tree"]
+
+    def test_a_merge_nobody_finished(self, dex, phone, own_git):
+        phone.push("lens.md", "Theirs.\n")
+        dex.write("lens.md", "Ours.\n")
+        dex.commit("ours", push=False)
+        with pytest.raises(CalledProcessError):
+            own_git(dex.root, "pull", "-q", "--no-rebase")
+        said, result = self.stopped(dex)
+        assert said == "a merge was started and not finished / captures arrive on `main`"
+        assert "- **lens.md** · `unmerged`" in result.report
+
+    def test_an_instance_whose_origin_is_empty_pushes_its_first_branch(self, dex, own_git):
+        own_git(dex.root.parent, "init", "-q", "--bare", "first.git")
+        own_git(dex.root, "remote", "set-url", "origin", str(dex.root.parent / "first.git"))
+        own_git(dex.root, "update-ref", "-d", "refs/remotes/origin/main")
+        dex.capture("Renewals slip.\n")
+        result = dex.run()
+        assert kinds(result) == [JobKind.WRITE_UP]
+        assert git_output(dex.root.parent / "first.git", ["rev-parse", "main"]) == dex.head + "\n"
+
+    def test_with_no_network_it_goes_by_what_was_last_fetched(self, dex, own_git):
+        own_git(dex.root, "remote", "set-url", "origin", str(dex.root.parent / "nowhere.git"))
+        assert dex.run().jobs == ()
+        dex.said.clear()
+        own_git(dex.root, "checkout", "-q", "-b", "tidying")
+        assert kinds(dex.run()) == [JobKind.BRANCH]
+
+
+class TestStateThatWillNotRead:
+    """Each ends the pass as a job, whatever step would have met it."""
+
+    @pytest.mark.parametrize(
+        ("path", "text", "said"),
+        [
+            ("state/enrichment-ledger.jsonl", '{"hash": "ab', "line 1: unparseable ledger line"),
+            ("state/enrichment-ledger.jsonl", '\n{"hash": "ab"}\n', "line 2: ledger line missing"),
+            ("state/passes.jsonl", '{"stage": "digest"}\n[1]\n', "line 2: record must be"),
+            ("state/directives.jsonl", '{"number": ', "line 1: torn, not whole JSON"),
+            ("state/migrations.jsonl", '{"engine": "0.3.0"}\n', "line 1: record must carry"),
+            ("state/taxonomy.json", '{"topics":\n{"renewals"}}', "line 2 column"),
+            ("state/entity-members.json", '{"acme": "one"}', "entity 'acme' must map to a list"),
+        ],
+    )
+    def test_it_is_a_job_naming_the_file_and_the_line(self, dex, path, text, said):
+        dex.capture("Renewals slip.\n")
+        dex.write(path, text)
+        dex.commit("a torn file")
+        result = dex.run()
+        [job] = result.jobs
+        assert (job.kind, job.subject) == (JobKind.REPAIR, path)
+        [fault] = job.rows[0].get("details", [])
+        assert said in fault
+        assert ".claude/skills/dex-lint/references/repairs.md" in result.report
+        assert result.exit_code == 0
+        assert (dex.root / "inbox/20261222-050000.md").exists()
+
+    def test_one_that_stops_sync_itself_is_the_same_job(self, dex):
+        def migrate(_root: Path) -> list[AppliedMigration]:
+            raise MigrationError("state/migrations.jsonl:1: unparseable")
+
+        dex.write("state/migrations.jsonl", "{torn\n")
+        dex.commit("a torn log")
+        seams = dex.seams()
+        result = dex.run(
+            dataclasses.replace(seams, sync=functools.partial(seams.sync, migrate=migrate))
+        )
+        assert [(job.kind, job.subject) for job in result.jobs] == [
+            (JobKind.REPAIR, "state/migrations.jsonl")
+        ]
+        assert result.exit_code == 0
+
+    def test_a_line_the_pull_brought_in_is_met_at_once(self, dex, phone):
+        phone.push("state/passes.jsonl", "{torn\n")
+        result = dex.run()
+        assert kinds(result) == [JobKind.REPAIR]
+        assert "Checking for directives" not in dex.said
+
+    def test_an_item_that_will_not_read_is_listed_and_stops_nothing(self, dex):
+        dex.write("corpus/2026/2026-12-20-torn-ab12cd.md", "no frontmatter\n")
+        dex.capture("Renewals slip.\n")
+        result = dex.run()
+        assert kinds(result) == [JobKind.WRITE_UP, JobKind.REPAIR]
+        assert result.jobs[1].subject == "corpus/2026/2026-12-20-torn-ab12cd.md"
+        assert result.report.count("2026-12-20-torn-ab12cd") == 1
+
+    def test_it_is_not_blamed_for_a_remote_that_cannot_be_reached(self, dex, own_git):
+        dex.write("state/passes.jsonl", "{torn\n")
+        dex.commit("a torn file")
+        own_git(dex.root, "remote", "set-url", "origin", str(dex.root.parent / "nowhere.git"))
+        result = dex.run()
+        assert (result.jobs, result.exit_code) == ((), 1)
+        assert "- Pulling: git fetch: " in result.report
+
+    def test_a_config_that_will_not_read_is_the_owners_and_fails_the_pass(self, dex):
+        dex.write("state/config.json", "{torn\n")
+        dex.commit("a torn config")
+        result = dex.run()
+        assert result.exit_code == 1
+        [said] = [line for line in result.report.splitlines() if "Fetching sources: " in line]
+        assert "config.json" in said
+        assert dex.gh.calls == []
 
 
 class TestSync:
@@ -543,16 +760,82 @@ class TestSync:
         dex.write(PAGE, "Another half.\n")
         dex.write("state/passes.jsonl", "{}\n{}\n")
         dex.write("state/config.json", '{"internal_domains": ["example.test"]}\n')
-        dex.while_syncing = lambda: dex.write("state/passes.jsonl", "")
+        dex.while_syncing = lambda: (
+            dex.write("state/passes.jsonl", ""),
+            dex.write("state/migrations.jsonl", '{"number": 22}\n'),
+        )
         result = dex.run()
         assert dex.subjects(1) == ["sync: engine v0.3.0"]
         assert dex.files_in() == {
             "bin/dex": "M",
             ".gitattributes": "A",
+            "state/migrations.jsonl": "A",
             "state/passes.jsonl": "M",
         }
         [job] = result.jobs
         assert [row["name"] for row in job.rows] == ["state/config.json", PAGE]
+
+    def test_every_file_it_brings_is_its_own(self, dex):
+        for machinery in ("CLAUDE.md", ".gitattributes", "bin/dex"):
+            (dex.root / machinery).unlink()
+        shutil.rmtree(dex.root / ".claude")
+        dex.commit("an instance with none of the machinery")
+        assert dex.run().jobs == ()
+        assert dex.dirty == ""
+
+    @pytest.mark.parametrize(
+        "path",
+        [PAGE, "state/digests/2026-12-01-a-call-ab12cd.md", "inbox/20261222-054100-ab12.md"],
+    )
+    def test_what_another_session_saves_meanwhile_is_not(self, dex, path):
+        (dex.root / "bin/dex").write_text("an old shim\n")
+        dex.commit("an older engine's shim")
+        dex.while_syncing = lambda: dex.write(path, "Being written.\n")
+        result = dex.run()
+        assert dex.subjects(1) == ["sync: engine v0.3.0"]
+        assert dex.files_in() == {"bin/dex": "M"}
+        assert [row["name"] for row in result.jobs[0].rows] == [path]
+
+    def test_what_each_migration_did_is_a_line(self, dex):
+        def migration(number: int, *actions: str) -> AppliedMigration:
+            report = MigrationReport(actions=list(actions))
+            return AppliedMigration(number=number, intent="tidy", report=report)
+
+        dex.applied = [
+            migration(22),
+            migration(23, "ledger: 4 lines translated", "one", "two"),
+            migration(24),
+        ]
+        report = dex.run().report
+        assert "- migration 23: ledger: 4 lines translated (and 2 more)\n" in report
+        assert "- applied migrations 22, 24, with nothing to change here\n" in report
+
+    def test_why_it_held_claude_md_and_what_filing_a_failed_switch_did_are_said(self, dex):
+        dex.write("CLAUDE.md", "The owner's own.\n")
+        dex.commit("an edit")
+        seams = dex.seams()
+        failed = Switch(SwitchResult.FAILED, SwitchFailure.NO_ANSWER)
+        report = dex.run(
+            dataclasses.replace(
+                seams,
+                sync=functools.partial(
+                    seams.sync,
+                    uncommitted=lambda _path: "git cannot say",
+                    switch=lambda _root, **_seams: failed,
+                ),
+            )
+        ).report
+        assert "- left CLAUDE.md untouched: git cannot say. " in report
+        assert "- filed engine issue #7: the shared dex server switch failed" in report
+        assert dex.dirty == ""
+
+    def test_a_remote_that_lists_no_release_is_said(self, dex):
+        channel, _ = make_channel("")
+        seams = dex.seams()
+        result = dex.run(
+            dataclasses.replace(seams, sync=functools.partial(seams.sync, channel=channel))
+        )
+        assert "- pinned v0.3.0, but the remote lists no release tags" in result.report
 
     def test_the_pin_a_re_executed_pass_starts_with_is_syncs(self, dex):
         dex.tag = "v0.3.1"
@@ -690,7 +973,9 @@ class TestPull:
         result = dex.run(dataclasses.replace(dex.seams(), git=Contended(dex.root)))
         assert len(pushes) == 4
         assert result.exit_code == 1
-        assert "- Pushing: git push: fetch first" in result.report
+        [said] = [line for line in result.report.splitlines() if "on this machine alone" in line]
+        assert "so 1 commit is" in said
+        assert said.endswith("the next run tries again: fetch first")
         # The commit stands, and so does the work it leaves.
         assert dex.subjects(1) == ["run: take in 1 capture"]
         assert kinds(result) == [JobKind.WRITE_UP]
@@ -706,6 +991,51 @@ class TestPull:
         dex.capture("https://example.test/pricing\n")
         assert kinds(dex.run()) == [JobKind.CONFLICT]
 
+    @pytest.fixture
+    def refused(self, dex: World) -> World:
+        """The instance with a commit its origin will not take."""
+        hook = dex.root.parent / "origin.git" / "hooks" / "pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\necho 'storage is over its quota' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        dex.write(PAGE, "A page.\n")
+        dex.commit("an earlier run's", push=False)
+        return dex
+
+    def test_a_push_the_remote_will_not_take_stops_no_intake(self, refused, phone):
+        dex, hook = refused, refused.root.parent / "origin.git" / "hooks" / "pre-receive"
+        hook.chmod(0o644)
+        phone.push("inbox/20261222-050000.md", "Renewals slip.\n")
+        hook.chmod(0o755)
+        result = dex.run()
+        assert kinds(result) == [JobKind.WRITE_UP]
+        assert result.exit_code == 1
+        [said] = [line for line in result.report.splitlines() if "on this machine alone" in line]
+        assert "so 3 commits are" in said
+        assert "storage is over its quota" in said
+        hook.chmod(0o644)
+        assert dex.run().exit_code == 0
+        assert dex.pushed()
+
+    def test_no_staged_file_is_brought_in_while_a_push_is_refused(self, refused):
+        refused.write("inbox/20261222-050000.md", f"---\nasset: {ASSET_URL}\nname: {NAME}\n---\n")
+        refused.commit("capture", push=False)
+        result = refused.run()
+        assert refused.github.deleted == []
+        assert refused.github.downloads == 0
+        assert "- 1 staged file not brought in, because none is until a push lands" in (
+            result.report
+        )
+
+    def test_a_remote_that_reads_and_takes_nothing_is_refused_too(self, dex, own_git):
+        # How a token that may only read shows itself.
+        nowhere = str(dex.root.parent / "nowhere.git")
+        own_git(dex.root, "config", "remote.origin.pushurl", nowhere)
+        dex.capture_unpushed("Renewals slip.\n")
+        result = dex.run()
+        assert kinds(result) == [JobKind.WRITE_UP]
+        assert result.exit_code == 1
+
     def test_a_file_moved_out_of_its_way_is_named(self, dex, phone, tmp_path, own_git):
         (tmp_path / "excludes").write_text("*.zip\n")
         own_git(dex.root, "config", "--global", "core.excludesFile", str(tmp_path / "excludes"))
@@ -716,13 +1046,6 @@ class TestPull:
         [line] = [line for line in report.splitlines() if "out of the pull's way" in line]
         assert "`cache/set-aside/" in line
         assert "/raw.zip`" in line
-
-    def test_a_checkout_with_no_branch_is_refused_before_sync(self, dex, own_git):
-        own_git(dex.root, "checkout", "-q", "--detach")
-        result = dex.run()
-        assert result.exit_code == 1
-        assert "no branch is checked out. A run commits and pushes its own branch" in result.report
-        assert dex.said == ["Looking at the tree"]
 
 
 class TestDirectives:
@@ -768,6 +1091,28 @@ class TestAnotherSession:
         assert "inbox/20261222-050000.md" in committed
         assert sorted(line[3:] for line in dex.dirty.splitlines()) == sorted(theirs)
 
+    def test_an_item_it_excludes_during_the_pass_stays_out_of_the_commit(self, dex):
+        item = "2026-12-01-a-call-ab12cd"
+        gone = [f"corpus/2026/{item}.md", f"enrichment/{item}/web-1.md"]
+        dex.write(
+            gone[0],
+            f"---\nid: {item}\nsource: inbox\nchannel: inbox\nshared_by: Sarah Collins\n"
+            "date: 2026-12-01\nkinds: [text]\nstatus: enriched\nenrichment: [web-1.md]\n---\nA.\n",
+        )
+        dex.write(gone[1], "A page.\n")
+        dex.commit("an item")
+
+        def fetch(_unit):
+            for path in gone:
+                (dex.root / path).unlink()
+            return Content(meta={"title": "Pricing"}, body="What a renewal costs. " * 30)
+
+        dex.driver = FakeDriver(fetch_fn=fetch)
+        dex.capture("https://example.test/pricing\n")
+        dex.run()
+        assert not dex.files_in().keys() & set(gone)
+        assert "inbox/20261222-050000.md" in dex.files_in()
+
     def test_a_page_it_is_editing_is_not_swept_in_by_the_check(self, dex):
         page = "---\ntopic: renewals\nitems: 9\n---\n\n# Renewals\n"
         topics = {"renewals": {"items": []}, "invoices": {"items": []}}
@@ -778,10 +1123,10 @@ class TestAnotherSession:
 
         def fetch(_unit):
             dex.write(PAGE, page + "\nBeing written.\n")
-            return Content(meta={"title": "Pricing"}, body="What a renewal costs. " * 30)
+            return WALLED
 
         dex.driver = FakeDriver(fetch_fn=fetch)
-        dex.capture("https://example.test/pricing\n")
+        dex.capture("https://example.test/walled\n")
         dex.run(asked_to_check=True)
         assert dex.subjects(1) == ["health check: page headers and ledger tidied"]
         assert PAGE not in dex.files_in()
@@ -828,16 +1173,6 @@ class TestCrash:
         dex.commit("no reports")
         dex.capture("https://example.test/pricing\n")
         dex.run(self.crashing(dex))
-        assert dex.gh.calls == []
-
-    @pytest.mark.parametrize("path", ["state/config.json", "state/enrichment-ledger.jsonl"])
-    def test_a_state_file_that_will_not_read_is_named_and_never_filed(self, dex, path):
-        dex.write(path, "{torn\n")
-        dex.commit("a torn file")
-        result = dex.run()
-        assert result.exit_code == 1
-        [said] = [line for line in result.report.splitlines() if "Fetching sources: " in line]
-        assert path.removeprefix("state/") in said
         assert dex.gh.calls == []
 
 
@@ -930,7 +1265,8 @@ class TestHealthCheck:
 
     def test_the_ledger_is_compacted_in_its_own_commit(self, dex):
         self.last_checked(dex, by_a_session=8)
-        dex.capture("https://example.test/pricing\n")
+        dex.driver = FakeDriver(fetch_fn=lambda _unit: WALLED)
+        dex.capture("https://example.test/walled\n")
         result = dex.run()
         assert dex.subjects(2) == [
             "health check: page headers and ledger tidied",
@@ -938,8 +1274,139 @@ class TestHealthCheck:
         ]
         assert dex.files_in() == {"state/enrichment-ledger.jsonl": "M"}
         [line] = dex.instance.ledger_path.read_text().splitlines()
-        assert json.loads(line)["status"] == Status.DONE
-        assert JobKind.WRITE_UP in kinds(result)
+        assert json.loads(line)["status"] == Status.MANUAL
+        # Parked for judgment, which holds no check up.
+        assert kinds(result) == [JobKind.PARKED, JobKind.CHECK]
+
+    def test_it_waits_for_what_is_still_to_be_written_up(self, dex):
+        self.last_checked(dex, by_a_session=8)
+        dex.capture("Renewals slip.\n")
+        result = dex.run()
+        # With no taxonomy until the first write-up, a check now would fail on it.
+        assert kinds(result) == [JobKind.WRITE_UP]
+        assert "- the health check is due, and waits until no capture or item does" in (
+            result.report
+        )
+        assert not self.ran(dex)
+        item = result.jobs[0].subject
+        dex.write(
+            "state/taxonomy.json",
+            json.dumps({"topics": {"uncategorized-shares": {"items": [item]}}, "entities": {}}),
+        )
+        dex.record_seen(item)
+        dex.commit("write-up")
+        assert kinds(dex.run()) == [JobKind.CHECK]
+
+    def test_a_line_logged_for_a_day_to_come_keeps_none_from_falling_due(self, dex):
+        self.last_checked(dex, by_a_session=-300)
+        dex.run()
+        assert self.ran(dex)
+
+    @staticmethod
+    def log(dex: World, day: datetime.date) -> None:
+        with (dex.root / "wiki/log.md").open("a") as log:
+            log.write(f"\n## [{day}] lint | repaired\n")
+        dex.commit("log")
+
+    @pytest.fixture
+    def failing(self, dex: World) -> World:
+        """The instance with a check due, that a page's citation fails."""
+        self.last_checked(dex, by_a_session=8)
+        dex.write("state/taxonomy.json", '{"topics": {}, "entities": {}}\n')
+        dex.write(PAGE, "---\ntopic: renewals\n---\n\nSee `2026-12-20-gone-ab12cd`.\n")
+        dex.commit("a page citing what is not there")
+        return dex
+
+    def test_one_that_failed_is_listed_until_a_session_logs_it(self, failing):
+        assert kinds(failing.run()) == [JobKind.CHECK]
+        assert kinds(failing.run()) == [JobKind.CHECK]
+        # A line of the day before it was handed out answers another.
+        self.log(failing, YESTERDAY)
+        assert kinds(failing.run()) == [JobKind.CHECK]
+        self.log(failing, TODAY)
+        assert failing.run().report == QUIET
+
+    def test_one_with_items_to_judge_is_listed_until_a_session_logs_it(self, dex):
+        self.last_checked(dex, by_a_session=8)
+        self.add_item(dex)
+        assert kinds(dex.run()) == [JobKind.CHECK]
+        assert kinds(dex.run()) == [JobKind.CHECK]
+        self.log(dex, TODAY)
+        assert dex.run().report == QUIET
+
+    def test_one_that_failed_is_answered_by_the_next_that_finds_nothing(self, failing):
+        failing.run()
+        failing.write(PAGE, "---\ntopic: renewals\n---\n\nNothing cited.\n")
+        failing.commit("mended")
+        result = failing.run()
+        assert result.jobs == ()
+        assert "nothing failing, and nothing new to judge" in result.report
+        assert failing.run().report == QUIET
+
+    def test_one_asked_for_outlives_a_pass_that_stops_early(self, dex):
+        dex.write(PAGE, "Half a page.\n")
+        assert kinds(dex.run(asked_to_check=True)) == [JobKind.LEFTOVERS]
+        (dex.root / PAGE).unlink()
+        result = dex.run()
+        assert kinds(result) == [JobKind.CHECK]
+        assert "↳ asked for" in result.report
+
+    def test_one_asked_for_is_listed_until_a_session_logs_it(self, dex):
+        self.log(dex, TODAY)
+        assert kinds(dex.run(asked_to_check=True)) == [JobKind.CHECK]
+        assert dex.run().report == QUIET
+        self.last_checked(dex, by_a_session=1)
+        assert kinds(dex.run(asked_to_check=True)) == [JobKind.CHECK]
+        assert kinds(dex.run()) == [JobKind.CHECK]
+        self.log(dex, TODAY)
+        assert dex.run().report == QUIET
+
+    def test_asking_again_is_not_answered_by_what_answered_the_last(self, dex):
+        self.log(dex, TODAY)
+        memory.write(dex.instance.cache_dir, memory.Memory(begun=YESTERDAY, check_handed=YESTERDAY))
+        assert kinds(dex.run(asked_to_check=True)) == [JobKind.CHECK]
+
+    def test_the_day_it_was_first_handed_out_is_the_one_an_answer_counts_from(self, failing):
+        memory.write(
+            failing.instance.cache_dir, memory.Memory(begun=YESTERDAY, check_handed=YESTERDAY)
+        )
+        assert kinds(failing.run()) == [JobKind.CHECK]
+        # Written by a session that began the evening before.
+        self.log(failing, YESTERDAY)
+        assert failing.run().report == QUIET
+
+    def test_a_list_lost_to_a_conflict_in_the_last_push_hands_none_out(self, failing, phone):
+        def fetch(_unit):
+            phone.push("lens.md", "Theirs.\n")
+            failing.write("lens.md", "Ours.\n")
+            failing.own_git(failing.root, "commit", "-q", "-m", "ours", "lens.md")
+            return WALLED
+
+        failing.driver = FakeDriver(fetch_fn=fetch)
+        failing.capture("https://example.test/walled\n")
+        result = failing.run()
+        assert kinds(result) == [JobKind.CONFLICT]
+        kept = memory.read(failing.instance.cache_dir).memory
+        assert (kept.check_handed, kept.last_mechanical_check) == (None, None)
+        failing.write("lens.md", "Both.\n")
+        failing.commit("merged")
+        assert kinds(failing.run()) == [JobKind.PARKED, JobKind.CHECK]
+
+
+class TestTheMemory:
+    def test_it_is_dated_once_when_there_was_none(self, dex):
+        dex.run()
+        assert memory.read(dex.instance.cache_dir).memory.begun == TODAY
+
+    def test_a_later_pass_leaves_the_day_it_was_begun(self, dex):
+        memory.write(dex.instance.cache_dir, memory.Memory(begun=YESTERDAY))
+        dex.run(asked_to_check=True)
+        assert memory.read(dex.instance.cache_dir).memory.begun == YESTERDAY
+
+    def test_one_that_will_not_read_begins_again(self, dex):
+        (dex.instance.cache_dir / memory.MEMORY_FILE).write_text("{torn")
+        dex.run()
+        assert memory.read(dex.instance.cache_dir).memory.begun == TODAY
 
 
 class TestDescribingAndReading:

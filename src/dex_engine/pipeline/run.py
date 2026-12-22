@@ -70,6 +70,7 @@ from .enrichment import (
 from .ownership import renamed_to, unit_owners, work_identity
 from .registry import default_drivers, driver_for
 from .results import (
+    BrokenFile,
     CognitiveJob,
     IncompleteItem,
     OutstandingUnits,
@@ -707,8 +708,12 @@ class _Drain:
     parked: list[ParkedUnit] = field(default_factory=list)
     outcomes: dict[str, _ItemOutcome] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
-    # The notes the engine answers by itself (:meth:`_note_pacing`).
+    # Which of the notes say something other than what went wrong
+    # (:meth:`_note_pacing`, :meth:`_note_did`, :meth:`_note_broken`).
     pacing: list[str] = field(default_factory=list)
+    did: list[str] = field(default_factory=list)
+    broken: list[BrokenFile] = field(default_factory=list)
+    broken_notes: list[str] = field(default_factory=list)
     # Error outcomes captured at the catch site for the issue filer —
     # the ledger keeps only the scrubbed message; the fingerprint needs the
     # traceback while the exception object is still in hand.
@@ -761,11 +766,12 @@ class _Drain:
                 # bytes, a directory or broken symlink the glob matched — is
                 # judgment work: named on the report, skipped this run,
                 # never fatal to seeding.
-                rel = path.relative_to(self.ctx.instance.root)
+                rel = str(path.relative_to(self.ctx.instance.root))
                 detail = " ".join(str(e).removeprefix(f"{path}: ").split())
-                self.notes.append(
+                self._note_broken(
+                    {"path": rel, "why": detail},
                     f"corpus item {rel} is unreadable — {detail} — "
-                    "skipped this run; repair the file by hand"
+                    "skipped this run; repair the file by hand",
                 )
                 continue
             self.item_paths[item.id] = path
@@ -909,8 +915,9 @@ class _Drain:
             # Seeding's one file read: an unreadable media file (permissions,
             # a vanished LFS object) is named on the report, never fatal.
             detail = " ".join(str(e).split())
-            self.notes.append(
-                f"media file {repo_path} could not be read — {detail} — skipped this run"
+            self._note_broken(
+                {"path": repo_path, "why": detail},
+                f"media file {repo_path} could not be read — {detail} — skipped this run",
             )
             return
         fmt = sniff_format(data, name=repo_path.rsplit("/", 1)[-1])
@@ -1183,6 +1190,17 @@ class _Drain:
         self.notes.append(note)
         self.pacing.append(note)
 
+    def _note_did(self, note: str) -> None:
+        """Note how the run dealt with something that is settled by it."""
+        self.notes.append(note)
+        self.did.append(note)
+
+    def _note_broken(self, file: BrokenFile, note: str) -> None:
+        """Note a file no run gets past until a session mends it."""
+        self.notes.append(note)
+        self.broken_notes.append(note)
+        self.broken.append(file)
+
     def _process(self, entry: LedgerEntry) -> bool:
         """Process one unit; False means a deferred no-op (nothing spent)."""
         # The media stage gives blocked downloads normal retry rules, and
@@ -1250,7 +1268,7 @@ class _Drain:
             fetched = driver.fetch(unit)
             retry = self._http_retry_unit(entry, unit, fetched)
             if retry is not None:
-                self.notes.append(
+                self._note_did(
                     f"{unit.url}: https refused at the TLS layer — refetched over "
                     "http, which is how the owner shared this source"
                 )
@@ -1370,7 +1388,7 @@ class _Drain:
         if availability.ok and availability.reason:
             note = f"{transcriber.name}: {availability.reason}"
             if note not in self.notes:
-                self.notes.append(note)
+                self._note_did(note)
 
     def _acquire_audio(self, entry: LedgerEntry) -> Acquired | Classification:
         """Audio acquisition belongs to the drain, per kind."""
@@ -1510,7 +1528,7 @@ class _Drain:
                     outcome.changed += 1
             else:
                 self.outcomes.setdefault(self.owner_of(entry), _ItemOutcome()).unchanged += 1
-            self.notes.append(
+            self._note_did(
                 f"item {self.owner_of(entry)}: the rerun of {entry.url} ended without a "
                 f"transcript ({cause or reason}) — the post stays done as it was re-fetched"
             )
@@ -1631,7 +1649,7 @@ class _Drain:
         meta = {**refetched, **transcript_provenance(stored.fields)}
         notes = _park_notes(entry.kind, needs.body)
         path = self._land(entry, meta, _transcript_body(entry.kind, notes, split[1]))
-        self.notes.append(
+        self._note_did(
             f"kept the stored transcript of {entry.url} under its re-fetched notes "
             f"({needs.reason}) — delete {path} first to transcribe it afresh"
         )
@@ -1696,7 +1714,7 @@ class _Drain:
             if redetect.job is not None
             else redetect.kind.value + (f"/{redetect.format.value}" if redetect.format else "")
         )
-        self.notes.append(f"re-detected: {entry.url} — {entry.kind.value} → {corrected}")
+        self._note_did(f"re-detected: {entry.url} — {entry.kind.value} → {corrected}")
 
     def _apply_failure(self, entry: LedgerEntry, status: Status, reason: str) -> None:
         """Record a fetch that landed nothing — unless it re-fetched a landing.
@@ -1829,7 +1847,7 @@ class _Drain:
             entry = dataclasses.replace(entry, kind=earlier.kind, format=earlier.format)
             path = stored.path
         self.outcomes.setdefault(self.owner_of(entry), _ItemOutcome()).unchanged += 1
-        self.notes.append(note(path))
+        self._note_did(note(path))
         self.record_outcome(
             entry,
             status=Status.DONE,
@@ -2326,12 +2344,12 @@ class _Drain:
         path = str(own.relative_to(self.ctx.instance.root))
         self.outcomes.setdefault(own.parent.name, _ItemOutcome()).unchanged += 1
         if same:
-            self.notes.append(
+            self._note_did(
                 f"kept {path} for {entry.url}: it holds the same bytes as {duplicate}, so the "
                 "item stores one picture twice"
             )
         else:
-            self.notes.append(
+            self._note_did(
                 f"kept {path} for {entry.url}: the URL now serves the bytes of {duplicate}, "
                 f"which the item already holds — delete {path} first if the new picture is "
                 "the truth"
@@ -2652,10 +2670,15 @@ class _Drain:
                 owed=owed,
             )
             if detail is not None:
-                self.notes.append(
+                self._note_broken(
+                    {
+                        "path": f"enrichment/{item_id}",
+                        "why": f"a file here cannot be listed in the item's frontmatter ({detail})"
+                        " — rename it",
+                    },
                     f"item {item_id}: an enrichment file cannot be listed in "
                     f"frontmatter ({detail}) — rename it, then any verb refreshes "
-                    "the listing"
+                    "the listing",
                 )
 
     # -- report ----------------------------------------------------------
@@ -3345,6 +3368,9 @@ def _finish(drain: _Drain) -> RunResult:
         unchanged=tuple(payload.get("unchanged", ())),
         notes=tuple(payload.get("notes", ())),
         pacing=tuple(drain.pacing),
+        did=tuple(drain.did),
+        broken=tuple(drain.broken),
+        broken_notes=tuple(drain.broken_notes),
         issues_filed=outcome.filed,
     )
 

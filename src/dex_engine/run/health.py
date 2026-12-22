@@ -13,13 +13,18 @@ _EVERY = datetime.timedelta(days=7)
 _LINT_LINE = re.compile(r"^## \[(\d{4}-\d{2}-\d{2})\] lint \|", re.MULTILINE)
 
 
-def last_judged(instance: Instance) -> datetime.date | None:
-    """The day of the last health check a session did: the newest ``lint`` line in the ops log."""
+def last_judged(instance: Instance, *, today: datetime.date) -> datetime.date | None:
+    """The day of the last health check a session did: the newest ``lint`` line in the ops log.
+
+    A line dated after ``today`` is a slip or a clock set wrong, and would
+    keep a check from falling due until that day came.
+    """
     try:
         log = (instance.wiki_dir / "log.md").read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return None
-    return max(_days(_LINT_LINE.findall(log)), default=None)
+    days = (day for day in _days(_LINT_LINE.findall(log)) if day <= today)
+    return max(days, default=None)
 
 
 def _days(written: list[str]) -> Iterator[datetime.date]:

@@ -651,8 +651,10 @@ class SyncResult:
         switch: What moving Claude Code onto the shared server did, or
             ``None`` where there was nothing to say.
         notes: Everything else the report says, a line each.
-        release_check: Why the release check did not answer, also among
-            ``notes``, or ``None`` when it did.
+        release_check: Why the release check settled nothing, also among
+            ``notes``: the remote did not answer, or lists no release.
+        held: Why CLAUDE.md was left as it stands, also among ``notes``.
+        filing: What filing a failed switch did, also among ``notes``.
     """
 
     report: str
@@ -667,6 +669,8 @@ class SyncResult:
     switch: Switch | None
     notes: tuple[str, ...]
     release_check: str | None = None
+    held: str | None = None
+    filing: tuple[str, ...] = ()
 
 
 def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version, channel, echo, template, git, switch, gh
@@ -732,7 +736,6 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
     if pin is not None:
         _validate_pin(pin)
     tags = _check_releases(channel, notes)
-    unanswered = notes[-1] if tags is None else None
     if tags is not None and _settle_pin(
         root,
         pin=pin,
@@ -744,6 +747,7 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
         notes=notes,
     ):
         return None
+    unsettled = None if tags else notes[-1]
     if migrate is not None:
         applied = migrate(root)
     else:
@@ -759,11 +763,13 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
     if refresh.changed or pin_fields(root) != pin_line:
         notes.append("review + commit the refreshed files and the pin")
     switched = switch(root, engine_version=running_version, now=now)
+    filing: list[str] = []
     if switched is not None and switched.reason is not None:
         failure = switch_issue(
             switched.reason, error=switched.error, engine_version=running_version
         )
-        notes.extend(_file_switch(instance, failure, version=running_version, today=today, gh=gh))
+        filing = _file_switch(instance, failure, version=running_version, today=today, gh=gh)
+        notes.extend(filing)
     settled = read_pin(root)
     lens_note = read_lens(instance, tpl).note
     gaps = connect_gaps(root)
@@ -791,7 +797,9 @@ def run_sync(  # noqa: PLR0913 — the seams are the signature: clocks, version,
         connect_gaps=tuple(gaps),
         switch=switched,
         notes=tuple(notes),
-        release_check=unanswered,
+        release_check=unsettled,
+        held=refresh.held,
+        filing=tuple(filing),
     )
 
 

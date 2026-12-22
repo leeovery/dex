@@ -18,6 +18,9 @@ FULL = Memory(
     left=(PARKED,),
     anomalies=("migration 20 skipped raw/export.json",),
     last_mechanical_check=date(2026, 12, 20),
+    check_asked=True,
+    check_handed=date(2026, 12, 21),
+    begun=date(2026, 12, 1),
 )
 STORED = {
     "version": 1,
@@ -41,6 +44,9 @@ STORED = {
     "left": [{"kind": "parked", "subject": "9f3c", "fingerprint": "manual: paywall"}],
     "anomalies": ["migration 20 skipped raw/export.json"],
     "last_mechanical_check": "2026-12-20",
+    "check_asked": True,
+    "check_handed": "2026-12-21",
+    "begun": "2026-12-01",
 }
 
 
@@ -72,6 +78,9 @@ MEMORIES = st.builds(
     left=st.lists(JOBS, max_size=3).map(tuple),
     anomalies=st.lists(TEXT, max_size=3).map(tuple),
     last_mechanical_check=st.none() | st.dates(),
+    check_asked=st.booleans(),
+    check_handed=st.none() | st.dates(),
+    begun=st.none() | st.dates(),
 )
 
 
@@ -116,6 +125,7 @@ def test_another_versions_file_reads_as_empty(tmp_path, fields):
             id="text for a number",
         ),
         pytest.param(json.dumps(STORED | {"last_mechanical_check": "soon"}).encode(), id="no date"),
+        pytest.param(json.dumps(STORED | {"check_asked": "yes"}).encode(), id="text for a flag"),
     ],
 )
 def test_a_torn_file_reads_as_empty(tmp_path, written):
