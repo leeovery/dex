@@ -16,14 +16,15 @@ import contextlib
 import datetime
 import os
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from dex_engine.gitread import git_output
 from dex_engine.origin import origin_url
@@ -82,10 +83,16 @@ class MergeOutcome(StrEnum):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Merge:
-    """A merge's outcome, with the unmerged paths when it conflicted."""
+    """A merge's outcome, with the unmerged paths when it conflicted.
+
+    ``set_aside`` is where files of the owner's now are that git ignores and
+    the merge had a different file for:
+    ``cache/set-aside/<when>/<the path each was at>``.
+    """
 
     outcome: MergeOutcome
     conflicts: tuple[str, ...] = ()
+    set_aside: tuple[str, ...] = ()
 
 
 class PushOutcome(StrEnum):
@@ -114,11 +121,31 @@ class _Upstream:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class _Incoming:
-    """The paths a merge may write that held nothing uncommitted before it."""
+class _Write:
+    """One path a merge writes: the index entry it has and gets, ``None`` for no file.
 
-    tracked: tuple[str, ...]
-    added: tuple[str, ...]
+    An entry is git's ``<mode> <blob>``.
+    """
+
+    path: str
+    before: str | None
+    after: str | None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Plan:
+    """A merge worked out before it is run: what it will write, and what was there.
+
+    ``writes`` is ``None`` from a git too old to say. ``already`` are the
+    paths uncommitted beforehand, ``absent`` those written that had no file on
+    disk, and ``set_aside`` maps where each file moved out of the merge's way
+    was to where it is.
+    """
+
+    writes: tuple[_Write, ...] | None
+    already: frozenset[str]
+    absent: frozenset[str]
+    set_aside: dict[str, str]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -156,8 +183,16 @@ _REFUSED = re.compile(r"^!\t.*\t\[(rejected|remote rejected)\](?: \((.*)\))?$", 
 _OVERTAKEN = ("incorrect old value", "cannot lock ref")
 
 _LINK_MODE = "160000"
+# What the index takes as an instruction to drop a path.
+_NO_ENTRY = f"0 {'0' * 40}"
+_SET_ASIDE = "cache/set-aside"
 
-_CONFLICT_MARKERS = re.compile(rb"^<{7}(?=[ \r\n]).*?^>{7}(?=[ \r\n]|\Z)", re.MULTILINE | re.DOTALL)
+_COMMITTED = re.compile(r"^\[.*? ([0-9a-f]{40})\] ", re.MULTILINE)
+_IDENTITY = re.compile(r"(.*) <(.*)> (\d+ [+-]\d+)")
+
+_CONFLICT_BLOCK = re.compile(
+    rb"^<{7}(?=[ \r\n]).*?^>{7}(?=[ \r\n]|\Z)[^\n]*", re.MULTILINE | re.DOTALL
+)
 # How much of a file git reads to call it binary.
 _BINARY_PROBE = 8000
 
@@ -168,10 +203,23 @@ _PATHS_PER_CALL = 500
 class Git:
     """The git repository an instance is, written to unattended."""
 
-    def __init__(self, root: Path, *, sleep: Callable[[float], None] = time.sleep) -> None:
-        """Work on the repository whose top is ``root``, waiting for locks through ``sleep``."""
+    def __init__(
+        self,
+        root: Path,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+        now: Callable[[], datetime.datetime] = lambda: datetime.datetime.now(datetime.UTC),
+    ) -> None:
+        """Work on the repository whose top is ``root``.
+
+        Args:
+            root: The instance's root.
+            sleep: How to wait for a lock another process holds.
+            now: The clock that names where a merge sets files aside.
+        """
         self._root = root
         self._sleep = sleep
+        self._now = now
 
     # -- what is uncommitted -------------------------------------------------
 
@@ -227,7 +275,7 @@ class Git:
         Only the opening and closing pair counts: ``=======`` alone is a
         markdown heading's underline.
         """
-        return tuple(path for path in paths if _holds_markers(self._root / path))
+        return tuple(path for path in paths if _blocks(_text(self._root / path)))
 
     # -- committing ----------------------------------------------------------
 
@@ -253,7 +301,9 @@ class Git:
             raise GitError("commit", "a merge is in progress, and is finished on its own")
         asked = None if paths is None else list(paths)
         changes = self.changes(asked)
-        _refuse_unresolved(change.path for change in changes if change.state is PathState.UNMERGED)
+        unmerged = [change.path for change in changes if change.state is PathState.UNMERGED]
+        if unmerged:
+            raise GitError("commit", f"still unmerged: {', '.join(unmerged)}")
         gone = [change.path for change in changes if change.state is PathState.DELETED]
         self._stage(
             [change.path for change in changes if change.state is not PathState.DELETED], gone
@@ -289,12 +339,14 @@ class Git:
 
     def _commit(self, message: str, only: Collection[str] = ()) -> str:
         """Commit the index, or ``only`` some of it, and sign as the owner's config asks."""
-        commit = ["commit", "--quiet", "--no-gpg-sign", "-m", message]
+        commit = ["commit", "--no-gpg-sign", "-m", message]
         if only:
-            self._must([*commit, "--only", *_FROM_STDIN], stdin=_literals(only))
+            printed = self._must([*commit, "--only", *_FROM_STDIN], stdin=_literals(only))
         else:
-            self._must(commit)
-        return self._signed(self._head())
+            printed = self._must(commit)
+        # Git's own report of the commit: the tip may be another process's by now.
+        made = _COMMITTED.search(printed)
+        return self._head() if made is None else self._signed(made[1])
 
     def _stage(self, present: Collection[str], gone: Collection[str]) -> None:
         """Stage each path as it is on disk, and each one gone as deleted."""
@@ -313,7 +365,7 @@ class Git:
         }
 
     def _signed(self, commit: str) -> str:
-        """``commit``, the tip just made, signed if the owner's config asks and signing works.
+        """``commit``, just made here, signed if the owner's config asks and signing works.
 
         Signed after it is made rather than as it is, so that a key that is
         locked, or an agent waiting for someone, costs a minute and leaves
@@ -323,11 +375,15 @@ class Git:
         if (wanted or "").strip() != "true":
             return commit
         headers, _, message = self._must(["cat-file", "commit", commit]).partition("\n\n")
-        tree, *rest = (line.partition(" ") for line in headers.split("\n"))
-        parents = [arg for name, _, value in rest if name == "parent" for arg in ("-p", value)]
+        fields = [line.partition(" ")[::2] for line in headers.split("\n")]
+        tree = next(value for name, value in fields if name == "tree")
+        parents = [arg for name, value in fields if name == "parent" for arg in ("-p", value)]
         try:
             signed = self._must(
-                ["commit-tree", "-S", *parents, tree[2]], stdin=message, limit=_SIGN_LIMIT
+                ["commit-tree", "-S", *parents, tree],
+                stdin=message,
+                limit=_SIGN_LIMIT,
+                env=_identities(fields),
             ).strip()
             # Only while the tip is still this commit: another process may
             # have committed on top of it.
@@ -357,38 +413,51 @@ class Git:
             The merge commit.
 
         Raises:
-            GitError: No merge is in progress, a path is still in conflict or
-                holds a conflict's markers, or a hook refused. Nothing in
+            GitError: No merge is in progress, a path is still unmerged or
+                still holds conflict markers, or a hook refused. Nothing in
                 conflict was staged as settled.
         """
         if not self.merging():
             raise GitError("commit", "no merge is in progress")
         settled = list(resolved)
-        unmerged = set(self.unmerged())
-        _refuse_unresolved(
-            [
-                *sorted(unmerged.difference(settled)),
-                *self.conflict_marked(settled),
-                *self._staged_with_markers(),
-            ]
-        )
+        self._refuse_unsettled(settled)
         there = {path for path in settled if os.path.lexists(self._root / path)}
         self._stage(there, [path for path in settled if path not in there])
         return self._commit(message)
 
-    def _staged_with_markers(self) -> list[str]:
-        """The paths this merge left in conflict that were staged with the markers still in.
-
-        Only those: a page the other machine added may quote a conflict
-        whole, and refusing it would leave the merge unfinished for good.
-        """
+    def _refuse_unsettled(self, settled: Collection[str]) -> None:
+        unmerged = [path for path in self.unmerged() if path not in settled]
+        # The paths this merge left in conflict that were staged since.
         entries = _nul_split(self._must(["ls-files", "-z", "--resolve-undo"]))
-        once = dict.fromkeys(entry.partition("\t")[2] for entry in entries)
-        return [
+        staged = dict.fromkeys(entry.partition("\t")[2] for entry in entries)
+        marked = [path for path in settled if self._marked_by_us(path, _text(self._root / path))]
+        marked += [
             path
-            for path in once
-            if _marked((git_output(self._root, ["cat-file", "blob", f":0:{path}"]) or "").encode())
+            for path in staged
+            if path not in settled and self._marked_by_us(path, self._blob(f":0:{path}"))
         ]
+        problems = [
+            f"{problem}: {', '.join(paths)}"
+            for problem, paths in (
+                ("still unmerged", unmerged),
+                ("still holds conflict markers", marked),
+            )
+            if paths
+        ]
+        if problems:
+            raise GitError("commit", "; ".join(problems))
+
+    def _marked_by_us(self, path: str, content: bytes) -> bool:
+        """Whether ``content`` holds a conflict that neither side's version of ``path`` quoted."""
+        found = _blocks(content)
+        return bool(found) and not found <= (
+            _blocks(self._blob(f"HEAD:{path}")) | _blocks(self._blob(f"MERGE_HEAD:{path}"))
+        )
+
+    def _blob(self, name: str) -> bytes:
+        """The blob ``name`` names, empty when there is none."""
+        done = self._git(["cat-file", "blob", name])
+        return os.fsencode(done.out) if done.code == 0 else b""
 
     # -- the remote ----------------------------------------------------------
 
@@ -403,11 +472,16 @@ class Git:
     def merge(self) -> Merge:
         """Merge what was last fetched of the branch's upstream, whatever the owner's config says.
 
+        Git takes a file it ignores for one nobody wants, so one the merge
+        has a different file for is moved aside first, and reported.
+
         Raises:
             GitError: Git could not merge, as when a file with uncommitted
-                changes is in the way or a merge commit is refused. Whatever
-                it had written by then is put back, and the tree is as it was
-                unless the message says otherwise.
+                changes is in the way or a merge commit is refused. What it
+                had written by then is put back, and what was set aside
+                returned. A file that is neither what was committed here nor
+                what the merge writes is someone's work, or one git was half
+                way through: it is left, and named.
         """
         tracking = self._upstream().tracking
         theirs = self._commit_at(tracking)
@@ -417,30 +491,39 @@ class Git:
             raise GitError("merge", "there is no commit here yet to merge into")
         if self.merging():
             raise GitError("merge", "an earlier merge is not finished")
-        already = {change.path for change in self.changes()}
-        incoming = self._incoming(theirs, already)
+        plan = self._plan(theirs)
         try:
+            self._set_aside(plan)
             said = self._try_merge(theirs, tracking.removeprefix("refs/remotes/"))
         except BaseException:
-            with contextlib.suppress(GitError):
-                self._put_back(incoming)
+            with contextlib.suppress(GitError, OSError):
+                # A merge that stopped in conflict had finished writing.
+                if not self._new_conflicts(plan):
+                    self._put_back(plan)
             raise
+        aside = tuple(plan.set_aside.values())
         if self._holds(theirs):
-            head = self._head()
-            if head != theirs:
-                self._signed(head)
-            return Merge(outcome=MergeOutcome.MERGED)
-        conflicts = tuple(path for path in self.unmerged() if path not in already)
+            self._sign_merge(theirs)
+            return Merge(outcome=MergeOutcome.MERGED, set_aside=aside)
+        conflicts = self._new_conflicts(plan)
         if conflicts:
-            return Merge(outcome=MergeOutcome.CONFLICTED, conflicts=conflicts)
+            return Merge(outcome=MergeOutcome.CONFLICTED, conflicts=conflicts, set_aside=aside)
         try:
-            self._put_back(incoming)
-        except GitError as e:
-            raise GitError("merge", f"{said}\nand what it wrote is still there: {e.said}") from e
-        raise GitError("merge", said)
+            left = self._put_back(plan)
+        except (GitError, OSError) as e:
+            still = [place for place in aside if os.path.lexists(self._root / place)]
+            raise GitError(
+                "merge",
+                f"{said}\nwhat it wrote could not all be put back: {e}"
+                + _naming("still set aside", still),
+            ) from e
+        raise GitError("merge", said + _naming("left as they are", left))
 
     def _holds(self, commit: str) -> bool:
         return self._git(["merge-base", "--is-ancestor", commit, "HEAD"]).code == 0
+
+    def _new_conflicts(self, plan: _Plan) -> tuple[str, ...]:
+        return tuple(path for path in self.unmerged() if path not in plan.already)
 
     def _try_merge(self, theirs: str, name: str) -> str:
         """Run the merge, and return what git said however it ended."""
@@ -463,36 +546,174 @@ class Git:
         except _OutOfTimeError as e:
             return e.said
 
-    def _incoming(self, theirs: str, already: Collection[str]) -> _Incoming:
-        fields = _nul_split(
-            self._must(["diff", "--name-status", "-z", "--no-renames", "HEAD", theirs])
-        )
-        written = [
-            (how, path)
-            for how, path in zip(fields[::2], fields[1::2], strict=True)
-            if path not in already
-        ]
-        return _Incoming(
-            tracked=tuple(path for how, path in written if how != "A"),
-            # One on disk already is a file of the owner's that is ignored.
-            added=tuple(
-                path
-                for how, path in written
-                if how == "A" and not os.path.lexists(self._root / path)
-            ),
-        )
+    def _sign_merge(self, theirs: str) -> None:
+        """Sign the merge of ``theirs`` if it is the tip: not a fast-forward, nor a later commit."""
+        head = self._head()
+        parents = self._must(["rev-parse", f"{head}^@"]).split()
+        if parents[1:] == [theirs]:
+            self._signed(head)
 
-    def _put_back(self, incoming: _Incoming) -> None:
-        """Return the paths a merge that died may have written to what HEAD has."""
+    def _plan(self, theirs: str) -> _Plan:
+        """Work out the merge of ``theirs`` without touching the tree or the index."""
+        already = frozenset(change.path for change in self.changes())
+        done = self._git(
+            ["merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", "HEAD", theirs]
+        )
+        merged = done.out.partition("\0")[0]
+        # Both a merge with conflicts and a revision git can't merge exit 1.
+        if done.code > 1 or not merged:
+            return _Plan(writes=None, already=already, absent=frozenset(), set_aside={})
+        writes = tuple(self._writes(merged))
+        absent = frozenset(write.path for write in writes if not _is_file(self._root / write.path))
+        return _Plan(writes=writes, already=already, absent=absent, set_aside={})
+
+    def _writes(self, merged: str) -> Iterator[_Write]:
+        fields = _nul_split(
+            self._must(["diff-tree", "-r", "-z", "--raw", "--no-renames", "HEAD", merged])
+        )
+        for entry, path in zip(fields[::2], fields[1::2], strict=True):
+            old_mode, new_mode, old_blob, new_blob, how = entry[1:].split()
+            yield _Write(
+                path=path,
+                before=None if how == "A" else f"{old_mode} {old_blob}",
+                after=None if how == "D" else f"{new_mode} {new_blob}",
+            )
+
+    def _set_aside(self, plan: _Plan) -> None:
+        """Move the ignored files the merge would replace out of its way.
+
+        A repository of its own that is ignored goes whole: git deletes that too.
+        """
+        incoming = {
+            write.path: write.after
+            for write in plan.writes or ()
+            if write.before is None and write.after is not None
+        }
+        # One of ours may be where the merge needs a directory.
+        ours = {_standing(self._root, path) for path in incoming} - {None}
+        ignored = {
+            path.removesuffix("/")
+            for pathspecs in _pathspecs(sorted(filter(None, ours)))
+            for path in _nul_split(
+                self._must(
+                    ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", *pathspecs]
+                )
+            )
+        }
+        same = self._on_disk_as({path: incoming[path] for path in ignored & incoming.keys()})
+        when = self._now().strftime("%Y-%m-%dT%H%M%S.%fZ")
+        for path in sorted(ignored - same):
+            place = f"{_SET_ASIDE}/{when}/{path}"
+            _move(self._root, path, place)
+            plan.set_aside[path] = place
+
+    def _put_back(self, plan: _Plan) -> list[str]:
+        """Take back what a merge that did not go through wrote.
+
+        Judged by content alone: a path is the merge's while it holds what
+        the merge writes there, or holds nothing.
+
+        Returns:
+            The paths left as they are, because they hold something else.
+        """
+        if plan.writes is None:
+            return [change.path for change in self.changes() if change.path not in plan.already]
+        # A page deleted here and not committed is one the merge writes anew.
+        absent = plan.absent | plan.set_aside.keys()
+        writes = [
+            write
+            for write in plan.writes
+            if write.path in absent or (write.before and write.path not in plan.already)
+        ]
         if self.merging():
-            self._must(["merge", "--abort"])
-        added = [change.path for change in self.changes(incoming.added)]
+            # Never --abort, which takes whatever anyone staged with it.
+            self._must(["merge", "--quit"])
+        unstaged = self._unstage(writes)
+        # A merge puts no file on disk for a link to another repository.
+        writes = [
+            write
+            for write in writes
+            if not any(
+                (entry or "").startswith(_LINK_MODE) for entry in (write.before, write.after)
+            )
+        ]
+        merges = self._on_disk_as({write.path: write.after for write in writes})
+        ours = self._on_disk_as({write.path: write.before for write in writes})
+        there = [write.path for write in writes if write.path not in absent]
+        return [
+            *self._take_away([write.path for write in writes if write.path in absent], merges),
+            *self._restore([path for path in there if path not in ours], merges, unstaged),
+            *self._return_set_aside(plan.set_aside),
+        ]
+
+    def _take_away(self, added: Iterable[str], merges: Collection[str]) -> list[str]:
+        """Remove the files a merge wrote where none was, and return those holding others."""
+        left = []
         for path in added:
-            _remove(self._root, path)
-        self._stage([], added)
-        tracked = [change.path for change in self.changes(incoming.tracked)]
-        if tracked:
-            self._must(["checkout", "--quiet", "HEAD", *_FROM_STDIN], stdin=_literals(tracked))
+            if path in merges:
+                _remove(self._root, path)
+            elif os.path.lexists(self._root / path):
+                left.append(path)
+        return left
+
+    def _restore(
+        self, changed: Iterable[str], merges: Collection[str], unstaged: Collection[str]
+    ) -> list[str]:
+        """Write HEAD's files back where a merge's are, and return the paths that hold others.
+
+        They are written from the index, so one someone staged a change to is left.
+        """
+        gone, left = [], []
+        for path in changed:
+            free = path in merges or not os.path.lexists(self._root / path)
+            (gone if free and path in unstaged else left).append(path)
+        if gone:
+            self._must(["checkout", "--quiet", *_FROM_STDIN], stdin=_literals(gone))
+        return left
+
+    def _return_set_aside(self, set_aside: Mapping[str, str]) -> list[str]:
+        """Move each file back to where it was, and return the ones whose place is taken."""
+        left = []
+        for path, place in set_aside.items():
+            if _standing(self._root, path) is None:
+                _move(self._root, place, path)
+            else:
+                left.append(place)
+        return left
+
+    def _unstage(self, writes: Sequence[_Write]) -> set[str]:
+        """Return the index entries the merge wrote to HEAD's; the paths that then have those."""
+        printed = _nul_split(self._must(["ls-files", "-z", "--stage"]))
+        entries = {}
+        for line in printed:
+            entry, _, path = line.partition("\t")
+            entries[path] = entry.removesuffix(" 0")
+        merged = {
+            write.path: write.before or _NO_ENTRY
+            for write in writes
+            if entries.get(write.path) == write.after
+        }
+        if merged:
+            self._must(["update-index", "-z", "--index-info"], stdin=_index_info(merged))
+        return {
+            write.path
+            for write in writes
+            if write.path in merged or entries.get(write.path) == write.before
+        }
+
+    def _on_disk_as(self, entries: Mapping[str, str | None]) -> set[str]:
+        """The paths whose file on disk is what ``entries`` says, as git would store it."""
+        expected = {path: entry for path, entry in entries.items() if entry is not None}
+        if not expected:
+            return set()
+        with tempfile.TemporaryDirectory() as scratch:
+            # An index of these alone, so git compares them, through the
+            # filters each path has.
+            env = {"GIT_INDEX_FILE": f"{scratch}/index"}
+            self._must(["update-index", "-z", "--index-info"], stdin=_index_info(expected), env=env)
+            self._git(["update-index", "-q", "--refresh"], env=env)
+            differing = self._must(["diff-files", "-z", "--name-only"], env=env)
+        return expected.keys() - _nul_split(differing)
 
     def push(self) -> Push:
         """Push the branch to its own name on its remote.
@@ -507,7 +728,9 @@ class Git:
         """
         upstream = self._upstream()
         try:
-            done = self._git(["push", "--porcelain", upstream.remote, f"HEAD:{upstream.ref}"])
+            done = self._git(
+                ["push", "--porcelain", "--no-follow-tags", upstream.remote, f"HEAD:{upstream.ref}"]
+            )
         except _OutOfTimeError as e:
             return Push(outcome=PushOutcome.UNREACHABLE, said=e.said)
         if done.code == 0:
@@ -587,28 +810,41 @@ class Git:
     # -- running git ---------------------------------------------------------
 
     def _must(
-        self, args: Sequence[str], *, stdin: str | None = None, limit: float | None = None
+        self,
+        args: Sequence[str],
+        *,
+        stdin: str | None = None,
+        limit: float | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> str:
-        done = self._git(args, stdin=stdin, limit=limit)
+        done = self._git(args, stdin=stdin, limit=limit, env=env)
         if done.code != 0:
             raise GitError(args[0], done.said)
         return done.out
 
     def _git(
-        self, args: Sequence[str], *, stdin: str | None = None, limit: float | None = None
+        self,
+        args: Sequence[str],
+        *,
+        stdin: str | None = None,
+        limit: float | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> _Finished:
         """Run git, again while another process holds a lock it needs."""
         limit = _LONG_LIMIT if limit is None else limit
-        done = _run(self._root, args, stdin=stdin, limit=limit)
+        env = {**os.environ, **_UNATTENDED, **(env or {})}
+        done = _run(self._root, args, stdin=stdin, limit=limit, env=env)
         for _ in range(_LOCK_RETRIES):
             if done.code == 0 or not _LOCK_HELD.search(done.err):
                 break
             self._sleep(_LOCK_WAIT)
-            done = _run(self._root, args, stdin=stdin, limit=limit)
+            done = _run(self._root, args, stdin=stdin, limit=limit, env=env)
         return done
 
 
-def _run(root: Path, args: Sequence[str], *, stdin: str | None, limit: float) -> _Finished:
+def _run(
+    root: Path, args: Sequence[str], *, stdin: str | None, limit: float, env: Mapping[str, str]
+) -> _Finished:
     # Files, not pipes: a hook may leave a process behind holding what it was
     # given, and a pipe would keep us waiting for it after git is done.
     with (
@@ -627,7 +863,7 @@ def _run(root: Path, args: Sequence[str], *, stdin: str | None, limit: float) ->
                 stdin=given,
                 stdout=out,
                 stderr=err,
-                env={**os.environ, **_UNATTENDED},
+                env=env,
                 start_new_session=True,
             )
         except OSError as e:
@@ -649,7 +885,11 @@ def _run(root: Path, args: Sequence[str], *, stdin: str | None, limit: float) ->
 
 # A file the other machine added stays where it put it, even when its
 # directory was renamed here, so a merge writes no path neither side has.
-_CONFIG = ("-c", "merge.directoryRenames=false")
+_CONFIG = (
+    *("-c", "merge.directoryRenames=false"),
+    # A commit is reported by its whole id.
+    *("-c", "core.abbrev=40"),
+)
 
 _UNATTENDED = {
     "GIT_TERMINAL_PROMPT": "0",
@@ -711,21 +951,59 @@ def _is_directory(path: Path) -> bool:
     return path.is_dir() and not path.is_symlink()
 
 
+def _is_file(path: Path) -> bool:
+    return os.path.lexists(path) and not _is_directory(path)
+
+
+def _naming(what: str, paths: Collection[str]) -> str:
+    return f"\n{what}: {', '.join(paths)}" if paths else ""
+
+
+def _standing(root: Path, path: str) -> str | None:
+    """What is on disk at ``path``, or the file standing where it needs a directory."""
+    for part in (*reversed(PurePosixPath(path).parents[:-1]), PurePosixPath(path)):
+        if _is_file(root / part):
+            return str(part)
+    return path if os.path.lexists(root / path) else None
+
+
+def _move(root: Path, path: str, to: str) -> None:
+    try:
+        (root / to).parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(root / path, root / to)
+    except OSError as e:
+        raise GitError("merge", f"{path} could not be moved to {to}: {e}") from e
+    _prune(root, path)
+
+
 def _remove(root: Path, path: str) -> None:
-    """Remove the file at ``path``, and the directories that leaves empty."""
-    file = root / path
-    file.unlink(missing_ok=True)
-    for directory in file.relative_to(root).parents[:-1]:
+    (root / path).unlink(missing_ok=True)
+    _prune(root, path)
+
+
+def _prune(root: Path, path: str) -> None:
+    """Remove the directories that losing the file at ``path`` left empty."""
+    for directory in PurePosixPath(path).parents[:-1]:
         try:
             (root / directory).rmdir()
         except OSError:
             return
 
 
-def _refuse_unresolved(paths: Iterable[str]) -> None:
-    unresolved = ", ".join(dict.fromkeys(paths))
-    if unresolved:
-        raise GitError("commit", f"still in conflict: {unresolved}")
+def _identities(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """The environment that has git make a commit as whoever made the one with ``headers``."""
+    env = {}
+    for who, line in headers:
+        found = _IDENTITY.fullmatch(line) if who in {"author", "committer"} else None
+        if found:
+            name, email, date = found.groups()
+            of = f"GIT_{who.upper()}"
+            env |= {f"{of}_NAME": name, f"{of}_EMAIL": email, f"{of}_DATE": f"@{date}"}
+    return env
+
+
+def _index_info(entries: Mapping[str, str]) -> str:
+    return _nul_joined(f"{entry}\t{path}" for path, entry in entries.items())
 
 
 def _literal(path: str) -> str:
@@ -740,8 +1018,8 @@ def _literals(paths: Iterable[str]) -> str:
     return _nul_joined(map(_literal, paths))
 
 
-def _nul_joined(paths: Iterable[str]) -> str:
-    return "".join(f"{path}\0" for path in paths)
+def _nul_joined(lines: Iterable[str]) -> str:
+    return "".join(f"{line}\0" for line in lines)
 
 
 def _nul_split(printed: str) -> list[str]:
@@ -758,14 +1036,16 @@ def _pathspecs(paths: Iterable[str]) -> Iterator[list[str]]:
         yield ["--", *literal[start : start + _PATHS_PER_CALL]]
 
 
-def _holds_markers(path: Path) -> bool:
+def _text(path: Path) -> bytes:
+    """A text file's content; nothing for one that is binary, or is not a file there."""
     try:
         with path.open("rb") as f:
             head = f.read(_BINARY_PROBE)
-            return b"\0" not in head and _marked(head + f.read())
+            return b"" if b"\0" in head else head + f.read()
     except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
-        return False
+        return b""
 
 
-def _marked(content: bytes) -> bool:
-    return _CONFLICT_MARKERS.search(content) is not None
+def _blocks(content: bytes) -> set[bytes]:
+    """Each run of ``content`` from a conflict's opening marker to its closing one."""
+    return set(_CONFLICT_BLOCK.findall(content))
