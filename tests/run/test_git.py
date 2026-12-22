@@ -141,6 +141,31 @@ def ends(pid: int) -> bool:
     return False
 
 
+@contextmanager
+def stops_at(*moments: tuple[str, str], sig: signal.Signals = signal.SIGINT) -> Iterator[None]:
+    """Send this process ``sig`` at the first of each profiler event and name in ``moments``."""
+    left = set(moments)
+
+    def watch(frame: types.FrameType, event: str, called: object) -> None:
+        name = getattr(called, "__name__", "") if event == "c_return" else frame.f_code.co_name
+        if (event, name) in left:
+            left.discard((event, name))
+            signal.raise_signal(sig)
+
+    sys.setprofile(watch)
+    try:
+        yield
+    finally:
+        sys.setprofile(None)
+    assert not left
+
+
+def assert_no_git_left() -> None:
+    """No child of this process is running, or ended and not collected."""
+    with pytest.raises(ChildProcessError):
+        os.waitpid(-1, os.WNOHANG)
+
+
 def commit_all(root: Path, own_git: Callable[..., None], message: str = "set up") -> None:
     own_git(root, "add", "-A")
     own_git(root, "commit", "-q", "-m", message)
@@ -1406,9 +1431,14 @@ class TestAMergeThatDies:
 
     @pytest.mark.usefixtures("offline")
     @pytest.mark.parametrize("ends", ["exit 1", STOPS], ids=["fails", "is stopped"])
-    def test_a_file_git_had_opened_and_not_written_is_put_back(self, instance, moments, ends):
+    @pytest.mark.parametrize("written", ["", "Thei"], ids=["nothing", "a part"])
+    def test_a_file_git_had_not_finished_writing_is_put_back(
+        self, instance, moments, ends, written
+    ):
         before = content(instance)
-        moments["among the files"](f": > corpus/call.md; : > corpus/new.md; {ends}")
+        moments["among the files"](
+            f"printf '{written}' | tee corpus/call.md > corpus/new.md; {ends}"
+        )
         with pytest.raises((GitError, KeyboardInterrupt)) as failed:
             Git(instance).merge()
         assert "left as they are" not in str(failed.value)
@@ -1463,7 +1493,9 @@ class TestAMergeThatDies:
         assert content(instance) == before | dict.fromkeys(saved, b"Session.\n")
         if isinstance(failed.value, GitError):
             assert failed.value.said.endswith(
-                "left as they are: corpus/call.md, corpus/new.md, media/later/b.mp4"
+                "left as they are: corpus/call.md, corpus/new.md\n"
+                "left as they are, as what the merge writes there could not be read: "
+                "media/later/b.mp4"
             )
 
     @pytest.mark.parametrize("diverged", [False, True], ids=["fast-forward", "diverged"])
@@ -1480,9 +1512,73 @@ class TestAMergeThatDies:
         shim("merge", f"echo Session. > {path}")
         with pytest.raises(GitError) as failed:
             repo.merge()
-        assert "would be overwritten by merge" in failed.value.said
-        assert failed.value.said.endswith(f"left as they are: {path}")
+        assert f"would be overwritten by merge:\n\t{path}\n" in failed.value.said
         assert content(instance) == before | {path: b"Session.\n"}
+
+    @pytest.mark.usefixtures("offline")
+    @pytest.mark.parametrize("diverged", [False, True], ids=["fast-forward", "diverged"])
+    @pytest.mark.parametrize(
+        ("path", "saved"),
+        [
+            pytest.param("corpus/call.md", "Thei", id="the start of a changed page"),
+            pytest.param("corpus/new.md", "Thei", id="the start of a new page"),
+            pytest.param("corpus/new.md", "", id="an empty new page"),
+            pytest.param("corpus/call.md", "Theirs.\n", id="all of a changed page"),
+        ],
+    )
+    def test_one_saved_since_that_is_part_of_what_comes_in_is_still_the_sessions(
+        self, instance, shim, path, saved, diverged
+    ):
+        repo = Git(instance)
+        if diverged:
+            (instance / "ours.md").write_text("x")
+            repo.commit("ours", ["ours.md"])
+        before = content(instance)
+        shim("merge", f"rm lens.md; echo Session. > old.md; printf '{saved}' > {path}")
+        with pytest.raises(GitError):
+            repo.merge()
+        del before["lens.md"]
+        assert content(instance) == before | {path: saved.encode(), "old.md": b"Session.\n"}
+
+    @pytest.mark.usefixtures("offline")
+    @pytest.mark.parametrize(
+        "meanwhile",
+        [
+            "git commit -q --allow-empty -m Another.",
+            "git rev-parse origin/main > .git/MERGE_HEAD",
+            """git ls-files -s lens.md | sed 's/ 0/ 1/' | git update-index --index-info""",
+            "touch .git/index.lock",
+        ],
+        ids=["HEAD has moved", "another merge has begun", "a file is in conflict", "it is locked"],
+    )
+    def test_one_saved_since_is_kept_however_git_refuses(
+        self, instance, moments, monkeypatch, meanwhile
+    ):
+        monkeypatch.setattr(run_git, "_LOCK_RETRIES", 1)
+        before = content(instance)
+        moments["as git starts"](f"printf Theirs > corpus/new.md; {meanwhile}")
+        with pytest.raises(GitError):
+            Git(instance).merge()
+        assert content(instance) == before | {"corpus/new.md": b"Theirs"}
+
+    @pytest.mark.parametrize("more", ["", "git add corpus/call.md"], ids=["", "one is staged"])
+    def test_one_saved_since_a_merge_that_conflicts_was_worked_out_is_kept(
+        self, instance, laptop, shim, more
+    ):
+        publish(laptop, "lens.md", "Theirs.\n")
+        publish(laptop, "corpus/new.md", "Theirs, new.\n")
+        (instance / "lens.md").write_text("Ours.\n")
+        repo = Git(instance)
+        repo.commit("ours", ["lens.md"])
+        repo.fetch()
+        before = content(instance)
+        saves = "printf Theirs > corpus/new.md; echo Session. > corpus/call.md"
+        shim("merge", f"{saves}; {more}")
+        with pytest.raises(GitError):
+            repo.merge()
+        saved = {"corpus/new.md": b"Theirs", "corpus/call.md": b"Session.\n"}
+        assert content(instance) == before | saved
+        assert not repo.merging()
 
     @pytest.mark.parametrize("path", ["corpus/call.md", "corpus/new.md"])
     def test_a_file_saved_while_it_waits_for_the_index_is_kept(self, instance, offline, path):
@@ -1514,7 +1610,7 @@ class TestAMergeThatDies:
         before = content(instance)
         with pytest.raises(GitError) as failed:
             repo.merge()
-        assert failed.value.said == "did not finish within 2 seconds"
+        assert failed.value.said == "stopped after 2 seconds"
         assert content(instance) == before
         assert repo.changes() == ()
 
@@ -1564,15 +1660,57 @@ class TestAMergeThatDies:
         assert content(instance) == before | dict.fromkeys(("ours.md", "edited.md"), b"Session.\n")
         assert states(repo) == {"ours.md": PathState.MODIFIED, "edited.md": PathState.UNTRACKED}
 
-    def test_a_file_someone_staged_meanwhile_stays_staged(self, instance, offline, shim):
-        offline.unlink()
+    @pytest.mark.usefixtures("offline")
+    @pytest.mark.parametrize("ends", ["true", STOPS], ids=["git refuses it", "is stopped"])
+    def test_a_file_someone_staged_meanwhile_stays_staged(self, instance, moments, ends):
         repo = Git(instance)
-        shim("merge", "echo Session. > corpus/new.md && git add corpus/new.md")
-        with pytest.raises(GitError) as failed:
+        # The start of what the merge has there, which does not make it the merge's.
+        moments["as git starts"](f"printf Theirs > corpus/new.md; git add corpus/new.md; {ends}")
+        with pytest.raises((GitError, KeyboardInterrupt)):
             repo.merge()
-        assert failed.value.said.endswith("left as they are: corpus/new.md")
         assert states(repo) == {"corpus/new.md": PathState.ADDED}
-        assert (instance / "corpus" / "new.md").read_text() == "Session.\n"
+        assert (instance / "corpus" / "new.md").read_text() == "Theirs"
+
+    @pytest.mark.usefixtures("offline")
+    def test_a_file_that_may_be_the_merges_is_named_when_that_cannot_be_read(
+        self, tmp_path, instance
+    ):
+        executable(tmp_path / "smudge", "mkdir -p media/later; echo a > media/later/b.mp4; exit 1")
+        with pytest.raises(GitError) as failed:
+            Git(instance).merge()
+        assert (
+            "\nleft as they are, as what the merge writes there could not be read: "
+            "media/later/b.mp4\nwhat it wrote could not all be put back: "
+        ) in failed.value.said
+        assert "left as they are: " not in failed.value.said
+        assert (instance / "media" / "later" / "b.mp4").read_text() == "a\n"
+
+    @pytest.mark.usefixtures("offline")
+    def test_a_directory_made_where_a_file_was_to_come_stops_none_being_put_back(
+        self, instance, moments
+    ):
+        before = content(instance)
+        moments["among the files"](
+            "mkdir -p media/later/b.mp4; echo Session. > media/later/b.mp4/notes.md; exit 1"
+        )
+        with pytest.raises(GitError) as failed:
+            Git(instance).merge()
+        assert "put back" not in failed.value.said
+        assert content(instance) == before | {"media/later/b.mp4/notes.md": b"Session.\n"}
+
+    @pytest.mark.usefixtures("offline")
+    @pytest.mark.parametrize("read", ["exit 1", "sleep 60"], ids=["fails", "never ends"])
+    def test_one_file_that_cannot_be_read_stops_no_other_being_put_back(
+        self, instance, shim, moments, monkeypatch, read
+    ):
+        monkeypatch.setattr(run_git, "_FETCH_LIMIT", 1)
+        before = content(instance)
+        moments["among the files"]("printf Thei > corpus/new.md; exit 1")
+        shim("cat-file", read)
+        with pytest.raises(GitError) as failed:
+            Git(instance).merge()
+        assert failed.value.said.endswith(" could not be read: corpus/new.md")
+        assert content(instance) == before | {"corpus/new.md": b"Thei"}
 
     def test_what_cannot_be_put_back_is_named_and_the_rest_is(
         self, tmp_path, instance, offline, owner_ignores
@@ -1677,6 +1815,23 @@ class TestAMergeThatDies:
         assert repo.commit("nothing of it", ["media"]) is None
 
 
+def merged_alone(root: Path) -> int:
+    """Merge in a process that leads a group of its own, and say how it exited."""
+    merge = (
+        "import os, sys; from pathlib import Path; from dex_engine.run.git import Git; "
+        "os.environ['TESTS'] = str(os.getpid()); Git(Path(sys.argv[1])).merge()"
+    )
+    return subprocess.run(  # noqa: S603 — test-built args, no shell
+        [sys.executable, "-c", merge, str(root)], check=False, start_new_session=True
+    ).returncode
+
+
+def stopped_again(smudge: Path, kill: str) -> None:
+    """Have the first file a stopped merge reads as it is put right send another stop."""
+    again = f"[ ! -e .git/once ] || [ -e .git/twice ] || {{ touch .git/twice; {kill}; sleep 1; }}"
+    executable(smudge, f"{again}\n{smudge.read_text()}")
+
+
 class TestAMergeStoppedOrOvertaken:
     @pytest.mark.usefixtures("offline")
     @pytest.mark.parametrize(
@@ -1707,17 +1862,104 @@ class TestAMergeStoppedOrOvertaken:
         assert not repo.merging()
 
     @pytest.mark.usefixtures("offline")
+    @pytest.mark.parametrize("diverged", [False, True], ids=["fast-forward", "diverged"])
+    def test_a_second_stop_before_git_is_stopped_leaves_it_no_time(
+        self, instance, moments, diverged
+    ):
+        repo = Git(instance)
+        if diverged:
+            (instance / "ours.md").write_text("x")
+            repo.commit("ours", ["ours.md"])
+        before = content(instance)
+        moments["among the files"](STOPS)
+        with pytest.raises(KeyboardInterrupt), stops_at(("call", "_stop")):
+            repo.merge()
+        assert_no_git_left()
+        assert content(instance) == before
+        assert said(instance, "status", "--porcelain") == ""
+
+    @pytest.mark.usefixtures("offline")
+    @pytest.mark.parametrize("where", ["_move", "_ended", "_put_right", "_undo", "_restore"])
+    def test_a_stop_at_any_step_leaves_the_tree_as_it_was(
+        self, instance, owner_ignores, moments, where
+    ):
+        owner_ignores("*.gz")
+        (instance / "aside").mkdir()
+        (instance / "aside" / "export.gz").write_text("Ours, ignored.\n")
+        before = content(instance)
+        moments["among the files"]("exit 1")
+        with pytest.raises(KeyboardInterrupt), stops_at(("call", where)):
+            Git(instance).merge()
+        assert content(instance) == before
+        assert said(instance, "status", "--porcelain") == ""
+
+    def test_a_handler_that_goes_on_is_told_the_merge_was_stopped(
+        self, instance, laptop, moments, stop_handler
+    ):
+        asked = stop_handler(signal.SIGTERM)
+        publish(laptop, "from-laptop.md", "x")
+        repo = Git(instance)
+        repo.fetch()
+        before = content(instance)
+        moments["as git starts"]("kill -TERM $TESTS; kill -TERM $TESTS; sleep 60")
+        with pytest.raises(GitError) as stopped:
+            repo.merge()
+        assert stopped.value.said == "stopped by a signal"
+        assert asked == [signal.SIGTERM]
+        assert content(instance) == before
+        assert repo.merge().outcome is MergeOutcome.MERGED
+
+    @pytest.mark.usefixtures("offline")
+    def test_a_signal_nobody_handles_ends_the_process_once_the_tree_is_right(
+        self, instance, moments
+    ):
+        before = content(instance)
+        moments["among the files"]("kill -TERM $TESTS; kill -TERM $TESTS; sleep 60")
+        assert merged_alone(instance) == -signal.SIGTERM
+        assert content(instance) == before
+        assert said(instance, "status", "--porcelain") == ""
+
+    @pytest.mark.usefixtures("offline")
+    def test_a_second_stop_to_the_whole_group_stops_no_git_that_puts_it_right(
+        self, tmp_path, instance, moments
+    ):
+        before = content(instance)
+        moments["among the files"]("printf 'a vid' > media/item/a.mp4; kill -TERM $TESTS; sleep 60")
+        stopped_again(tmp_path / "smudge", "kill -s TERM -- -$TESTS")
+        merged_alone(instance)
+        assert (instance / ".git" / "twice").exists()
+        assert content(instance) == before
+        assert said(instance, "status", "--porcelain") == ""
+
+    def test_no_git_of_a_merge_is_in_this_processs_group(
+        self, tmp_path, instance, laptop, offline, moments
+    ):
+        offline.unlink()
+        ours = tmp_path / "in our group"
+        found = f'[ "$(ps -o pgid= -p $$ | tr -d " ")" != {os.getpgrp()} ]'
+        repo = Git(instance)
+        (instance / "ours.md").write_text("x")
+        repo.commit("ours", ["ours.md"])
+        moments["among the files"]("printf Thei > corpus/new.md; exit 1")
+        moments["as git starts"]("true")
+        git = tmp_path / "bin" / "git"
+        git.write_text(f'#!/bin/sh\n{found} || echo "$@" >> "{ours}"\nexec "$REAL_GIT" "$@"\n')
+        with pytest.raises(GitError):
+            repo.merge()
+        assert repo.merge().outcome is MergeOutcome.MERGED
+        repo.push()
+        Git(laptop).fetch()
+        Git(laptop).merge()
+        conflicted(instance, laptop)
+        assert not ours.exists(), ours.read_text()
+
+    @pytest.mark.usefixtures("offline")
     def test_a_second_stop_waits_until_the_first_has_been_put_right(
         self, tmp_path, instance, moments
     ):
         before = content(instance)
         moments["among the files"](STOPS)
-        smudge = tmp_path / "smudge"
-        again = "touch .git/twice; kill -INT $TESTS; sleep 1"
-        executable(
-            smudge,
-            f"[ ! -e .git/once ] || [ -e .git/twice ] || {{ {again}; }}\n{smudge.read_text()}",
-        )
+        stopped_again(tmp_path / "smudge", "kill -INT $TESTS")
         with pytest.raises(KeyboardInterrupt):
             Git(instance).merge()
         assert (instance / ".git" / "twice").exists()
@@ -1837,6 +2079,7 @@ class TestAMergeStoppedOrOvertaken:
         with pytest.raises(GitError) as failed:
             repo.merge()
         assert "main.lock" in failed.value.said
+        assert failed.value.said.endswith("so the next merge has only HEAD to move")
         assert content(instance) == content(laptop) | ours
         lock.unlink()
         assert repo.merge().outcome is MergeOutcome.MERGED
@@ -2083,6 +2326,28 @@ class TestAddedBy:
         assert Git(tmp_path).added_by("new.md") is None
 
 
+@pytest.fixture
+def stop_handler() -> Iterator[Callable[[signal.Signals], list[int]]]:
+    """Handle a stop signal as a caller may: noting it, and going on. All are put back after."""
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    handlers = {}
+
+    def note(sig: signal.Signals) -> list[int]:
+        asked: list[int] = []
+        handlers[sig] = lambda number, _: asked.append(number)
+        signal.signal(sig, handlers[sig])
+        return asked
+
+    yield note
+    after = {sig: signal.getsignal(sig) for sig in handlers}
+    blocked = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    for sig, handler in before.items():
+        signal.signal(sig, handler)
+    assert after == handlers
+    assert blocked == mask
+
+
 class TestUnattended:
     def test_a_write_waits_for_the_index_lock_and_goes_through(self, alone):
         lock = alone / ".git" / "index.lock"
@@ -2172,39 +2437,48 @@ class TestUnattended:
             Git(alone).commit("slow", ["lens.md"])
         assert ends(int((alone / ".git" / "hook-pid").read_text()))
 
-    def test_a_stop_as_git_starts_stops_that_git(self, alone):
-        def stop(frame: types.FrameType, event: str, called: object) -> None:
-            del frame
-            if event == "c_return" and getattr(called, "__name__", "") == "fork_exec":
-                sys.setprofile(None)
-                os.kill(os.getpid(), signal.SIGINT)
-
-        sys.setprofile(stop)
-        with pytest.raises(KeyboardInterrupt):
+    @pytest.mark.parametrize(
+        "moments",
+        [
+            pytest.param([("c_return", "fork_exec")], id="as it starts"),
+            pytest.param([("c_return", "acquire")], id="as it is waited for"),
+            pytest.param([("c_return", "fork_exec"), ("call", "_stop")], id="as it is stopped"),
+        ],
+    )
+    def test_a_stop_at_any_moment_of_a_git_ends_it_first(self, alone, moments):
+        with pytest.raises(KeyboardInterrupt), stops_at(*moments):
             Git(alone).changes()
-        # It is no longer a child of this process, running or ended.
-        with pytest.raises(ChildProcessError):
-            os.waitpid(-1, os.WNOHANG)
+        assert_no_git_left()
 
-    def test_a_stop_at_any_moment_of_the_waiting_ends_it(self, alone):
-        stopped = threading.Event()
+    def test_a_handler_is_asked_once_and_is_the_callers_again(self, alone, stop_handler):
+        asked = stop_handler(signal.SIGTERM)
+        twice = [("c_return", "fork_exec"), ("call", "_stop")]
+        with pytest.raises(GitError) as stopped, stops_at(*twice, sig=signal.SIGTERM):
+            Git(alone).changes()
+        assert stopped.value.said == "stopped by a signal"
+        assert asked == [signal.SIGTERM]
+        assert_no_git_left()
 
-        def stop(frame: types.FrameType, event: str, called: object) -> None:
-            # As a signal does that comes the moment subprocess has taken the
-            # lock it waits under, and has yet to see to giving it back.
-            taken = event == "c_return" and getattr(called, "__name__", "") == "acquire"
-            if taken and frame.f_code.co_name == "_wait":
-                sys.setprofile(None)
-                raise KeyboardInterrupt
+    def test_a_signal_the_caller_ignores_stops_nothing(self, alone, monkeypatch, stop_handler):
+        del stop_handler
+        monkeypatch.setenv("TESTS", str(os.getpid()))
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        executable(alone / ".git" / "hooks" / "pre-commit", "kill -HUP $TESTS; sleep 0.2")
+        (alone / "lens.md").write_text("Changed.\n")
+        assert Git(alone).commit("kept", ["lens.md"]) is not None
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
 
-        def ask() -> None:
-            sys.setprofile(stop)
-            with pytest.raises(KeyboardInterrupt):
-                Git(alone).changes()
-            stopped.set()
-
-        threading.Thread(target=ask, daemon=True).start()
-        assert stopped.wait(20)
+    def test_off_the_main_thread_a_stop_is_the_main_threads(self, alone, monkeypatch):
+        monkeypatch.setenv("TESTS", str(os.getpid()))
+        executable(alone / ".git" / "hooks" / "pre-commit", "kill -INT $TESTS; sleep 0.5")
+        (alone / "lens.md").write_text("Changed.\n")
+        made: list[str | None] = []
+        working = threading.Thread(target=lambda: made.append(Git(alone).commit("on", ["lens.md"])))
+        working.start()
+        with pytest.raises(KeyboardInterrupt):
+            working.join()
+        working.join()
+        assert made == [said(alone, "rev-parse", "HEAD").strip()]
 
     def test_what_a_hook_leaves_running_is_not_waited_for(self, alone, monkeypatch):
         monkeypatch.setattr(run_git, "_LONG_LIMIT", 10)
