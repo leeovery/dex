@@ -8,6 +8,7 @@ the other machine that moves it.
 import datetime
 import http.server
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -141,6 +142,10 @@ def ends(pid: int) -> bool:
     return False
 
 
+# What mutmut calls a method while it audits it.
+_AUDITED = re.compile(r"x(?:ǁ.+ǁ|_)(.+)__mutmut_.+")
+
+
 @contextmanager
 def stops_at(*moments: tuple[str, str], sig: signal.Signals = signal.SIGINT) -> Iterator[None]:
     """Send this process ``sig`` at the first of each profiler event and name in ``moments``."""
@@ -148,6 +153,7 @@ def stops_at(*moments: tuple[str, str], sig: signal.Signals = signal.SIGINT) -> 
 
     def watch(frame: types.FrameType, event: str, called: object) -> None:
         name = getattr(called, "__name__", "") if event == "c_return" else frame.f_code.co_name
+        name = _AUDITED.sub(r"\1", name)
         if (event, name) in left:
             left.discard((event, name))
             signal.raise_signal(sig)
