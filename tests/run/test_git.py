@@ -1471,7 +1471,7 @@ class TestAMergeThatDies:
         assert repo.unmerged() == ("corpus/call.md",)
         assert not repo.merging()
 
-    @pytest.mark.parametrize("ends", ["exit 1", "kill -INT $TESTS; sleep 60"])
+    @pytest.mark.parametrize("ends", ["exit 1", "kill -INT $TESTS; sleep 5"])
     def test_what_a_session_saves_meanwhile_is_kept(
         self, tmp_path, instance, offline, monkeypatch, ends
     ):
