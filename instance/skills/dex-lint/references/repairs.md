@@ -61,12 +61,15 @@ other repairs need):
 - **A media file that will not read** — run `git lfs pull` for content this
   clone never fetched, and check the file's permissions. One git-lfs cannot
   find anywhere is lost: say so in the report, naming the item.
-- **git-lfs missing, or never set up in this clone** — a binary then stages
-  as itself and not as an LFS pointer, and must never enter git history that
-  way, so staged files wait on the release until this is mended. Run
-  `git lfs install --local`. If git answers that `lfs` is no command,
-  git-lfs is not on this machine: an unattended run installs nothing, so
-  report it to the owner by name.
+- **git-lfs not set up in this clone** — without it a binary stages as
+  itself and not as an LFS pointer, and must never enter git history that
+  way. A run sets it up itself, so this is listed only when that failed: run
+  `git lfs install --local` at the root and mend what it complains of, such
+  as a hook of the owner's standing where its own would go. A machine with
+  no git-lfs at all is the owner's to fix, because a session installs
+  nothing on it unasked: the files that need it stay uncommitted, the
+  report names them, and nothing else waits. Pass that on, and never commit
+  one of them yourself.
 - **Ledger items with no corpus file** — one row per item and cause;
   the row's parenthesis says which of three, and they want different
   things. **Excluded on record** — ruled out on purpose: write the id as

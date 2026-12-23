@@ -37,6 +37,10 @@ the engine stays unaware of which ones exist.
     every step in order, each able to end it with a job; its one broad
     except), `jobs.py` (the kinds of job, and what each is read off),
     `listing.py` (everything the instance owes: a job, or a named wait),
+    `writeup.py` (which steps of an item's write-up are still to do),
+    `handover.py` (what became of the jobs a session was handed: closed,
+    left as looked at, tried again or set aside), `unfinished.py` (files
+    a job nobody could finish, by its kind alone),
     `branch.py` (whether the checkout is one a run may work in),
     `state.py` (the state files that will not read, and why), `tree.py`
     (what is uncommitted, and what changed between two looks), `health.py`
@@ -99,7 +103,10 @@ the engine stays unaware of which ones exist.
     done. While any is pending, `dex-inbox`, `dex-normalize`, `dex-enrich`
     and `dex-exclude` refuse through the package's one gate,
     `refuse_while_pending`, called from each CLI's `main`, save a
-    `dex-enrich` verb every pending directive permits. A directive never
+    `dex-enrich` verb every pending directive permits, and `place` and
+    `item digest` while a merge is in progress, because the pull comes
+    before the directives and they alone settle a conflict in the files
+    they write. A directive never
     asks a session to delete a tracked file: an unattended session's
     permissions refuse it, and a directive that cannot complete is
     retried every run while content waits. The procedure

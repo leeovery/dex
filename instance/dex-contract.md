@@ -68,7 +68,8 @@ lens, such as a share into the wrong instance or chatter with nothing in
 it; it goes through `bin/dex exclude` with its reason, and the closing report
 names it. Content the engine could not reach (a paywall, a blocked fetch,
 a dead link) is a fetch problem for the parking lanes and never a drop,
-and a parked item meets no verdict until its sources land.
+and an item meets no verdict while a source of it is still being tried, nor
+ever when nothing of it could be read.
 
 Overlap between instances is expected: the same link shared into two
 instances becomes two items, each read through its own lens, and nothing

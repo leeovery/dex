@@ -27,16 +27,17 @@ answers (filed, seen again, nothing filed, refused), carry on with the run:
 filing is a side errand, never a stop, and its outcome is one line in your
 report.
 
-## Two questions before the closing report
+## Two questions before `bin/dex run --done`
 
 The engine cannot see these from inside: you are the only one who held both
-sides. Answer them from the work you already did.
+sides. Answer them from the work you already did, while what you file can
+still go in with it.
 
 - Was every enrichment file there when you read an item to write it up? One
   that was promised and missing is an engine defect: file it.
-- Does every capture this run took in appear in your closing report, whether
-  written up, parked with a stated reason, or dropped at the lens verdict with
-  its exclusion on record? One that vanished is an engine defect: file it.
+- Can you account for every capture this run took in: written up, still
+  listed, parked with a stated reason, or dropped at the lens verdict with its
+  exclusion on record? One that vanished is an engine defect: file it.
 
 Anything mechanical, such as ledger lines, field shapes and the counts the
 engine computes, is the health check's job: never audit state files by eye.

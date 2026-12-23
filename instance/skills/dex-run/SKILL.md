@@ -24,13 +24,17 @@ reach the part of the report that names it.
    stands. The others are read when their turn comes.
 3. **Work the list** in the order given. Each section says how its jobs are
    done, or names the reference that does: read it when you get there, and do
-   every job. What waits on the engine is not yours to act on.
-4. **Run `bin/dex run --done`**, the same way. It commits and pushes your
-   work, checks each job and prints what is left, saying what a job listed
-   again still needs. If it says another run is working here, your work is
-   not committed yet: wait a few minutes and run it again. While it lists
-   jobs, go back to step 2. When they are all ones you have already taken as
-   far as they go, stop: a later run takes them up again.
+   every job. What waits on the engine is not yours to act on. If you wrote
+   anything up, answer the two questions in `references/engine-defects.md`
+   before you go on, and file any defect you noticed.
+4. **Run `bin/dex run --done`**, the same way. It commits everything in the
+   tree, so if another session is writing a file there, let it finish first.
+   It pushes your work, checks each job and prints what is left, saying what
+   a job listed again still needs. If it says another run is working here,
+   your work is not committed yet: wait a few minutes and run it again.
+   While it lists jobs, go back to step 2, unless it says to end the run, or
+   you have already taken every one of them as far as it goes: a later run
+   takes those up again.
 5. **Report** to the owner, as below.
 
 When the first report says nothing is left to do, one line to the owner ends
@@ -44,14 +48,14 @@ them and run it again.
 
 ## The closing report
 
-One report to the owner, drawn from everything this run printed and did. If
-it wrote anything up, first answer the two questions in
-`references/engine-defects.md`. Its content is fixed and its form is yours:
-prose where there is substance, bullets where there is little. Cover:
+One report to the owner, drawn from everything this run printed and did. Its
+content is fixed and its form is yours: prose where there is substance,
+bullets where there is little. Cover:
 
 - directives performed, still pending, or failed, with what the check said;
 - each item written up, and each the lens verdict dropped, with its reason;
-- what was parked, left or set aside, and why;
+- what was parked, left or set aside, and why, and any item not written up
+  because nothing of it could be read;
 - what was recovered, committed as found, or repaired;
 - what the health check found, when one ran;
 - any engine defect filed, and any config change proposed;
