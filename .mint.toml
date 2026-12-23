@@ -12,6 +12,6 @@ preflight = [
     "uv run --no-sync ruff check",
     "uv run --no-sync ty check",
     "uv run --no-sync ruff format --check .",
-    "uv run --no-sync pytest -m 'not live'",
+    "uv run --no-sync pytest -m 'not live' -n 6",
 ]
 pre_tag = ["sh -c 'uv version \"$MINT_NEW_VERSION\"'", "uv build"]

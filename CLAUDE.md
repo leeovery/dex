@@ -312,12 +312,18 @@ the engine stays unaware of which ones exist.
 machine as you work, and in front of the release tag:
 
 ```
-uv run pytest -m "not live"     # the default suite (`uv run pytest` is the same:
-                                #  -m 'not live' is in pyproject's addopts)
+uv run pytest -m "not live" -n 6  # the default suite, six tests at a time
 uv run ruff check
 uv run ty check
 uv run ruff format --check .
 ```
+
+**The suite runs six tests at a time.** The run command's tests drive real
+git, about a second each, and one after another the suite takes most of half
+an hour. `-n 6` is on the command and not in pyproject's addopts, because
+mutmut runs pytest in its own process, where workers would hide the mutant.
+A test therefore never shares a port, a launchd label or a path outside its
+`tmp_path` with another.
 
 **Formatting gates because the tree is format-clean.** `ruff format` reaches
 only shipped code: pyproject's `extend-exclude` keeps it away from markdown
