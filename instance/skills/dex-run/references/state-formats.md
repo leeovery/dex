@@ -412,9 +412,10 @@ a malformed record impossible:
   `enrichment/<item>/<kind>-<hash6>.md`, for the line's `kind`, and a done
   heal moves the file it is given there before recording it (a
   `media-<n>.md` description stays among the descriptions).
-- `state/passes.jsonl` — per-item stage records `{stage, item, date,
+- `state/passes.jsonl` — per-item stage records `{stage, item, date, at,
   rules?}` ("ran and promoted nothing" is distinguishable from "never
-  ran"; `rules` versions the harvest rules). Written by
+  ran"; `at` is the UTC instant it was written, absent from older records;
+  `rules` versions the harvest rules). Written by
   `bin/dex enrich pass`; the digest pass is recorded by `enrich item
   digest` itself, in the same call as the file (`enrich pass --stage
   digest` remains the manual re-record). `bin/dex exclude` drops a dropped

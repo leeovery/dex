@@ -242,9 +242,9 @@ other repairs need):
   backlogs: `bin/dex enrich transcribe --limit N`, with `--model small` for
   a long queue and the default for dense technical audio), and the ones that
   resolve to you are already listed under **read these yourself**.
-- **Enrichment newer than digest** — an interrupted session, or a rerun
-  that took a page away since the digest: finish digest → place → wiki
-  for each listed item.
+- **Enrichment newer than digest** — an interrupted session, a source that
+  landed after the digest was written, or a rerun that took a page away
+  since: finish digest → place → wiki for each listed item.
 
 A repair can also surface a defect in the ENGINE itself: the lint
 report states something false, a verb writes the wrong thing, a
