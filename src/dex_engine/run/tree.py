@@ -55,7 +55,11 @@ def hidden(git: Git, found: Collection[str]) -> frozenset[str]:
 
 
 def marks(root: Path, paths: Iterable[str]) -> dict[str, str]:
-    """Each path's content as one short string, the same while the content is."""
+    """Each path's content as one short string, the same while the content is.
+
+    A folder, or a file closed to this user, has none to read and says only
+    that.
+    """
     return {path: _mark(root / path) for path in paths}
 
 
@@ -73,4 +77,6 @@ def _mark(path: Path) -> str:
             executable = os.fstat(file.fileno()).st_mode & 0o100
     except (FileNotFoundError, NotADirectoryError):
         return "gone"
+    except (IsADirectoryError, PermissionError) as e:
+        return type(e).__name__
     return f"{content}{' executable' if executable else ''}"

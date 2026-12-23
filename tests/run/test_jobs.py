@@ -5,7 +5,7 @@ import datetime
 import pytest
 
 from dex_engine.lint import LintFailure, LintFault, LintOutcome
-from dex_engine.pipeline.types import Need, Status
+from dex_engine.pipeline.types import Instance, Need, Status
 from dex_engine.render import surfaces
 from dex_engine.run import jobs, memory
 from dex_engine.run.git import Change, PathState
@@ -203,25 +203,43 @@ class TestHealthCheck:
 
 
 class TestUnreadableState:
-    def test_it_shows_the_first_lines_at_fault_and_counts_the_rest(self):
-        faults = tuple(f"line {n}: torn" for n in range(1, 8))
-        job = jobs.unreadable_state(Unreadable(path="state/passes.jsonl", faults=faults))
-        assert job.rows[0].get("details") == [*faults[:5], "and 2 more lines"]
+    @staticmethod
+    def job(instance: Instance, count: int) -> jobs.Job:
+        faults = tuple(f"line {n}: torn" for n in range(1, count + 1))
+        return jobs.unreadable_state(instance, Unreadable(path="state/passes.jsonl", faults=faults))
 
-    def test_it_is_another_job_once_a_line_past_those_is_mended(self):
-        def job(count: int) -> jobs.Job:
-            faults = tuple(f"line {n}: torn" for n in range(count))
-            return jobs.unreadable_state(Unreadable(path="state/passes.jsonl", faults=faults))
+    def test_it_shows_the_first_lines_at_fault_and_counts_the_rest(self, instance):
+        assert self.job(instance, 7).rows[0].get("details") == [
+            *(f"line {n}: torn" for n in range(1, 6)),
+            "and 2 more lines",
+        ]
 
-        assert job(9).fingerprint == job(9).fingerprint != job(8).fingerprint
+    def test_it_is_another_job_once_a_line_past_those_is_mended(self, instance):
+        before = self.job(instance, 9).fingerprint
+        assert self.job(instance, 9).fingerprint == before != self.job(instance, 8).fingerprint
 
 
-def test_a_path_of_a_conflict_is_another_job_once_it_is_settled():
-    both = jobs.conflict(dict.fromkeys(["a.md", "b.md"]))
-    half = jobs.conflict({"b.md": "still unmerged"}, settled=["a.md"])
-    assert [one.subject for one in half.findings] == ["a.md", "b.md"]
-    assert half.findings[0] != both.findings[0]
-    assert half.findings[1] == both.findings[1]
+def test_a_path_of_a_conflict_is_another_job_once_it_is_settled_or_worked_on(instance):
+    for name in ("a.md", "b.md", "c.md"):
+        (instance.root / name).write_text("in conflict\n")
+    before = jobs.conflict(instance, dict.fromkeys(["a.md", "b.md", "c.md"]))
+    (instance.root / "b.md").write_text("in conflict still\n")
+    after = jobs.conflict(
+        instance, dict.fromkeys(["b.md", "c.md"], "still unmerged"), settled=["a.md"]
+    )
+    assert [one.subject for one in after.findings] == ["a.md", "b.md", "c.md"]
+    changed = [was != now for was, now in zip(before.findings, after.findings, strict=True)]
+    assert changed == [True, True, False]
+
+
+def test_a_file_of_an_items_that_cannot_be_opened_is_listed_all_the_same(instance):
+    """As a folder is, where a file in it has a name the item's frontmatter cannot hold."""
+    photo = instance.root / "media/ab12cd/photo.pdf"
+    photo.parent.mkdir(parents=True)
+    photo.write_bytes(b"%PDF")
+    photo.chmod(0)
+    for path in ("media/ab12cd/photo.pdf", "media/ab12cd"):
+        assert jobs.unreadable_item(instance, {"path": path, "why": "closed"}).subject == path
 
 
 def test_media_described_since_is_another_job():

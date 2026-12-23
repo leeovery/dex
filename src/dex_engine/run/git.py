@@ -326,8 +326,17 @@ class Git:
 
         Without that the origin is given a pointer to nothing, and no one is told.
         """
-        hook = self._root / self._must(["rev-parse", "--git-path", "hooks/pre-push"]).strip()
+        hook = self.pre_push_hook()
         return os.access(hook, os.X_OK) and _SENDS_LFS.search(_text(hook)) is not None
+
+    def pre_push_hook(self) -> Path:
+        """Where the hook git runs before a push is, or would be."""
+        hook = self._must(["rev-parse", "--git-path", "hooks/pre-push"]).strip()
+        return (self._root / hook).resolve()
+
+    def lfs_settings(self) -> str:
+        """What git's config says of the filter git-lfs is, a setting to a line."""
+        return self._query(["config", "--get-regexp", r"^filter\.lfs\."]) or ""
 
     def set_up_lfs(self) -> str:
         """Have git-lfs set itself up in this clone alone, and return what it said.

@@ -17,7 +17,7 @@ import datetime
 import functools
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from importlib.resources.abc import Traversable
 from pathlib import Path
@@ -26,7 +26,7 @@ from dex_engine import directives, migrations
 from dex_engine.directives import Directive
 from dex_engine.gitread import git_output
 from dex_engine.inbox import GithubSeams, InboxFailure, InboxResult, reconcile
-from dex_engine.instance_map import write_map
+from dex_engine.instance_map import compile_map, write_map
 from dex_engine.lint import LintOutcome, run_lint
 from dex_engine.migrations import AppliedMigration
 from dex_engine.origin import github_repo, origin_url
@@ -297,7 +297,8 @@ def _ready_git_lfs(p: _Pass) -> tuple[Job, ...]:
         _begin(p, "Setting git-lfs up")
         said = git.set_up_lfs()
         if git.lfs() is not Lfs.SET_UP:
-            return _still_owed(p, [jobs.unfit_for_lfs(said)])
+            unfit = jobs.unfit_for_lfs(said, settings=git.lfs_settings(), hook=git.pre_push_hook())
+            return _still_owed(p, [unfit])
         _pull_from_git_lfs(p)
     return _still_owed(p, (), lambda one: one.subject == jobs.GIT_LFS)
 
@@ -330,13 +331,15 @@ def _settle_the_conflict(p: _Pass) -> tuple[Job, ...]:
         return ()
     _begin(p, "Finishing the merge")
     named = _handed_in_conflict(p) | {one.path for one in p.remembered.in_conflict}
-    if _COMPILED.intersection(git.unmerged()) and _recompiled(p.instance):
-        named |= _COMPILED
-    wrong = git.unsettled(named)
+    compiled = _compiled_among(p.instance, git.in_conflict())
+    wrong = {path: why for path, why in git.unsettled(named).items() if path not in compiled}
     if wrong:
-        still = jobs.conflict(wrong, settled=sorted(named - wrong.keys()))
+        settled = sorted(named - wrong.keys() - compiled)
+        still = jobs.conflict(p.instance, wrong, settled=settled)
         return _still_owed(p, [still], _any(JobKind.CONFLICT))
-    settled = sorted(named)
+    if compiled:
+        write_map(p.instance)
+    settled = sorted(named | compiled)
     git.finish_merge(_message("merge: the pull's conflict settled", settled), settled)
     p.committed += 1
     return ()
@@ -360,7 +363,7 @@ def _stop_at_conflict_markers(p: _Pass) -> tuple[Job, ...]:
         _remember(p, in_conflict=())
         return ()
     wrong = dict.fromkeys(sorted(marked), "still holds conflict markers")
-    return _still_owed(p, [jobs.conflict(wrong, merging=False)], _any(JobKind.CONFLICT))
+    return _still_owed(p, [jobs.conflict(p.instance, wrong, merging=False)], _any(JobKind.CONFLICT))
 
 
 _SESSIONS_WORK = "nothing of the session's work is committed until it reads"
@@ -374,7 +377,9 @@ def _take_the_sessions_work(p: _Pass) -> tuple[Job, ...]:
     found = tree.uncommitted(p.seams.git)
     unread = (*state.unreadable(p.instance), *state.unreadable_among(p.instance, found))
     if unread:
-        repairs = [jobs.unreadable_state(one, holds_up=_SESSIONS_WORK) for one in unread]
+        repairs = [
+            jobs.unreadable_state(p.instance, one, holds_up=_SESSIONS_WORK) for one in unread
+        ]
         return _still_owed(p, repairs)
     subject, named = handover.work_done(p.worked_on or (), _directives_by_number(p))
     # Every path by name, those git's status hides included: without them a
@@ -505,7 +510,7 @@ def _stop_at_leftovers(p: _Pass) -> tuple[Job, ...]:
         # last pass would else be a leftover of nobody's.
         torn = [one for one in state.unreadable(p.instance) if one.path == _ISSUES_FILED]
         if torn:
-            return _still_owed(p, [jobs.unreadable_state(one) for one in torn])
+            return _still_owed(p, [jobs.unreadable_state(p.instance, one) for one in torn])
         p.held.add(_ISSUES_FILED)
         _commit(p, "run: record the issues filed")
         del found[_ISSUES_FILED]
@@ -556,20 +561,28 @@ def _merge(p: _Pass) -> tuple[Job, ...]:
     p.set_aside += merge.set_aside
     if merge.outcome is not MergeOutcome.CONFLICTED:
         return ()
-    if _COMPILED.issuperset(merge.conflicts) and _recompiled(p.instance):
-        p.seams.git.finish_merge("merge: the map and index compiled afresh", sorted(_COMPILED))
-        return ()
-    found = jobs.conflict(dict.fromkeys(merge.conflicts))
-    return _still_owed(p, [found], _any(JobKind.CONFLICT))
+    compiled = _compiled_among(p.instance, merge.conflicts)
+    left = [path for path in merge.conflicts if path not in compiled]
+    if left:
+        found = jobs.conflict(p.instance, dict.fromkeys(left))
+        return _still_owed(p, [found], _any(JobKind.CONFLICT))
+    write_map(p.instance)
+    p.seams.git.finish_merge("merge: the map and index compiled afresh", sorted(compiled))
+    return ()
 
 
-def _recompiled(instance: Instance) -> bool:
-    """Compile the map and index over the merge's, or say their sources won't read."""
+def _compiled_among(instance: Instance, conflicts: Collection[str]) -> frozenset[str]:
+    """The compiled files, where one is in conflict and what they are compiled from reads.
+
+    No session is handed one: compiled afresh once the rest is settled, they are too.
+    """
+    if _COMPILED.isdisjoint(conflicts):
+        return frozenset()
     try:
-        write_map(instance)
+        compile_map(instance)
     except ValueError:
-        return False
-    return True
+        return frozenset()
+    return _COMPILED
 
 
 def _push(p: _Pass) -> tuple[Job, ...]:
@@ -621,7 +634,7 @@ def _stop_at_unreadable_state(p: _Pass) -> tuple[Job, ...]:
 
 
 def _unreadable_state(p: _Pass) -> tuple[Job, ...]:
-    return tuple(jobs.unreadable_state(one) for one in state.unreadable(p.instance))
+    return tuple(jobs.unreadable_state(p.instance, one) for one in state.unreadable(p.instance))
 
 
 def _pending(p: _Pass) -> list[Directive]:

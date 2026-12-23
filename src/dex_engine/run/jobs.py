@@ -11,6 +11,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum, unique
+from pathlib import Path
 from typing import NotRequired, TypedDict
 
 from dex_engine.directives import Directive
@@ -148,6 +149,15 @@ def _fingerprint(*parts: str) -> str:
     return hashlib.sha1("\0".join(parts).encode("utf-8")).hexdigest()[:12]  # noqa: S324 — a change key, not a security context
 
 
+def _of_file(instance: Instance, path: str, *said: str) -> str:
+    """The fingerprint of what is ``said`` of the file at ``path``.
+
+    Its content is part of it: a file worked on and still at fault can be so
+    in the same words, and is under way all the same.
+    """
+    return _fingerprint(*said, *marks(instance.root, [path]).values())
+
+
 def utc_minute(instant: datetime) -> str:
     """``instant`` as a report words it, to the minute."""
     return f"{instant.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
@@ -251,7 +261,11 @@ _SETTLED = "holds no conflict markers: see that both sides are in it"
 
 
 def conflict(
-    paths: Mapping[str, str | None], *, settled: Collection[str] = (), merging: bool = True
+    instance: Instance,
+    paths: Mapping[str, str | None],
+    *,
+    settled: Collection[str] = (),
+    merging: bool = True,
 ) -> Job:
     """A pull's conflict: each path both sides changed, and what is still wrong with it.
 
@@ -270,7 +284,7 @@ def conflict(
             memory.Job(
                 kind=JobKind.CONFLICT.value,
                 subject=path,
-                fingerprint=_fingerprint(path, *([_SETTLED] if path in settled else [])),
+                fingerprint=_of_file(instance, path, *([_SETTLED] if path in settled else [])),
             )
             for path in said
         ),
@@ -291,13 +305,16 @@ def conflict(
 GIT_LFS = "git-lfs"
 
 
-def unfit_for_lfs(said: str) -> Job:
-    """A clone git-lfs could not be set up in, with the first of what it ``said``."""
+def unfit_for_lfs(said: str, *, settings: str, hook: Path) -> Job:
+    """A clone git-lfs could not be set up in, with the first of what it ``said``.
+
+    ``settings`` and the ``hook`` before a push are what set it up.
+    """
     return Job(
         kind=JobKind.REPAIR,
         subject=GIT_LFS,
         # Not by what it said: git-lfs words one failure differently from run to run.
-        fingerprint=_fingerprint(GIT_LFS),
+        fingerprint=_fingerprint(GIT_LFS, settings, *marks(hook.parent, [hook.name]).values()),
         rows=(
             {
                 "name": GIT_LFS,
@@ -326,14 +343,16 @@ _FAULTS_SHOWN = 5
 _NOTHING_AFTER = "nothing after this has run, because it would build on it"
 
 
-def unreadable_state(found: Unreadable, *, holds_up: str = _NOTHING_AFTER) -> Job:
+def unreadable_state(
+    instance: Instance, found: Unreadable, *, holds_up: str = _NOTHING_AFTER
+) -> Job:
     """A file a run is built on that will not read, with the lines at fault."""
     shown = [one_line(fault) for fault in found.faults[:_FAULTS_SHOWN]]
     more = len(found.faults) - len(shown)
     return Job(
         kind=JobKind.REPAIR,
         subject=found.path,
-        fingerprint=_fingerprint(*found.faults),
+        fingerprint=_of_file(instance, found.path, *found.faults),
         rows=(
             {
                 "name": found.path,
@@ -368,7 +387,7 @@ def refused_capture(instance: Instance, path: str, why: str) -> Job:
     return Job(
         kind=JobKind.CAPTURE,
         subject=path,
-        fingerprint=_fingerprint(why, *marks(instance.root, [path]).values()),
+        fingerprint=_of_file(instance, path, why),
         rows=({"name": path, "details": [one_line(why)]},),
         missing=(Missing.CAPTURE,),
     )
@@ -382,12 +401,12 @@ def lost_file(instance: Instance, path: str, why: str, note: str) -> Job:
     return dataclasses.replace(refused, rows=({"name": path, "details": details},))
 
 
-def unreadable_item(file: BrokenFile) -> Job:
+def unreadable_item(instance: Instance, file: BrokenFile) -> Job:
     """A file of one item's that every run passes over until it is mended."""
     return Job(
         kind=JobKind.REPAIR,
         subject=file["path"],
-        fingerprint=_fingerprint(file["why"]),
+        fingerprint=_of_file(instance, file["path"], file["why"]),
         rows=({"name": file["path"], "details": [file["why"]]},),
         missing=(Missing.READABLE,),
     )
