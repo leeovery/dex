@@ -42,6 +42,7 @@ from tests.run.conftest import (
     NOW,
     PAGE,
     QUIET,
+    TEMPLATE,
     TODAY,
     VERSION,
     WALLED,
@@ -182,6 +183,19 @@ class TestCaptures:
         assert f"- closed 1 write-up: `{item}`\n" in result.report
         assert dex.run().report == QUIET
 
+    def test_one_that_lands_on_a_later_run_goes_in_with_its_item(self, dex):
+        dex.driver = FakeDriver(fetch_fn=lambda _unit: Refused(evidence="busy"))
+        dex.capture("https://example.test/pricing\n")
+        dex.next_day(-1)
+        dex.run()
+        [item] = [path for path in dex.files_in() if path.startswith("corpus/")]
+        dex.driver = FakeDriver()
+        dex.next_day()
+        assert kinds(dex.run()) == [JobKind.WRITE_UP]
+        assert dex.subjects(1) == ["run: retry 1 source"]
+        assert dex.files_in()[item] == "M"
+        assert dex.dirty == ""
+
     def test_an_item_still_owed_a_source_is_no_write_up(self, dex):
         def fetch(unit):
             if "walled" in unit.url:
@@ -245,6 +259,7 @@ class TestStagedFiles:
         assert staged.subjects(2) == ["run: take in 1 capture", "inbox: 1 staged file brought in"]
         assert staged.files_in("HEAD~1") == {REL: "A", "inbox/20261222-050000.md": "M"}
         assert "- brought in 1 staged file" in result.report
+        assert "- pushed 2 commits" in result.report
 
     def test_they_are_pushed_though_github_then_dropped_out(self, staged):
         api = staged.github.api
@@ -712,6 +727,11 @@ class TestSync:
         assert dex.head == head
         assert "Pulling" not in dex.said
 
+    def test_a_lens_nobody_has_filled_in_is_said(self, dex):
+        shutil.copy(TEMPLATE / "lens.md", dex.root)
+        dex.commit("the seed")
+        assert "- **Lens note** — `lens.md` still holds the seed's placeholder" in dex.run().report
+
     def test_instructions_it_replaced_are_named_to_read_again(self, dex):
         dex.write(".claude/dex-contract.md", "An older contract.\n")
         dex.commit("an older engine's contract")
@@ -917,6 +937,10 @@ class TestDirectives:
         assert "- **directive 2**\n  ↳ rewrite the README" in result.report
         assert (dex.root / "inbox/20261222-050000.md").exists()
 
+    def test_two_pending_are_given_out_one_at_a_time(self, dex):
+        dex.shipped = [make_directive(1), make_directive(2)]
+        assert [job.subject for job in dex.run().jobs] == ["1"]
+
     def test_one_another_machine_performed_is_not_performed_again(self, dex, phone):
         dex.shipped = [make_directive(1)]
         record = {"number": 1, "engine": VERSION, "date": TODAY.isoformat()}
@@ -971,6 +995,26 @@ class TestAnotherSession:
         assert not dex.files_in().keys() & set(gone)
         assert "inbox/20261222-050000.md" in dex.files_in()
 
+    def test_a_page_the_fetch_took_away_itself_goes_in_the_commit(self, dex):
+        item = "2026-12-01-a-call-ab12cd"
+        dex.write(
+            f"corpus/2026/{item}.md",
+            f"---\nid: {item}\nsource: inbox\nchannel: inbox\nshared_by: Sarah Collins\n"
+            "date: 2026-12-01\nkinds: [text]\nstatus: enriched\nenrichment: [web-1.md]\n---\nA.\n",
+        )
+        page = f"enrichment/{item}/web-1.md"
+        dex.write(page, "A page.\n")
+        dex.commit("an item")
+
+        def fetch(_unit):
+            (dex.root / page).unlink()
+            return Content(meta={"title": "Pricing"}, body="What a renewal costs. " * 30)
+
+        dex.driver = FakeDriver(fetch_fn=fetch)
+        dex.capture("https://example.test/pricing\n")
+        dex.run()
+        assert dex.files_in()[page] == "D"
+
     def test_a_page_it_is_editing_is_not_swept_in_by_the_check(self, dex):
         page = "---\ntopic: renewals\nitems: 9\n---\n\n# Renewals\n"
         topics = {"renewals": {"items": []}, "invoices": {"items": []}}
@@ -1014,6 +1058,7 @@ class TestCrash:
         title, body = created[created.index("--title") + 1], created[created.index("--body") + 1]
         assert title.startswith("[auto] KeyError in ")
         assert "- command: run\n" in body
+        assert f"- engine: {VERSION}\n" in body
         assert "a defect" not in body
         assert "- filed engine issue #7" in result.report
         assert dex.subjects(1) == ["run: take in 1 capture"]

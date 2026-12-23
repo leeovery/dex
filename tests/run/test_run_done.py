@@ -570,9 +570,26 @@ class TestTheHealthCheck:
         result = failing.run()
         assert result.jobs == ()
         assert failing.kept.check_handed is None
+        failing.next_day(7)
+        result = failing.run()
+        assert result.jobs == ()
+        assert "nothing else failing" in result.report
+
+    def test_one_logged_and_then_failing_anew_is_no_second_try(self, dex):
+        dex.run(asked_to_check=True)
+        dex.write("state/taxonomy.json", '{"topics": {}, "entities": {}}\n')
+        dex.write(self.FIRST, self.page("invoices", "See `2026-12-20-gone-ab12cd`."))
+        dex.write("wiki/log.md", f"# Ops log\n\n## [{TODAY}] lint | nothing to repair\n")
+        result = dex.done()
+        assert kinds(result) == [JobKind.CHECK]
+        assert dex.kept.tries == ()
+        assert "tried" not in result.report
 
     def test_one_never_logged_is_given_out_three_times_and_then_left_for_a_week(self, dex):
         """It is listed for being asked for, so nothing but a line in the log answers it."""
+        before = TODAY - datetime.timedelta(days=8)
+        dex.write("wiki/log.md", f"# Ops log\n\n## [{before}] lint | nothing to repair\n")
+        dex.commit("a log that makes a check due")
         assert kinds(dex.run(asked_to_check=True)) == [JobKind.CHECK]
         for _ in range(2):
             result = dex.done()
@@ -1582,6 +1599,22 @@ class TestTheMemory:
         result = dex.run()
         assert (kinds(result), result.exit_code) == ([JobKind.WRITE_UP], 1)
         assert "- this list could not be remembered: no space left on device" in result.report
+
+    def test_a_pass_that_stops_early_with_no_room_for_its_tries_says_so(
+        self, dex, phone, monkeypatch
+    ):
+        TestAConflict.conflicting(dex, phone, PAGE)
+        write = memory.write
+
+        def full(cache, kept):
+            if kept.tries:
+                raise OSError("no space left on device")
+            write(cache, kept)
+
+        monkeypatch.setattr(memory, "write", full)
+        result = dex.done()
+        assert (kinds(result), result.exit_code) == ([JobKind.CONFLICT], 1)
+        assert "- no space left on device" in result.report
 
     def test_one_lost_between_lists_and_done_lists_what_is_owed_again(self, written):
         dex, item = written
