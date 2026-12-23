@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import ssl
+import time
 import urllib.parse
 import zipfile
 from collections.abc import Callable
@@ -5493,18 +5494,28 @@ class TestStatusReport:
         assert '"at"' not in digested
         assert run_mod.digest_orphans(instance) == []
 
-    def test_a_rerun_that_found_its_page_as_it_stood_is_no_news_to_the_digest(self, instance):
-        """Its line carries the day the page landed, and the instant it was looked at again."""
+    @pytest.mark.parametrize(("days", "orphans"), [(0, [ITEM]), (1, [ITEM]), (2, []), (12, [])])
+    def test_a_rerun_that_found_its_page_as_it_stood_is_no_news_to_the_digest(
+        self, instance, days, orphans
+    ):
+        """Its line carries the day the page landed, and the instant it was looked at again.
+
+        While that day may still have been the writer's own, the line reads
+        as a landing, which costs the item one digest more.
+        """
         write_item(instance)
         run_mod.run(make_ctx(instance, FakeDriver()))
         digest_item(make_ctx(instance, FakeDriver()))
         done = entry_for(make_ctx(instance, FakeDriver()))
         queued = dataclasses.replace(done, status=Status.QUEUED, path=None, title=None, rerun=True)
-        ctx = on_day(instance, FakeDriver(), LATER)
-        ledger.append(instance.ledger_path, dataclasses.replace(queued, at=ctx.now()))
+        at = NOW + datetime.timedelta(days=days, seconds=1)
+        ctx = make_ctx(instance, FakeDriver(), today=at.date, now=lambda: at)
+        ledger.append(instance.ledger_path, dataclasses.replace(queued, at=at))
         run_mod.run(ctx)
         again = entry_for(ctx)
-        assert (again.status, again.date) == (Status.DONE, TODAY)
+        assert (again.status, again.date, again.at) == (Status.DONE, TODAY, at)
+        assert run_mod.digest_orphans(instance) == orphans
+        digest_item(ctx)
         assert run_mod.digest_orphans(instance) == []
 
     def test_a_digest_pass_after_the_enrichment_is_not_stale(self, instance):
@@ -5945,6 +5956,188 @@ class TestClosedWithoutContentItems:
         run_mod.run(self._dead_ctx(instance))
         (instance.corpus_dir / "2026" / f"{ITEM}.md").unlink()
         assert run_mod.digest_orphans(instance) == []
+
+
+class TestMachinesInDifferentZones:
+    """The day is each machine's own, so one instant has two, and only the instant orders them."""
+
+    PARKED = "https://example.test/parked"
+    # Six in the morning of the 21st in Brisbane, and still the 20th in London.
+    THEN = datetime.datetime(2026, 8, 20, 20, 0, tzinfo=datetime.UTC)
+    HALF_AN_HOUR = datetime.timedelta(minutes=30)
+    AHEAD, BEHIND = 10, 0
+
+    @staticmethod
+    def machine(instance: Instance, hours: int, at: datetime.datetime) -> RunContext:
+        """The engine on a machine ``hours`` ahead of UTC, at the instant ``at``."""
+        zone = datetime.timezone(datetime.timedelta(hours=hours))
+        day = at.astimezone(zone).date()
+        return make_ctx(instance, FakeDriver(), today=lambda: day, now=lambda: at)
+
+    @pytest.fixture
+    def digested(self, instance: Instance) -> Instance:
+        """An item digested the week before, holding one page and one parked source."""
+        write_item(instance, urls=[URL, self.PARKED])
+
+        def fetch(unit):
+            if unit.url == self.PARKED:
+                return Refused(evidence="a paywall", permanent=True)
+            return Content(meta={"title": "t"}, body="substantial body " * 30)
+
+        week_before = self.machine(instance, self.BEHIND, self.THEN - datetime.timedelta(days=7))
+        run_mod.run(dataclasses.replace(week_before, drivers=[FakeDriver(fetch_fn=fetch)]))
+        assert entry_for(week_before, self.PARKED).status is Status.MANUAL
+        digest_item(week_before)
+        assert run_mod.digest_orphans(instance, left=[work_hash(self.PARKED)]) == []
+        return instance
+
+    @pytest.mark.parametrize("by", ["mark", "fetch"])
+    @pytest.mark.parametrize(
+        ("lands_in", "digested_in"), [(AHEAD, BEHIND), (BEHIND, AHEAD), (AHEAD, AHEAD)]
+    )
+    @pytest.mark.parametrize("digest_first", [False, True])
+    def test_a_landing_is_news_to_the_digests_before_it_alone(
+        self, digested, by, lands_in, digested_in, digest_first
+    ):
+        def land(at: datetime.datetime) -> None:
+            ctx = self.machine(digested, lands_in, at)
+            if by == "mark":
+                run_mod.mark(ctx, self.PARKED, Status.DONE)
+            else:
+                run_mod.fetch_urls(ctx, ITEM, [self.PARKED])
+
+        def digest(at: datetime.datetime) -> None:
+            digest_item(self.machine(digested, digested_in, at))
+
+        first, then = (digest, land) if digest_first else (land, digest)
+        first(self.THEN)
+        then(self.THEN + self.HALF_AN_HOUR)
+        assert run_mod.digest_orphans(digested) == ([ITEM] if digest_first else [])
+
+    @pytest.mark.parametrize("read_in", ["Australia/Brisbane", "Europe/London", "Etc/GMT+12"])
+    @pytest.mark.parametrize("digest_first", [False, True])
+    def test_so_is_a_page_a_rerun_changed_wherever_the_ledger_is_read(
+        self, digested, monkeypatch, read_in, digest_first
+    ):
+        """Only its day tells it from a rerun that changed nothing, and that is the writer's."""
+
+        def fetch_again(at: datetime.datetime) -> None:
+            ctx = self.machine(digested, self.BEHIND, at)
+            ctx = dataclasses.replace(
+                ctx,
+                drivers=[
+                    FakeDriver(
+                        fetch_fn=lambda _unit: Content(
+                            meta={"title": "t"}, body="a new price " * 40
+                        )
+                    )
+                ],
+            )
+            run_mod.fetch_urls(ctx, ITEM, [URL])
+            assert entry_for(ctx).rerun
+
+        def digest(at: datetime.datetime) -> None:
+            digest_item(self.machine(digested, self.AHEAD, at))
+
+        run_mod.mark(
+            self.machine(digested, self.BEHIND, self.THEN),
+            self.PARKED,
+            Status.SKIPPED,
+            reason="ruled out",
+        )
+        first, then = (digest, fetch_again) if digest_first else (fetch_again, digest)
+        first(self.THEN)
+        then(self.THEN + self.HALF_AN_HOUR)
+        monkeypatch.setenv("TZ", read_in)
+        time.tzset()
+        try:
+            assert run_mod.digest_orphans(digested) == ([ITEM] if digest_first else [])
+        finally:
+            monkeypatch.undo()
+            time.tzset()
+
+    @pytest.mark.parametrize("digest_first", [False, True])
+    def test_so_is_the_loss_of_a_page(self, digested, digest_first):
+        def lose(at: datetime.datetime) -> None:
+            ctx = self.machine(digested, self.BEHIND, at)
+            gone = FakeDriver(fetch_fn=lambda _unit: Missing(evidence="HTTP 404"))
+            ctx = dataclasses.replace(ctx, drivers=[gone])
+            (digested.root / str(entry_for(ctx).path)).unlink()
+            run_mod.fetch_urls(ctx, ITEM, [URL])
+
+        def digest(at: datetime.datetime) -> None:
+            digest_item(self.machine(digested, self.AHEAD, at))
+
+        first, then = (digest, lose) if digest_first else (lose, digest)
+        first(self.THEN)
+        then(self.THEN + self.HALF_AN_HOUR)
+        orphans = run_mod.digest_orphans(digested, left=[work_hash(self.PARKED)])
+        assert orphans == ([ITEM] if digest_first else [])
+
+
+class TestSeveralLandingsAndDigests:
+    """An item is drawn whole once each thing that landed has a digest from after it."""
+
+    DAY = datetime.date(2026, 8, 20)
+
+    @classmethod
+    def when(cls, days: int, hour: int | None) -> tuple[datetime.date, datetime.datetime | None]:
+        day = cls.DAY + datetime.timedelta(days=days)
+        at = (
+            None
+            if hour is None
+            else datetime.datetime.combine(day, datetime.time(hour), datetime.UTC)
+        )
+        return day, at
+
+    @pytest.mark.parametrize(
+        ("landings", "digests", "stale"),
+        [
+            ([(0, 10), (0, 14)], [(0, 12)], True),
+            ([(0, 10), (0, 14)], [(0, 12), (0, 15)], False),
+            ([(0, 14), (0, 10)], [(0, 15), (0, 12)], False),
+            # Where either has no instant their days decide, and a digest covers its whole day.
+            ([(0, None), (0, 10)], [(0, 9)], True),
+            ([(0, None), (-1, 10)], [(0, 9)], False),
+            ([(0, None)], [(-1, 9)], True),
+            ([(0, 14)], [(0, 12), (-1, None)], True),
+            ([(0, 14)], [(0, 12), (0, None)], False),
+            ([(0, 14)], [(0, None)], False),
+            ([(0, 14), (1, None)], [(0, None), (0, 15)], True),
+            ([(0, 14), (1, None)], [(0, None), (1, 1)], False),
+        ],
+    )
+    def test_one_with_none_since_makes_the_item_stale(self, instance, landings, digests, stale):
+        write_item(instance)
+        (instance.enrichment_dir / ITEM).mkdir(parents=True)
+        for number, landing in enumerate(landings):
+            url = f"{URL}/{number}"
+            path = f"enrichment/{ITEM}/web-{work_hash(url)[:6]}.md"
+            (instance.root / path).write_text("A page.\n", encoding="utf-8")
+            day, at = self.when(*landing)
+            ledger.append(
+                instance.ledger_path,
+                LedgerEntry(
+                    hash=work_hash(url),
+                    url=url,
+                    item=ITEM,
+                    kind=Kind.WEB,
+                    status=Status.DONE,
+                    engine="0.3.0",
+                    date=day,
+                    at=at,
+                    path=path,
+                ),
+            )
+        instance.digests_dir.mkdir(parents=True)
+        (instance.digests_dir / f"{ITEM}.md").write_text("digested\n", encoding="utf-8")
+        with instance.passes_path.open("w", encoding="utf-8") as passes:
+            for digest in digests:
+                day, at = self.when(*digest)
+                record = {"stage": "digest", "item": ITEM, "date": day.isoformat()}
+                stamped = record if at is None else {**record, "at": at.isoformat()}
+                passes.write(json.dumps(stamped) + "\n")
+        assert run_mod.digest_orphans(instance) == ([ITEM] if stale else [])
 
 
 class TestARerunThatTookAPageAway:
@@ -7055,8 +7248,8 @@ class TestOwnershipIsTheCorpusAnswer:
         instance.digests_dir.mkdir(parents=True, exist_ok=True)
         (instance.digests_dir / f"{OLD_ITEM}.md").write_text("digested\n", encoding="utf-8")
         run_mod.record_pass(make_ctx(instance, FakeDriver()), OLD_ITEM, "digest")
-        later = datetime.date(2026, 8, 22)
-        run_mod.fetch_urls(make_ctx(instance, FakeDriver(), today=lambda: later), NEW_ITEM, [URL])
+        later = on_day(instance, FakeDriver(), datetime.date(2026, 8, 22))
+        run_mod.fetch_urls(later, NEW_ITEM, [URL])
         assert run_mod.digest_orphans(instance) == [NEW_ITEM]
 
     def test_the_newest_pass_across_a_rename_decides_whatever_the_file_order(self, instance):

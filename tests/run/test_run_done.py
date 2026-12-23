@@ -334,6 +334,56 @@ class TestThreeTries:
         assert dex.dirty == ""
 
 
+class TestAJobNobodyCanFinish:
+    """A photo no session can open, on an instance with a capture to write up every night."""
+
+    @pytest.fixture
+    def dex(self, dex: World) -> World:
+        before = YESTERDAY - datetime.timedelta(days=7)
+        dex.write("wiki/log.md", f"# Ops log\n\n## [{before}] lint | nothing to repair\n")
+        dex.write("media/ab12cd/photo.jpg", "\x01torn")
+        dex.capture("---\nmedia: media/ab12cd/photo.jpg\n---\n\nWhat they charge.\n")
+        return dex
+
+    @staticmethod
+    def night(dex: World, note: str) -> list[list[JobKind]]:
+        """What each list of one night holds, its session doing as the last line of each says."""
+        dex.capture(f"{note}\n", f"{dex.today():%Y%m%d}-060000.md")
+        result = dex.run()
+        lists = [kinds(result)]
+        while result.report.endswith(AGAIN):
+            for one in result.jobs:
+                if one.kind is JobKind.WRITE_UP:
+                    dex.write_up(one.subject)
+            result = dex.done()
+            lists.append(kinds(result))
+        dex.next_day()
+        return lists
+
+    def test_is_tried_once_a_night_and_set_aside_on_the_third(self, dex):
+        first = [JobKind.WRITE_UP, JobKind.WRITE_UP, JobKind.DESCRIBE]
+        stuck = [JobKind.DESCRIBE]
+        assert self.night(dex, "Renewals slip.") == [first, stuck, stuck]
+        assert [one.count for one in dex.kept.tries] == [1]
+        assert self.night(dex, "Invoices go out late.") == [first[1:], stuck, stuck]
+        assert [one.count for one in dex.kept.tries] == [2]
+        assert self.night(dex, "Refunds take a week.") == [first[1:], stuck, []]
+        assert len(dex.kept.set_aside) == 1
+        assert len(issues_filed(dex)) == 1
+        assert self.night(dex, "Discounts end in May.")[:2] == [[JobKind.WRITE_UP], [JobKind.CHECK]]
+
+    def test_tells_its_session_to_end_the_run_there(self, dex):
+        dex.run()
+        for one in dex.run().jobs:
+            if one.kind is JobKind.WRITE_UP:
+                dex.write_up(one.subject)
+        assert dex.done().report.endswith(AGAIN)
+        report = dex.done().report
+        assert "tried once before; still missing: " in report
+        assert "End the run here, and say so in the closing report" in report
+        assert "--done" not in report
+
+
 class TestParked:
     """The source is all its item has, so there is nothing to write that up from."""
 

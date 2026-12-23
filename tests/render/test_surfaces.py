@@ -1849,8 +1849,8 @@ class TestRunReport:
     def test_jobs_only_just_tried_end_the_run(self):
         jobs = [{"kind": "directive", "rows": [{"name": "directive 3"}]}]
         out = render("run-report", {"jobs": jobs, "end": True})
-        assert "**Next** — what is above was tried just now and is still owed" in out
-        assert "the next run lists it again" in out
+        assert "**Next** — nothing above has changed since it was last listed" in out
+        assert "End the run here, and say so in the closing report: a later run takes it up" in out
         assert "--done" not in out
 
     def test_a_pass_that_only_did_things_says_nothing_is_left(self):

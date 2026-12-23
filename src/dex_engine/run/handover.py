@@ -8,7 +8,9 @@ was when its session came back was looked at and left.
 A try is counted by the list and never by the job: a session cut short works
 the first few jobs of a long one, and says nothing about the rest. So a list
 nobody came back from counts none, and one a session came back from counts
-one against each of its jobs only if not one of them had changed.
+one against each of its jobs only if not one of them had changed. The run
+ends there, because going over them again at once would only use up another:
+a job nobody can finish is tried once by each run, and three runs try it.
 
 What was left stays off the list until it changes, and so does what was
 tried too often, which a new engine release brings back as well. A job that
@@ -85,8 +87,9 @@ class Tally:
         kept: The memory, with those lists gone from it.
         owed: The jobs for a session, each saying how often it was tried.
         set_aside: What has just been tried too often, with what it lacks.
-        spent: Whether the session just back has tried all of ``owed``, and
-            would only be told the same by trying again.
+        spent: Whether each of ``owed`` was on a list a session came back from
+            with nothing on it changed, and so gains nothing from another
+            try in the same run.
     """
 
     kept: Memory
@@ -247,13 +250,15 @@ def count_tries(kept: Memory, owed: Sequence[Job], made: Iterable[Reckoning]) ->
     # A job a step found and the pass then gave up listing is still to be told of.
     told = {one for each in made for one in each.unchanged} & {*standing, *kept.set_aside}
     counted = [handover for handover in given(kept) if told.issuperset(handover.jobs)]
-    tried = Counter(
+    unmoved = [
         one
         for handover in counted
         if handover.back and not handover.moved
         for one in handover.jobs
-        if one in standing and one.kind != JobKind.DIRECTIVE
-    )
+        if one in standing
+    ]
+    # A directive is performed once by every run, however it ends.
+    tried = Counter(one for one in unmoved if one.kind != JobKind.DIRECTIVE)
     before = {tries.job: tries.count for tries in kept.tries}
     counts = Counter(before) + tried
     out_of_tries = [one for one in tried if before.get(one, 0) < TRIES <= counts[one]]
@@ -265,7 +270,6 @@ def count_tries(kept: Memory, owed: Sequence[Job], made: Iterable[Reckoning]) ->
         for job in owed
         if (rest := tuple(one for one in as_remembered(job) if one not in dropped))
     )
-    just_tried = {one for handover in given(kept) if handover.back for one in handover.jobs}
     return Tally(
         kept=dataclasses.replace(
             kept,
@@ -278,11 +282,7 @@ def count_tries(kept: Memory, owed: Sequence[Job], made: Iterable[Reckoning]) ->
         owed=still,
         set_aside={one: job.missing for one, job in dropped.items()},
         spent=bool(still)
-        and all(
-            one in just_tried and _exhausted(job, counts[one])
-            for job in still
-            for one in as_remembered(job)
-        ),
+        and {*unmoved}.issuperset(one for job in still for one in as_remembered(job)),
     )
 
 
@@ -300,14 +300,6 @@ def _may_be_left(one: memory.Job) -> bool:
     Of a health check that is what it finds failing, and never the check.
     """
     return one.kind == JobKind.PARKED or (one.kind == JobKind.CHECK and one != CHECK)
-
-
-def _exhausted(job: Job, count: int) -> bool:
-    """Whether trying ``job`` again in one session gains nothing, though it is still listed.
-
-    A directive is performed once by every run, however it ends.
-    """
-    return job.stands and (job.kind is JobKind.DIRECTIVE or count >= TRIES)
 
 
 def _keeping(handover: Handover, stays: Callable[[memory.Job], bool]) -> Handover:
@@ -342,20 +334,21 @@ def _told_of(
     unchanged: AbstractSet[memory.Job],
     listed: AbstractSet[tuple[str, str]],
 ) -> Job:
-    """``job`` saying how often it was tried and what it still lacks, if it was ever listed."""
+    """``job`` saying how often it was tried and what it still lacks, once any of it is done."""
     parts = as_remembered(job)
-    # One with its digest in is owed only because an earlier pass listed it.
-    part_written = job.kind is JobKind.WRITE_UP and Missing.DIGEST not in job.missing
-    if not (count or part_written or any(_name(one) in listed for one in parts)):
-        return job
     if count:
-        said = f"tried {_times(count)} before"
+        before = f"tried {_times(count)} before; "
+    elif not any(_name(one) in listed for one in parts):
+        # A write-up can be found begun that no session was ever handed.
+        if job.kind is not JobKind.WRITE_UP or Missing.DIGEST in job.missing:
+            return job
+        before = ""
     elif job.kind is JobKind.DIRECTIVE:
-        said = "given to a session before"
+        before = "given to a session before; "
     else:
         changed = "" if unchanged >= {*parts} else ", and changed since"
-        said = f"listed before{changed}"
-    said = f"{said}; still missing: {', '.join(job.missing)}"
+        before = f"listed before{changed}; "
+    said = f"{before}still missing: {', '.join(job.missing)}"
     if job.kind in _OF_MANY_FILES:
         return dataclasses.replace(job, notes=(*job.notes, said))
     first, *others = job.rows

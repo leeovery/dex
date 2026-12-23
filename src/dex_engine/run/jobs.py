@@ -412,8 +412,8 @@ def write_ups(  # noqa: PLR0913 — all that raises an item, and all its session
         instance: The instance.
         named: What this pass's enrich run named, each with its reason.
         owing_digest: The items the state on disk says owe a digest.
-        part_written: The items listed before that have a digest since, and
-            not all that comes with one.
+        part_written: The items that have their digest, and not all that
+            comes with one.
         missing: The steps an item's write-up still lacks.
         left: The sources looked at and left of each item that has any.
     """

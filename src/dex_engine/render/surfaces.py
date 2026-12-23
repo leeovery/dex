@@ -1437,8 +1437,8 @@ def _render_run_report(payload: Mapping[str, object]) -> str:
                        "tags": [str],       # optional
                        "details": [str]}],  # optional
              "report": str}],         #   optional: a rendered report, verbatim
-          "end": true,                # optional: the session has just tried every job
-                                      #   above, and can only end the run
+          "end": true,                # optional: the session has just been over every
+                                      #   job above and changed none, so the run ends
           "closed": [{"kind": str,    # optional: the jobs handed out and done since,
                       "names": [str]}],  # by kind, each whole
           "did": [str],               # optional: what the pass did, a line each
@@ -1663,9 +1663,9 @@ def _run_head(count: int, *, failed: bool) -> str:
 def _run_next(count: int, *, failed: bool, end: bool) -> str:
     if end:
         return (
-            f"{kernel.bold('Next')} — what is above was tried just now and is still owed, and "
-            "trying it again in this run gains nothing. End the run here, and say so in the "
-            "closing report: the next run lists it again."
+            f"{kernel.bold('Next')} — nothing above has changed since it was last listed, so "
+            "trying it again now gains nothing. End the run here, and say so in the closing "
+            "report: a later run takes it up again."
         )
     if count:
         return f"{kernel.bold('Next')} — do the jobs above, then run `bin/dex run --done`."
