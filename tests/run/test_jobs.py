@@ -62,13 +62,16 @@ class TestParked:
 
 class TestWriteUps:
     @staticmethod
-    def job(instance, *, named=(), owing_digest=(), part_written=(), missing=(Missing.DIGEST,)):
+    def job(  # noqa: PLR0913 — what is passed on, each with a default
+        instance, *, named=(), owing_digest=(), part_written=(), missing=(Missing.DIGEST,), left=()
+    ):
         [job] = jobs.write_ups(
             instance,
             named=named,
             owing_digest=owing_digest,
             part_written=part_written,
             missing=lambda _item: missing,
+            left={ITEM: left},
         )
         return job
 
@@ -140,7 +143,7 @@ class TestLeftovers:
         ]
         change = Change(path="lens.md", state=PathState.DELETED, changed_at=None)
         assert self.given(instance, change, lists=lists).notes[1:] == (
-            f"a list given at 2026-12-21 05:41 UTC never came back: write-up {ITEM}",
+            f"a list given at 2026-12-21 05:41 UTC was not finished: write-up {ITEM}",
             "a list given at 2026-12-22 05:41 UTC came back, and is not checked yet: no jobs",
         )
 

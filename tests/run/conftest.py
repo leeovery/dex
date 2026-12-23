@@ -2,8 +2,9 @@
 
 ``dex`` is an instance up to date with its origin, a bare repository beside
 it, its health checked yesterday, so a pass over it as it stands finds
-nothing. Its machine has no git-lfs, so nothing that needs one goes in: that
-is ``lfs``. ``phone`` is another clone of the origin: whatever moves it.
+nothing. The git-lfs set up in it is a stand-in, which costs a pass nothing:
+a test of what git-lfs holds takes ``lfs``, which has the real one.
+``phone`` is another clone of the origin: whatever moves it.
 """
 
 import dataclasses
@@ -42,6 +43,15 @@ if TYPE_CHECKING:
 
 TEMPLATE = Path(__file__).parents[2] / "instance"
 GIT_LFS = shutil.which("git-lfs")
+# Enough of git-lfs for a pass to find it set up. It keeps every file in git.
+STAND_IN = """#!/bin/sh
+case $1 in
+version) echo git-lfs/0 ;;
+clean) cat ;;
+pre-push) cat >/dev/null ;;
+*) exit 1 ;;
+esac
+"""
 NOW = datetime.datetime(2026, 12, 22, 5, 41, tzinfo=datetime.UTC)
 TODAY = NOW.date()
 YESTERDAY = TODAY - datetime.timedelta(days=1)
@@ -64,6 +74,12 @@ def nothing_to_switch(
     now: Callable[[], datetime.datetime],  # noqa: ARG001
 ) -> None:
     return None
+
+
+def executable(path: Path, script: str) -> None:
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(script)
+    path.chmod(0o755)
 
 
 class World:
@@ -153,7 +169,10 @@ class World:
         """Put git-lfs on the machine, which sets it up in no clone."""
         if GIT_LFS is None:
             pytest.skip("git-lfs is not installed")
-        (self.root.parent / "bin/git-lfs").symlink_to(GIT_LFS)
+        self.uninstall_git_lfs()
+        self.git_lfs.symlink_to(GIT_LFS)
+        self.own_git(self.root, "config", "--local", "--remove-section", "filter.lfs")
+        self.pre_push.unlink()
         # git-lfs copies its files straight to an origin on disk, where it is one by its URL.
         origin = self.root.parent / "origin.git"
         self.own_git(self.root, "remote", "set-url", "origin", origin.as_uri())
@@ -164,7 +183,22 @@ class World:
         self.own_git(self.root, "lfs", "install", "--local")
 
     def uninstall_git_lfs(self) -> None:
-        (self.root.parent / "bin/git-lfs").unlink()
+        self.git_lfs.unlink()
+
+    def stand_in_for_git_lfs(self) -> None:
+        """Leave the clone as if git-lfs were on the machine and set up in it."""
+        executable(self.git_lfs, STAND_IN)
+        for key, value in (("clean", "git-lfs clean -- %f"), ("required", "true")):
+            self.own_git(self.root, "config", "--local", f"filter.lfs.{key}", value)
+        executable(self.pre_push, '#!/bin/sh\ngit lfs pre-push "$@"\n')
+
+    @property
+    def git_lfs(self) -> Path:
+        return self.root.parent / "bin/git-lfs"
+
+    @property
+    def pre_push(self) -> Path:
+        return self.root / ".git/hooks/pre-push"
 
     def stored(self, path: str, commit: str = "HEAD") -> str:
         """What ``commit`` holds at ``path``, which for a pointer is its first line."""
@@ -332,6 +366,7 @@ def dex(tmp_path: Path, own_git: Callable[..., None], monkeypatch: pytest.Monkey
     world = World(root, own_git)
     world.write("lens.md", "# notes\n\n## Reads for\n- What customers ask for.\n")
     world.write("wiki/log.md", f"# Ops log\n\n## [{YESTERDAY}] lint | nothing to repair\n")
+    world.stand_in_for_git_lfs()
     write_pin(root, PIN, commit_for(PIN))
     write_map(world.instance)
     world.commit("New dex", push=False)
@@ -345,7 +380,7 @@ def dex(tmp_path: Path, own_git: Callable[..., None], monkeypatch: pytest.Monkey
 
 @pytest.fixture
 def lfs(dex: World) -> World:
-    """The instance on a machine with git-lfs, set up in the clone."""
+    """The instance on a machine with the real git-lfs, set up in the clone."""
     dex.set_up_git_lfs()
     return dex
 

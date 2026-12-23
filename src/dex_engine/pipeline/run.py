@@ -17,6 +17,7 @@ write goes through ``ledger.stamp`` with the injected clocks and engine
 version.
 """
 
+import contextlib
 import dataclasses
 import datetime
 import itertools
@@ -26,6 +27,7 @@ import time
 import urllib.parse
 from collections import Counter, deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import assert_never
@@ -143,7 +145,6 @@ __all__ = [
     "is_resting",
     "items_owing_descriptions",
     "items_owing_work",
-    "items_with_a_landing",
     "live_item",
     "mark",
     "media_cap",
@@ -159,6 +160,8 @@ __all__ = [
     "status_result",
     "transcribe_result",
     "undescribed_media",
+    "units_owed",
+    "with_something_to_read",
 ]
 
 # Re-entry caps: mechanical backstops, not targets. Fires are recorded in
@@ -3249,7 +3252,6 @@ def _owed_units(
     entries: Mapping[str, LedgerEntry],
     owners: Mapping[str, tuple[str, ...]],
     landings: Mapping[str, LedgerEntry],
-    excused: Callable[[LedgerEntry], bool] = lambda _entry: False,
 ) -> set[str]:
     """The units still owed work — the ones that hold an item ``raw``.
 
@@ -3262,25 +3264,14 @@ def _owed_units(
     copies nobody had touched, and every blocked retry did the same. A rerun
     with no landing standing is owed exactly as a fresh unit is.
 
-    ``landings`` is :func:`ledger.latest_outputs`. A unit ``excused`` says so
-    of (:func:`_excused`) is not owed either.
+    ``landings`` is :func:`ledger.latest_outputs`.
     """
     return {
         entry.hash
         for entry in entries.values()
         if entry.status in OUTSTANDING
-        and not excused(entry)
         and not _stands_on_its_landing(instance, entry, owners, landings)
     }
-
-
-def _excused(config: Config | None, left: Collection[str]) -> Callable[[LedgerEntry], bool]:
-    """Says whether nothing is to come of an outstanding unit, so that it holds no item back.
-
-    One that ``config`` keeps resting (:func:`is_resting`) no run will
-    fetch, and one in ``left``, by hash, a session looked at and left.
-    """
-    return lambda entry: entry.hash in left or (config is not None and is_resting(entry, config))
 
 
 def _stands_on_its_landing(
@@ -3752,16 +3743,16 @@ def digest_orphans(
     Shared by ``enrich status`` and lint's health check: both list the same
     interrupted-session orphans, computed in one place.
 
-    Staleness is read from committed dates, never file mtimes: git stamps
+    Staleness is read from committed records, never file mtimes: git stamps
     every file at checkout, so on a second machine the whole tree carries
-    one mtime and staleness would be undetectable. The two dates are the
-    item's newest ``done`` ledger line and its digest pass record — both
-    travel in git, and day granularity is the intent (enriching and
-    digesting in one session is not stale). A ``done`` line that re-records
-    an output as it stood — a rerun re-fetched to identical content, a
-    stored copy kept — carries the day that output landed
-    (:func:`ledger.stamp`), so the date says when the enrichment last
-    changed, never when a rerun last looked.
+    one mtime and staleness would be undetectable. The two are the item's
+    newest ``done`` ledger line and its digest pass record, both of which
+    travel in git. Within one day the instants each was written at decide
+    (:data:`_Moment`): a source that lands in the evening is news to a
+    digest drawn that morning. A ``done`` line that re-records an output as
+    it stood — a rerun re-fetched to identical content, a stored copy kept —
+    carries the day that output landed (:func:`ledger.stamp`), so it says
+    when the enrichment last changed, never when a rerun last looked.
 
     An item still owing a unit is never listed, however long it has owed
     it. Such an item derives ``raw``, and a raw item is one the ingest
@@ -3846,7 +3837,7 @@ def digest_orphans(
             continue
         landed = enriched_on.get(item_id)
         digested = digested_on.get(item_id)
-        # No dates on either side is no claim: enrichment written outside
+        # No moment on either side is no claim: enrichment written outside
         # the ledger (a media description) and digests older than the pass
         # record are facts about history, not staleness.
         if landed is not None and digested is not None and digested < landed:
@@ -3854,7 +3845,7 @@ def digest_orphans(
     return orphans
 
 
-def _dir_owner(name: str, live: set[str]) -> str:
+def _dir_owner(name: str, live: AbstractSet[str]) -> str:
     """The live item an id-named artifact belongs to, else the name itself.
 
     A name matching a live item answers for itself. One matching no live
@@ -3934,10 +3925,7 @@ def undescribed_media(
         if item_dir.is_dir()
         else []
     )
-    stated = [resolve_repo_path(instance.root, repo_path) for repo_path in media]
-    binaries = sum(1 for path in stated if path is not None and path.is_file()) + sum(
-        1 for path in family if is_media_file(path)
-    )
+    binaries = len(_media_on_disk(instance, media)) + sum(map(is_media_file, family))
     # An interrupted download's temp wears a media name and describes
     # nothing; `is_media_file` refuses it as media, and so does this.
     described = sum(1 for path in family if path.suffix == ".md" and path.is_file())
@@ -3988,30 +3976,76 @@ def items_owing_work(
     where it is given, or one of ``left``, the hashes of those a session
     looked at and left: either would otherwise hold its item back for good.
     """
-    if entries is None:
-        return set()
+    owed = units_owed(instance, entries, owners, config)
+    return {
+        item_id
+        for unit, entry in owed.items()
+        if unit not in left
+        for item_id in owners.get(unit, (entry.item,))
+    }
+
+
+def units_owed(
+    instance: Instance,
+    entries: Mapping[str, LedgerEntry] | None,
+    owners: Mapping[str, tuple[str, ...]],
+    config: Config | None = None,
+) -> dict[str, LedgerEntry]:
+    """The units still owed work, by hash, but for those ``config`` keeps resting."""
     landings = _landings_or_none(instance)
-    if landings is None:
-        return set()
-    owed = _owed_units(instance, entries, owners, landings, _excused(config, left))
+    if entries is None or landings is None:
+        return {}
+    owed = _owed_units(instance, entries, owners, landings)
     return {
-        item_id
-        for entry in entries.values()
-        if entry.hash in owed
-        for item_id in owners.get(entry.hash, (entry.item,))
+        unit: entries[unit]
+        for unit in owed
+        if config is None or not is_resting(entries[unit], config)
     }
 
 
-def items_with_a_landing(instance: Instance, owners: Mapping[str, tuple[str, ...]]) -> set[str]:
-    """The items holding something a unit of theirs landed, where it still stands on disk."""
-    landings = _landings_or_none(instance) or {}
-    return {
-        item_id
-        for landing in landings.values()
-        if landing.path is not None
-        and _landed_file(instance, _owner(landing, owners), landing.path) is not None
-        for item_id in owners.get(landing.hash, (landing.item,))
+def with_something_to_read(
+    instance: Instance, items: Collection[str], owners: Mapping[str, tuple[str, ...]]
+) -> set[str]:
+    """Those of ``items`` that can be written up from more than what the capture said.
+
+    That is media the item states, a file in its enrichment directory, or
+    what a unit of its landed under a co-owner, while it stands on disk.
+    """
+    live = {path.stem: path for path in instance.corpus_dir.glob("*/*.md")}
+    holding = {
+        _dir_owner(item_dir.name, live.keys())
+        for item_dir in instance.enrichment_dir.glob("*/")
+        if any(map(_holds_content, item_dir.iterdir()))
     }
+    holding.update(_landed_items(instance, owners))
+    for item_id in live.keys() & items:
+        # One that will not read states no media: naming it is seeding's.
+        with contextlib.suppress(OSError, ValueError):
+            if _media_on_disk(instance, corpus.read_item(live[item_id]).media):
+                holding.add(item_id)
+    return holding.intersection(items)
+
+
+def _landed_items(instance: Instance, owners: Mapping[str, tuple[str, ...]]) -> Iterator[str]:
+    """Every owner of a unit whose landing stands on disk."""
+    for landing in (_landings_or_none(instance) or {}).values():
+        stands = landing.path is not None and _landed_file(
+            instance, _owner(landing, owners), landing.path
+        )
+        if stands:
+            yield from owners.get(landing.hash, (landing.item,))
+
+
+def _holds_content(path: Path) -> bool:
+    """Whether ``path`` is a whole file, and neither an editor's nor the desktop's."""
+    hidden = path.name.startswith(".")
+    return path.is_file() and not hidden and path.suffix != atomic.TEMP_SUFFIX
+
+
+def _media_on_disk(instance: Instance, media: Sequence[str]) -> list[Path]:
+    """The files under the instance root that an item's ``media:`` names."""
+    stated = (resolve_repo_path(instance.root, repo_path) for repo_path in media)
+    return [path for path in stated if path is not None and path.is_file()]
 
 
 # The statuses that close a unit without producing content: confirmed gone,
@@ -4060,11 +4094,21 @@ def _terminal_no_content_items(
     )
 
 
+# When something happened: its day, where the owner is, and within that the
+# instant it was written at.
+_Moment = tuple[datetime.date, datetime.datetime]
+
+# What stands for an instant nobody wrote. A digest recorded without one is
+# taken to cover its whole day, as every one was before they carried it.
+_DAY_BEGINS = datetime.datetime.min.replace(tzinfo=datetime.UTC)
+_DAY_ENDS = datetime.datetime.max.replace(tzinfo=datetime.UTC)
+
+
 def _page_lost_since_digest(
     instance: Instance,
     entries: Mapping[str, LedgerEntry] | None,
     owners: Mapping[str, tuple[str, ...]],
-    digested_on: Mapping[str, datetime.date],
+    digested_on: Mapping[str, _Moment],
 ) -> set[str]:
     """The items a rerun took a fetched page from since their last digest pass.
 
@@ -4073,26 +4117,24 @@ def _page_lost_since_digest(
     rerun that closed dead or skipped with its page gone from disk took that
     page from the item: a healing migration deleted an output it proved
     wrong, and the re-fetch then found the source gone. A digest drawn
-    before that day states what is gone, so only a pass recorded on or
-    after it covers the loss, and a digest older than pass records covers
-    none. Named until then, whatever else the item holds — every unit
-    closed, or a shared unit landed under another item.
+    before then states what is gone, so only a pass recorded since covers
+    the loss, and a digest older than pass records covers none. Named until
+    then, whatever else the item holds — every unit closed, or a shared unit
+    landed under another item.
 
     Shared by the run report and the digest backstop, like
     :func:`_terminal_no_content_items`. An unreadable ledger claims nothing.
     """
-    if not entries:
-        return set()
-    lost: dict[str, datetime.date] = {}
-    for entry in entries.values():
-        if not _took_its_page_away(instance, entry, owners):
-            continue
-        for item_id in owners.get(entry.hash, (entry.item,)):
-            lost[item_id] = max(lost.get(item_id, entry.date), entry.date)
+    lost = _newest(
+        (item_id, (entry.date, entry.at or _DAY_BEGINS))
+        for entry in (entries or {}).values()
+        if _took_its_page_away(instance, entry, owners)
+        for item_id in owners.get(entry.hash, (entry.item,))
+    )
     return {
         item_id
-        for item_id, day in lost.items()
-        if digested_on.get(item_id, datetime.date.min) < day
+        for item_id, moment in lost.items()
+        if item_id not in digested_on or digested_on[item_id] < moment
     }
 
 
@@ -4117,56 +4159,55 @@ def _took_its_page_away(
     return _landed_file(instance, _owner(entry, owners), page) is None
 
 
+def _newest(moments: Iterable[tuple[str, _Moment]]) -> dict[str, _Moment]:
+    newest: dict[str, _Moment] = {}
+    for item_id, moment in moments:
+        newest[item_id] = max(newest.get(item_id, moment), moment)
+    return newest
+
+
 def _last_enriched(
     entries: dict[str, LedgerEntry] | None, owners: Mapping[str, tuple[str, ...]]
-) -> dict[str, datetime.date]:
-    """Each item's newest ``done`` ledger date.
+) -> dict[str, _Moment]:
+    """When each item's newest ``done`` ledger line says something of it landed.
 
     A nonconforming ledger (``entries`` None) is lint's own loud finding;
     the staleness backstop simply has nothing to compare and says nothing.
     """
-    if entries is None:
-        return {}
-    newest: dict[str, datetime.date] = {}
-    for entry in entries.values():
-        if entry.status is not Status.DONE:
-            continue
-        for item_id in owners.get(entry.hash, (entry.item,)):
-            newest[item_id] = max(newest.get(item_id, entry.date), entry.date)
-    return newest
+    return _newest(
+        (item_id, _landed_at(entry))
+        for entry in (entries or {}).values()
+        if entry.status is Status.DONE
+        for item_id in owners.get(entry.hash, (entry.item,))
+    )
 
 
-def _digested_on(instance: Instance, live: set[str]) -> dict[str, datetime.date]:
-    """Each item's newest digest pass date, keyed by the live item it covers.
+def _landed_at(entry: LedgerEntry) -> _Moment:
+    # A rerun that found its page as it stood carries the day that page
+    # landed, and the instant it was only looked at again.
+    looked_again = (
+        entry.rerun and entry.at is not None and entry.at.astimezone().date() != entry.date
+    )
+    return entry.date, _DAY_BEGINS if entry.at is None or looked_again else entry.at
+
+
+def _digested_on(instance: Instance, live: set[str]) -> dict[str, _Moment]:
+    """When each item's newest digest pass was recorded, by the live item it covers.
 
     A pass record names the item as of the day it was recorded, like the
     file it covers: resolved the same way (:func:`_dir_owner`), so a
     pre-rename pass still dates the live item's digest and every comparison
     against it survives the rename.
     """
-    digested_on: dict[str, datetime.date] = {}
-    for recorded_item, date in _last_digested(instance).items():
-        item_id = _dir_owner(recorded_item, live)
-        digested_on[item_id] = max(digested_on.get(item_id, date), date)
-    return digested_on
+    return _newest(
+        (_dir_owner(item, live), moment)
+        for stage, item, moment in _pass_records(instance)
+        if stage == "digest" and moment is not None
+    )
 
 
-def _last_digested(instance: Instance) -> dict[str, datetime.date]:
-    """Each item's newest recorded digest pass date."""
-    newest: dict[str, datetime.date] = {}
-    for stage, item, raw_date in _pass_records(instance):
-        if stage != "digest" or not isinstance(raw_date, str):
-            continue
-        try:
-            date = datetime.date.fromisoformat(raw_date)
-        except ValueError:
-            continue
-        newest[item] = max(newest.get(item, date), date)
-    return newest
-
-
-def _pass_records(instance: Instance) -> Iterator[tuple[object, str, object]]:
-    """The stage, item and date of each recorded pass that names an item.
+def _pass_records(instance: Instance) -> Iterator[tuple[object, str, _Moment | None]]:
+    """The stage and item of each recorded pass that names an item, and when, where it says.
 
     A line that is no such record is skipped: lint parses this file loudly.
     """
@@ -4181,7 +4222,16 @@ def _pass_records(instance: Instance) -> Iterator[tuple[object, str, object]]:
         except json.JSONDecodeError:
             continue
         if isinstance(record, dict) and isinstance(record.get("item"), str):
-            yield record.get("stage"), record["item"], record.get("date")
+            yield record.get("stage"), record["item"], _recorded_at(record)
+
+
+def _recorded_at(record: Mapping[str, object]) -> _Moment | None:
+    try:
+        day = datetime.date.fromisoformat(str(record.get("date")))
+        at = datetime.datetime.fromisoformat(str(record["at"])) if "at" in record else _DAY_ENDS
+    except ValueError:
+        return None
+    return day, at if at.tzinfo else _DAY_ENDS
 
 
 def passes_recorded(instance: Instance, live: set[str], stage: str) -> Counter[str]:
@@ -4550,6 +4600,7 @@ def record_pass(ctx: RunContext, item_id: str, stage: str) -> str:
         "stage": stage,
         "item": item_id,
         "date": ctx.today().isoformat(),
+        "at": ctx.now().isoformat(),
     }
     if stage == "harvest":
         record["rules"] = HARVEST_RULES_VERSION

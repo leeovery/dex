@@ -20,8 +20,9 @@ from dex_engine.pipeline.run import (
     digested_items,
     is_resting,
     items_owing_work,
-    items_with_a_landing,
     status_result,
+    units_owed,
+    with_something_to_read,
 )
 from dex_engine.pipeline.types import Config, Instance, LedgerEntry, Status
 from dex_engine.run import handover, jobs, memory
@@ -42,7 +43,7 @@ class Wait:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Unread:
-    """An item nobody could read anything of, and its sources a session looked at and left."""
+    """An item with nothing to read but its note, and the sources of it looked at and left."""
 
     item: str
     urls: tuple[str, ...]
@@ -75,8 +76,9 @@ def what_is_left(context: RunContext, enriched: RunResult, remembered: Memory) -
     written up before the other steps were recorded have no record of them.
 
     A source looked at and left holds no item back, so one is written up
-    from whatever else of it landed. One of which nothing did is not: a
-    lens verdict on what nobody could read would only drop it.
+    from whatever else there is of it, and its job names what could not be
+    read. One with nothing but its note is not: a lens verdict on what
+    nobody could read would only drop it.
     """
     instance, config = context.instance, context.config
     entries = ledger.load(instance.ledger_path)
@@ -84,11 +86,16 @@ def what_is_left(context: RunContext, enriched: RunResult, remembered: Memory) -
     standing = status_result(context)
     parked = jobs.parked(standing.parked)
     judged = _judged_before(remembered.begun, parked, entries)
-    left = _units_of(parked, {*handover.looked_at(remembered), *judged}, entries)
+    left = _left_of(
+        units_owed(instance, entries, owners, config),
+        parked,
+        {*handover.looked_at(remembered), *judged},
+    )
+    sources = _by_item(left, owners)
     owing = items_owing_work(instance, entries, owners, config, left.keys())
     # Of these only sources that were left are outstanding.
-    freed = items_owing_work(instance, entries, owners, config) - owing
-    unread = freed - items_with_a_landing(instance, owners)
+    freed = sources.keys() - owing
+    unread = freed - with_something_to_read(instance, freed, owners)
     # Nothing can be written up from an item file that won't read, and
     # mending it is a job of its own.
     held = owing | unread | {Path(file["path"]).stem for file in enriched.broken}
@@ -109,6 +116,7 @@ def what_is_left(context: RunContext, enriched: RunResult, remembered: Memory) -
                 owing_digest=undigested,
                 part_written=writing.keys() - held,
                 missing=lambda item: steps.missing(writing[item]),
+                left=sources,
             ),
             *parked,
             *jobs.undescribed(standing.undescribed),
@@ -118,29 +126,33 @@ def what_is_left(context: RunContext, enriched: RunResult, remembered: Memory) -
         writing=tuple(writing[item] for item in sorted(writing)),
         held=frozenset(held),
         unread=tuple(
-            Unread(item=item, urls=_sources_of(item, left, owners))
+            Unread(item=item, urls=tuple(one.url for one in sources[item]))
             for item in sorted(unread & never)
         ),
         judged=judged,
     )
 
 
-def _units_of(
-    parked: Iterable[Job], left: AbstractSet[memory.Job], entries: Mapping[str, LedgerEntry]
-) -> dict[str, str]:
-    """The url of each unit whose job is one of those ``left``, by the unit's hash."""
+def _left_of(
+    owed: Mapping[str, LedgerEntry], parked: Iterable[Job], left: AbstractSet[memory.Job]
+) -> dict[str, LedgerEntry]:
+    """Those of the units ``owed`` whose job is one of those ``left``."""
     urls = {
         job.subject
         for job in parked
         if job.kind is JobKind.PARKED and left >= {*jobs.as_remembered(job)}
     }
-    return {entry.hash: entry.url for entry in entries.values() if entry.url in urls}
+    return {unit: entry for unit, entry in owed.items() if entry.url in urls}
 
 
-def _sources_of(
-    item: str, left: Mapping[str, str], owners: Mapping[str, tuple[str, ...]]
-) -> tuple[str, ...]:
-    return tuple(url for unit, url in left.items() if item in owners.get(unit, ()))
+def _by_item(
+    units: Mapping[str, LedgerEntry], owners: Mapping[str, tuple[str, ...]]
+) -> dict[str, list[LedgerEntry]]:
+    held: dict[str, list[LedgerEntry]] = {}
+    for unit, entry in units.items():
+        for item in owners.get(unit, (entry.item,)):
+            held.setdefault(item, []).append(entry)
+    return held
 
 
 def _unfinished(

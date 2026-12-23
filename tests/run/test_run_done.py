@@ -3,6 +3,8 @@
 import dataclasses
 import datetime
 import json
+import shutil
+from pathlib import Path
 from subprocess import CalledProcessError
 
 import pytest
@@ -11,10 +13,9 @@ from dex_engine import enrich
 from dex_engine.directives import append_done
 from dex_engine.directives import log_path as directives_log
 from dex_engine.exclude import run_exclude
-from dex_engine.gitread import git_output
 from dex_engine.migrations import AppliedMigration
 from dex_engine.pipeline.issues import MEMORY_FILE
-from dex_engine.pipeline.run import fetch_urls, mark
+from dex_engine.pipeline.run import fetch_urls, mark, record_pass
 from dex_engine.pipeline.types import Content, MigrationReport, Refused, Skipped, Status
 from dex_engine.run import memory
 from dex_engine.run.git import Git
@@ -26,7 +27,6 @@ from tests.conftest import FakeDriver
 from tests.directives.conftest import make_directive
 from tests.pipeline.test_issues import FakeGh
 from tests.run.conftest import (
-    GIT_LFS,
     NOW,
     PAGE,
     PIN,
@@ -37,9 +37,9 @@ from tests.run.conftest import (
     YESTERDAY,
     Phone,
     World,
+    executable,
     kinds,
 )
-from tests.test_inbox import ASSET_URL, NAME, REL
 from tests.test_sync import commit_for
 
 CAPTURE = "Renewals slip when the invoice is late.\n"
@@ -117,17 +117,12 @@ class TestAWriteUp:
         dex, item = written
         dex.write_up(item)
         result = dex.done()
-        assert (
-            dex.git("log", "-1", "--format=%B")
-            == f"run: a session back from a list of 1 write-up\n\n- {item}"
-        )
+        assert dex.git("log", "-1", "--format=%B") == f"run: work on 1 write-up\n\n- {item}"
         assert dex.pushed()
         assert dex.dirty == ""
         assert (result.jobs, result.exit_code) == ((), 0)
         assert f"- closed 1 write-up: `{item}`\n" in did(result)
-        assert (
-            "- committed the session's work as `run: a session back from a list of 1 write-up`\n"
-        ) in did(result)
+        assert ("- committed the session's work as `run: work on 1 write-up`\n") in did(result)
         assert result.report.endswith("\nNothing left to do.\n")
         assert dex.kept.handover is None
         assert dex.run().report == QUIET
@@ -343,7 +338,8 @@ class TestParked:
     """The source is all its item has, so there is nothing to write that up from."""
 
     ITEM = f"{TODAY}-walled-"
-    LEFT = "Nothing left to do; 1 parked source looked at and left; not written up, with nothing "
+    UNREAD = "not written up, because nothing of it could be read: "
+    LEFT = f"Nothing left to do; 1 parked source looked at and left; {UNREAD}"
 
     @pytest.fixture
     def parked(self, dex: World) -> World:
@@ -354,7 +350,7 @@ class TestParked:
 
     def assert_quiet(self, result: PassResult) -> None:
         """One line, which says what was left and names the item that leaves with nothing."""
-        assert result.report.startswith(f"{self.LEFT}fetched to write from: `{self.ITEM}")
+        assert result.report.startswith(f"{self.LEFT}`{self.ITEM}")
         assert result.report.endswith(f"` ({WALL}).\n")
         assert result.report.count("\n") == 1
 
@@ -362,7 +358,7 @@ class TestParked:
         result = parked.done()
         assert result.jobs == ()
         assert "1 parked source looked at and left" in result.report
-        assert f"fetched to write from: `{self.ITEM}" in result.report
+        assert f"{self.UNREAD}`{self.ITEM}" in result.report
         for _ in range(3):
             self.assert_quiet(parked.run())
         mark(parked.seams().context(), WALL, Status.MANUAL, reason="a page with no words on it")
@@ -390,6 +386,18 @@ class TestParked:
         assert subjects(parked.run()) == [WALL]
 
 
+class TestAPhotoBesideALinkNobodyCouldRead:
+    def test_its_item_is_written_up_from_the_photo(self, dex):
+        dex.driver = FakeDriver(fetch_fn=lambda _unit: WALLED)
+        dex.write("media/ab12cd/photo.jpg", "\x01photo")
+        dex.capture(f"---\nmedia: media/ab12cd/photo.jpg\n---\n\nWhat they charge: {WALL}\n")
+        assert set(kinds(dex.run())) == {JobKind.PARKED, JobKind.DESCRIBE}
+        result = dex.done()
+        assert set(kinds(result)) == {JobKind.WRITE_UP, JobKind.DESCRIBE}
+        assert "could not be read, which the digest is to say: " in result.report
+        assert "not written up" not in result.report
+
+
 class TestALinkLeftUnread:
     """An item's page led its session to a second link, which came back behind a paywall."""
 
@@ -397,7 +405,7 @@ class TestALinkLeftUnread:
     def followed(self, page: tuple[World, str]) -> tuple[World, str]:
         dex, item = page
         dex.driver = FakeDriver(fetch_fn=lambda _unit: WALLED)
-        dex.write_up(item, without=Missing.DIGEST)
+        record_pass(dex.seams().context(), item, "harvest")
         follow(dex, item)
         result = dex.done()
         assert (kinds(result), subjects(result)) == ([JobKind.PARKED], [TERMS])
@@ -408,22 +416,46 @@ class TestALinkLeftUnread:
         result = dex.done()
         assert (kinds(result), subjects(result)) == ([JobKind.WRITE_UP], [item])
         assert "1 parked source looked at and left" in result.report
+        assert f"  \u21b3 could not be read, which the digest is to say: {TERMS} (a paywall)\n" in (
+            result.report
+        )
         dex.write_up(item)
         result = dex.done()
         assert result.jobs == ()
         assert f"- closed 1 write-up: `{item}`" in did(result)
         assert dex.run().report == "Nothing left to do; 1 parked source looked at and left.\n"
 
-    def test_and_again_once_the_link_lands_after_all(self, followed):
+    @staticmethod
+    def by_hand(dex: World, item: str) -> None:
+        path = f"enrichment/{item}/web-saved.md"
+        dex.write(path, "What a renewal costs.\n")
+        mark(dex.seams().context(), TERMS, Status.DONE, path=path)
+
+    @staticmethod
+    def by_fetching_it(dex: World, item: str) -> None:
+        follow(dex, item)
+
+    @staticmethod
+    def by_the_next_pass(dex: World, _item: str) -> None:
+        mark(dex.seams().context(), TERMS, Status.QUEUED)
+
+    @pytest.mark.parametrize("without", [None, Missing.WIKI])
+    @pytest.mark.parametrize("land", [by_hand, by_fetching_it, by_the_next_pass])
+    def test_and_again_once_the_link_lands_later_that_day(self, followed, land, without):
+        """Its digest says the link could not be read, and no day tells the two apart."""
         dex, item = followed
         dex.done()
-        dex.write_up(item)
-        assert dex.done().jobs == ()
+        dex.write_up(item, without=without)
+        assert [job.missing for job in dex.done().jobs] == ([(without,)] if without else [])
         dex.driver = FakeDriver()
-        mark(dex.seams().context(), TERMS, Status.QUEUED)
-        dex.commit("asked for again")
+        land(dex, item)
+        dex.commit("the owner's evening")
         [job] = dex.run().jobs
         assert (job.subject, job.missing) == (item, (Missing.DIGEST, Missing.WIKI))
+        assert "could not be read" not in str(job.rows)
+        dex.write_up(item)
+        assert dex.done().jobs == ()
+        assert dex.run().report == QUIET
 
 
 class TestTheHealthCheck:
@@ -455,7 +487,7 @@ class TestTheHealthCheck:
     def test_a_failure_repaired_is_closed_and_one_left_is_left(self, failing):
         self.repair_one(failing)
         result = failing.done()
-        assert failing.subjects(1) == ["health check: repairs"]
+        assert failing.subjects(1) == ["health check: judged"]
         assert result.jobs == ()
         assert "- closed 1 health check finding: `" in did(result)
         assert "2026-12-20-gone-ab12cd" in did(result)
@@ -675,6 +707,15 @@ class TestAConflict:
 
 
 class TestASessionThatNeverCameBack:
+    def test_nor_did_one_that_stopped_with_jobs_still_listed(self, written):
+        """As its instructions have it, once it has taken each as far as it goes."""
+        dex, item = written
+        dex.done()
+        result = dex.run()
+        assert subjects(result) == [item]
+        assert "- the list given at 2026-12-22 05:41 UTC was not finished\n" in did(result)
+        assert "came back" not in result.report
+
     def test_nights_cut_short_count_no_try_and_say_when_each_list_was_given(self, written):
         """A usage limit, say, stops each before it has opened the item."""
         dex, item = written
@@ -682,7 +723,7 @@ class TestASessionThatNeverCameBack:
             dex.next_day()
             result = dex.run()
             assert subjects(result) == [item]
-            assert f"- the list given at 2026-12-{day} 05:41 UTC never came back\n" in did(result)
+            assert f"- the list given at 2026-12-{day} 05:41 UTC was not finished\n" in did(result)
             assert "listed before; still missing: a digest, " in result.report
         assert dex.kept.tries == ()
         assert dex.kept.set_aside == ()
@@ -694,6 +735,7 @@ class TestASessionThatNeverCameBack:
         dex.commit("a dead session's commit")
         result = dex.run()
         assert result.jobs == ()
+        assert "was not finished" not in result.report
         assert f"- closed 1 write-up: `{item}`" in did(result)
 
     def test_what_it_left_uncommitted_is_listed_then_committed_and_checked(self, written):
@@ -702,7 +744,7 @@ class TestASessionThatNeverCameBack:
         dex.next_day()
         found = dex.run()
         assert kinds(found) == [JobKind.LEFTOVERS]
-        assert f"never came back: write-up {item}" in found.report
+        assert f"was not finished: write-up {item}" in found.report
         result = dex.done()
         assert dex.subjects(1) == ["recovered: files left by an earlier run"]
         assert f"- closed 1 write-up: `{item}`" in did(result)
@@ -719,11 +761,11 @@ class TestASessionThatNeverCameBack:
         result = dex.done()
         assert result.exit_code == 1
         assert f"- write-up `{item}`\n" in section(result.report, "Not checked: ")
-        assert dex.subjects(1) == ["run: a session back from a list of 1 write-up"]
+        assert dex.subjects(1) == ["run: work on 1 write-up"]
         own_git(dex.root, "remote", "set-url", "origin", origin)
         result = dex.run()
         assert subjects(result) == [item]
-        assert "never came back" not in result.report
+        assert "was not finished" not in result.report
         assert dex.kept.tries == ()
 
 
@@ -945,7 +987,7 @@ class TestWhatWillNotRead:
         result = dex.done()
         assert result.jobs == ()
         assert dex.git("log", "-1", "--format=%B") == (
-            f"run: a session back from a list of 1 write-up, 1 repair\n\n- {item}\n- {path}"
+            f"run: work on 1 write-up, 1 repair\n\n- {item}\n- {path}"
         )
         assert f"- closed 1 write-up: `{item}`" in did(result)
 
@@ -1066,10 +1108,7 @@ class TestWhatGitLfsIsToHold:
     PHOTO = "media/ab12cd/photo.jpg"
     POINTER = "version https://git-lfs.github.com/spec/v1"
     BYTES = "\x01photo" * 50_000
-
-    @staticmethod
-    def no_filter(dex: World) -> bool:
-        return git_output(dex.root, ["config", "--get", "filter.lfs.clean"]) is None
+    SENDS_LFS = 'git lfs pre-push "$@"'
 
     def leave_a_photo(self, written: tuple[World, str]) -> tuple[World, str]:
         """Have the session write its item up, and save a photo beside it."""
@@ -1078,22 +1117,22 @@ class TestWhatGitLfsIsToHold:
         dex.write(self.PHOTO, self.BYTES)
         return dex, item
 
+    @pytest.mark.parametrize("staged", [False, True])
     @pytest.mark.parametrize("back", [True, False])
     def test_a_clone_it_was_never_set_up_in_has_it_set_up_before_anything_goes_in(
-        self, written, back
+        self, written, back, staged
     ):
         dex, _ = self.leave_a_photo(written)
         dex.install_git_lfs()
-        assert self.no_filter(dex)
+        if staged:
+            dex.own_git(dex.root, "add", "-A")
         result = dex.run(back=back)
-        assert (
-            "- set git-lfs up in this clone, which had no filter for the files it holds\n"
-        ) in did(result)
+        assert "- set git-lfs up in this clone, and pulled the files it holds\n" in did(result)
         if not back:
             assert kinds(result) == [JobKind.LEFTOVERS]
             result = dex.done()
             assert "git-lfs" not in result.report
-        assert result.jobs == ()
+        assert (result.jobs, result.exit_code) == ((), 0)
         assert dex.stored(self.PHOTO) == self.POINTER
         assert (dex.pushed(), dex.dirty) == (True, "")
 
@@ -1103,133 +1142,148 @@ class TestWhatGitLfsIsToHold:
         assert "git-lfs" not in result.report
         assert lfs.stored(self.PHOTO) == self.POINTER
 
-    @pytest.mark.parametrize("was_set_up", [False, True])
-    def test_on_a_machine_without_it_the_photo_is_named_and_everything_else_goes_on(
-        self, written, was_set_up
-    ):
-        """A scheduled run whose PATH leaves it out still has its filter and its hooks."""
-        dex, item = self.leave_a_photo(written)
-        if was_set_up:
-            dex.set_up_git_lfs()
-            dex.uninstall_git_lfs()
-        dex.capture_beside_it("Invoices go out on Fridays.\n")
-        result = dex.done()
-        assert kinds(result) == [JobKind.WRITE_UP]
-        assert f"- closed 1 write-up: `{item}`" in did(result)
-        assert (
-            "- git-lfs is not on this machine, so until it is these are not committed: "
-            f"`{self.PHOTO}`\n"
-        ) in section(result.report, "For the owner")
-        assert (dex.pushed(), dex.dirty) == (True, f"?? {self.PHOTO}")
-        assert result.exit_code == 0
-        for _ in range(4):
-            assert JobKind.REPAIR not in kinds(dex.done())
-        assert self.PHOTO in dex.run().report
-
-    def test_a_photo_the_session_staged_there_keeps_no_pull_back(self, written, phone):
-        """A merge that conflicts is refused over anything staged, whatever is in it."""
-        dex, _ = self.leave_a_photo(written)
-        dex.own_git(dex.root, "add", "-A")
-        phone.push(PAGE, "Theirs.\n")
-        dex.write(PAGE, "Ours.\n")
-        assert kinds(dex.done()) == [JobKind.CONFLICT]
-        assert self.PHOTO not in dex.git("ls-tree", "-r", "--name-only", "HEAD").splitlines()
-        dex.write(PAGE, "Both.\n")
-        dex.own_git(dex.root, "add", "-A")
-        assert dex.done().jobs == ()
-        assert (dex.pushed(), dex.dirty) == (True, f"?? {self.PHOTO}")
-
-    def test_and_goes_in_once_it_is_there(self, written):
-        dex, _ = self.leave_a_photo(written)
-        dex.done()
-        dex.set_up_git_lfs()
-        assert kinds(dex.run()) == [JobKind.LEFTOVERS]
-        assert dex.done().jobs == ()
-        assert dex.stored(self.PHOTO) == self.POINTER
-        assert dex.pushed()
-
-    def test_a_photo_fetched_again_there_stops_no_pass(self, lfs):
-        """Git asks the filter of a file it knows whenever that has changed on disk."""
-        lfs.write(self.PHOTO, self.BYTES)
-        lfs.commit("a photo")
-        lfs.uninstall_git_lfs()
-        lfs.write(self.PHOTO, self.BYTES.swapcase())
-        lfs.capture_beside_it(CAPTURE)
-        result = lfs.run()
-        assert (kinds(result), result.exit_code) == ([JobKind.WRITE_UP], 0)
-        assert self.PHOTO in section(result.report, "For the owner")
-        assert lfs.pushed()
-
-    def test_a_push_that_would_leave_the_origin_a_pointer_to_nothing_waits(self, lfs):
-        lfs.write(self.PHOTO, self.BYTES)
-        lfs.commit("a photo", push=False)
-        lfs.uninstall_git_lfs()
-        result = lfs.run()
-        assert result.exit_code == 1
-        assert "git-lfs" in section(result.report, "What went wrong")
-        assert not lfs.pushed()
-        (lfs.root.parent / "bin/git-lfs").symlink_to(GIT_LFS)
-        lfs.run()
-        assert lfs.pushed()
-
     @pytest.fixture
-    def unfit(self, written) -> tuple[World, str]:
-        """A clone whose own config nothing can be written to."""
-        dex, item = self.leave_a_photo(written)
+    def cloned(self, lfs: World) -> World:
+        """A clone made with no git-lfs, which has its files as pointers, on a machine with it."""
+        lfs.write(self.PHOTO, self.BYTES)
+        lfs.write("media/ab12cd/second.jpg", self.BYTES[1:])
+        lfs.commit("two photos")
+        lfs.install_git_lfs()
+        shutil.rmtree(lfs.root / "media/ab12cd")
+        shutil.rmtree(lfs.root / ".git/lfs")
+        lfs.own_git(lfs.root, "checkout", "-q", "--", "media")
+        assert (lfs.root / self.PHOTO).read_text().startswith(self.POINTER)
+        return lfs
+
+    def test_the_files_it_has_as_pointers_are_whole_before_anything_reads_them(self, cloned):
+        seen = []
+
+        def fetch(_unit: object) -> Refused:
+            seen.append((cloned.root / self.PHOTO).read_text())
+            return WALLED
+
+        cloned.driver = FakeDriver(fetch_fn=fetch)
+        cloned.capture("https://example.test/pricing\n")
+        result = cloned.run()
+        assert "- set git-lfs up in this clone, and pulled the files it holds\n" in did(result)
+        assert seen == [self.BYTES]
+        assert (result.exit_code, cloned.dirty) == (0, "")
+
+    def test_one_the_session_took_out_stays_out(self, cloned):
+        (cloned.root / self.PHOTO).unlink()
+        assert cloned.done().jobs == ()
+        assert cloned.files_in() == {self.PHOTO: "D"}
+        assert (cloned.root / "media/ab12cd/second.jpg").read_text() == self.BYTES[1:]
+        assert cloned.dirty == ""
+
+    def test_files_that_cannot_be_pulled_are_said_and_stop_nothing(self, cloned):
+        shutil.rmtree(cloned.root.parent / "origin.git/lfs")
+        cloned.capture(CAPTURE)
+        result = cloned.run()
+        assert (kinds(result), result.exit_code) == ([JobKind.WRITE_UP], 0)
+        assert "- set git-lfs up in this clone\n" in did(result)
+        assert (
+            "- not every file git-lfs holds could be pulled, so some here are only its pointers: "
+        ) in section(result.report, "What went wrong")
+        assert cloned.dirty == ""
+
+    @pytest.fixture(params=["with no filter", "with the filter", "in a folder of theirs"])
+    def hooked(self, written, request) -> tuple[World, Path]:
+        """A clone whose owner has a pre-push hook, which git-lfs will not replace."""
+        dex, _ = self.leave_a_photo(written)
+        hook = dex.pre_push
+        if request.param == "in a folder of theirs":
+            dex.set_up_git_lfs()
+            hook = dex.root.parent / "hooks/pre-push"
+            dex.own_git(dex.root, "config", "core.hooksPath", str(hook.parent))
+        else:
+            dex.install_git_lfs()
+        executable(hook, "#!/bin/sh\n# not git lfs pre-push: this one runs the checks\nexit 0\n")
+        if request.param == "with the filter":
+            with pytest.raises(CalledProcessError):
+                dex.own_git(dex.root, "lfs", "install", "--local")
+        return dex, hook
+
+    @pytest.mark.parametrize("back", [True, False])
+    def test_an_owners_hook_that_sends_it_nothing_is_a_repair_that_stops_the_pass(
+        self, hooked, back
+    ):
+        """Pushed past it, a photo leaves the origin a pointer to a file it was never sent."""
+        dex, hook = hooked
+        head, dirty, theirs = dex.head, dex.dirty, hook.read_text()
+        dex.capture_beside_it(CAPTURE)
+        result = dex.run(back=back)
+        [job] = result.jobs
+        assert (job.kind, job.subject, job.stands) == (JobKind.REPAIR, "git-lfs", True)
+        assert job.rows[0].get("details", [])[0] == (
+            "the run could not set it up in this clone, and it said: Hook already exists: pre-push"
+        )
+        assert "- nothing was synced, fetched, committed or pushed\n" in result.report
+        assert (dex.head, dex.dirty, hook.read_text()) == (head, dirty, theirs)
+        assert "origin/main" in dex.git("log", "-1", "--format=%D")
+
+    def test_once_their_hook_sends_what_it_holds_it_is_set_up(self, hooked):
+        """Though git-lfs goes on saying that it could not be."""
+        dex, hook = hooked
+        dex.done()
+        hook.write_text(f"#!/bin/sh\ncat | {self.SENDS_LFS} || exit 1\n")
+        # What an install that failed on the hook left, where it left anything.
+        with pytest.raises(CalledProcessError):
+            dex.own_git(dex.root, "lfs", "install", "--local")
+        result = dex.done()
+        assert "- closed 1 repair: `git-lfs`\n" in did(result)
+        assert (result.jobs, dex.stored(self.PHOTO)) == ((), self.POINTER)
+        assert dex.pushed()
+        sent = dex.root.parent / "origin.git/lfs/objects"
+        assert [file.read_text() for file in sent.rglob("*") if file.is_file()] == [self.BYTES]
+
+    def test_where_its_settings_cannot_be_written_that_is_the_same_repair(self, written):
+        dex, _ = self.leave_a_photo(written)
         dex.install_git_lfs()
         (dex.root / ".git/config.lock").touch()
-        return dex, item
-
-    def test_where_it_cannot_be_set_up_that_is_a_repair_and_stops_nothing(self, unfit):
-        dex, item = unfit
-        result = dex.done()
-        [job] = result.jobs
-        assert (job.kind, job.subject) == (JobKind.REPAIR, "git-lfs")
-        [failed, fix, waits] = job.rows[0].get("details", [])
-        assert failed.startswith("the run could not set it up in this clone: ")
-        assert "config" in failed
-        assert "`git lfs install --local`" in fix
-        assert waits == f"not committed until then: `{self.PHOTO}`"
-        assert f"- closed 1 write-up: `{item}`" in did(result)
-        assert (dex.pushed(), dex.dirty) == (True, f"?? {self.PHOTO}")
+        head = dex.head
+        for _ in range(4):
+            result = dex.done()
+            assert subjects(result) == ["git-lfs"]
+        assert "it said: warning: error running " in result.report
+        assert (dex.head, len(issues_filed(dex))) == (head, 1)
         (dex.root / ".git/config.lock").unlink()
         result = dex.done()
         assert result.jobs == ()
-        assert "- closed 1 repair: `git-lfs`\n" in did(result)
         assert dex.stored(self.PHOTO) == self.POINTER
 
-    def test_a_repair_nobody_makes_is_set_aside_with_the_photo_still_named(self, unfit):
-        dex, _ = unfit
+    @pytest.mark.parametrize("back", [True, False])
+    def test_on_a_machine_without_it_the_pass_ends_there_with_a_line_for_the_owner(
+        self, written, back
+    ):
+        """A scheduled run whose PATH leaves it out still has its filter and its hook."""
+        dex, item = self.leave_a_photo(written)
+        head, dirty = dex.head, dex.dirty
+        dex.uninstall_git_lfs()
+        dex.capture_beside_it("Invoices go out on Fridays.\n")
         for _ in range(4):
-            result = dex.done()
-        assert result.jobs == ()
-        assert "- repair `git-lfs`, still missing: git-lfs set up in the clone\n" in result.report
-        [line] = [one for one in result.report.splitlines() if one.startswith("- git-lfs ")]
-        assert line.startswith("- git-lfs could not be set up in this clone (")
-        assert line.endswith(f": `{self.PHOTO}`")
+            result = dex.run(back=back)
+            assert (result.jobs, result.exit_code) == ((), 1)
+            assert section(result.report, "For the owner").startswith(
+                "\n\n- git-lfs is not on this machine, "
+            )
+            assert "What went wrong" not in result.report
+            assert f"- write-up `{item}`\n" in section(result.report, "Not checked: ")
+        assert (dex.head, dex.dirty) == (head, dirty)
+        assert (dex.kept.tries, dex.kept.set_aside, issues_filed(dex)) == ((), (), [])
 
-    def test_a_photo_another_machine_took_in_comes_as_its_pointer(self, lfs, phone):
-        lfs.uninstall_git_lfs()
-        pointer = f"{self.POINTER}\noid sha256:{'0' * 64}\nsize 9\n"
-        phone.push(self.PHOTO, pointer)
-        assert lfs.run().report == QUIET
-        assert (lfs.root / self.PHOTO).read_text() == pointer
-        assert lfs.run().report == QUIET
-
-    def test_a_staged_file_waits_on_the_release_until_it_is_there(self, dex):
-        dex.capture(f"---\nasset: {ASSET_URL}\nname: {NAME}\n---\n\nThe signed renewal.\n")
-        result = dex.run()
-        assert result.jobs == ()
-        assert (
-            "so until it is these are not committed: 1 staged file still on the inbox release\n"
-        ) in result.report
-        assert "What went wrong" not in result.report
-        assert (dex.github.downloads, dex.github.deleted) == (0, [])
+    def test_and_the_next_with_it_carries_on(self, written):
+        dex, item = self.leave_a_photo(written)
+        dex.uninstall_git_lfs()
+        dex.done()
+        dex.stand_in_for_git_lfs()
         dex.set_up_git_lfs()
-        result = dex.run()
-        assert "- brought in 1 staged file\n" in did(result)
-        assert JobKind.WRITE_UP in kinds(result)
-        assert dex.stored(REL) == self.POINTER
+        found = dex.run()
+        assert kinds(found) == [JobKind.LEFTOVERS]
+        assert f"came back, and is not checked yet: write-up {item}\n" in found.report
+        result = dex.done()
+        assert f"- closed 1 write-up: `{item}`" in did(result)
+        assert (result.jobs, dex.stored(self.PHOTO)) == ((), self.POINTER)
 
 
 class TestDoneWithNothingToAnswerFor:
@@ -1239,7 +1293,7 @@ class TestDoneWithNothingToAnswerFor:
         assert result.jobs == ()
         assert (
             "- no list was open, so what is in the tree is taken for this session's work\n"
-            "- committed the session's work as `run: the work a session left`\n"
+            "- committed the session's work as `run: a session's work`\n"
         ) in did(result)
         assert dex.pushed()
 
@@ -1298,13 +1352,13 @@ class TestANewReleaseDuringDone:
         dex.write_up(item)
         dex.tag = "v0.4.0"
         assert run_pass(dex.instance, dex.seams(), back=True) is None
-        assert dex.subjects(1) == ["run: a session back from a list of 1 write-up"]
+        assert dex.subjects(1) == ["run: work on 1 write-up"]
         dex.tag = PIN
         write_pin(dex.root, PIN, commit_for(PIN))
         result = dex.run()
         assert result.jobs == ()
         assert f"- closed 1 write-up: `{item}`" in did(result)
-        assert "never came back" not in result.report
+        assert "was not finished" not in result.report
 
 
 class TestTheMemory:

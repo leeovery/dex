@@ -2333,25 +2333,6 @@ class TestGitLfs:
         if shutil.which("git-lfs") is None:
             pytest.skip("git-lfs is not installed")
 
-    @pytest.fixture
-    def set_up(self, on_the_machine: None, instance: Path, own_git) -> None:  # noqa: ARG002 — ordered after it
-        own_git(instance, "lfs", "install", "--local")
-        # git-lfs copies its files straight to an origin on disk, where it is one by its URL.
-        origin = (instance.parent / "origin.git").as_uri()
-        own_git(instance, "remote", "set-url", "origin", origin)
-
-    @pytest.fixture
-    def taken_away(self, set_up: None, no_git_lfs: None) -> None:
-        """Set up in the clone, and since gone from the PATH, as a scheduled run's may be."""
-
-    @pytest.fixture
-    def no_git_lfs(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        git = shutil.which("git")
-        assert git is not None
-        (tmp_path / "bin").mkdir()
-        (tmp_path / "bin/git").symlink_to(git)
-        monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:/usr/bin:/bin")
-
     @pytest.mark.usefixtures("on_the_machine")
     def test_it_is_set_up_once_the_clone_has_its_filter_and_requires_it(self, instance, own_git):
         repo = Git(instance)
@@ -2361,22 +2342,54 @@ class TestGitLfs:
         own_git(instance, "config", "--local", "filter.lfs.required", "false")
         assert repo.lfs() is Lfs.UNSET
 
-    @pytest.mark.usefixtures("taken_away")
-    def test_a_filter_with_no_program_is_no_git_lfs(self, instance):
+    @pytest.mark.usefixtures("on_the_machine")
+    @pytest.mark.parametrize(
+        ("hook", "sends"),
+        [
+            ('git lfs pre-push "$@"', True),
+            ('make check || exit 1\n  printf "%s" "$refs" | git-lfs pre-push "$@" || exit 1', True),
+            ("[ $# -gt 0 ] && git lfs pre-push origin url", True),
+            ("  # git lfs pre-push is run by make\nmake check", False),
+            ("make check", False),
+        ],
+    )
+    @pytest.mark.parametrize("folder", [".git/hooks", "of-theirs"])
+    def test_and_the_hook_git_runs_sends_what_it_holds(
+        self, instance, own_git, hook, sends, folder
+    ):
+        """Whoever wrote that hook, and wherever the owner's config has git look for it."""
+        repo = Git(instance)
+        repo.set_up_lfs()
+        own_git(instance, "config", "core.hooksPath", folder)
+        there = instance / folder / "pre-push"
+        executable(there, hook)
+        assert repo.lfs() is (Lfs.SET_UP if sends else Lfs.UNSET)
+        repo.set_up_lfs()
+        assert repo.lfs() is (Lfs.SET_UP if sends else Lfs.UNSET)
+        there.chmod(0o644)
+        assert repo.lfs() is Lfs.UNSET
+        there.unlink()
+        assert repo.lfs() is Lfs.UNSET
+
+    def test_a_filter_with_no_program_is_no_git_lfs(self, instance, own_git, tmp_path, monkeypatch):
+        """Set up in the clone, and since gone from the PATH, as a scheduled run's may be."""
+        git = shutil.which("git")
+        assert git is not None
+        (tmp_path / "bin").mkdir()
+        (tmp_path / "bin/git").symlink_to(git)
+        monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:/usr/bin:/bin")
+        own_git(instance, "config", "filter.lfs.clean", "git-lfs clean -- %f")
+        own_git(instance, "config", "filter.lfs.required", "true")
+        executable(instance / ".git/hooks/pre-push", 'git lfs pre-push "$@"')
         assert Git(instance).lfs() is Lfs.ABSENT
 
     @pytest.mark.usefixtures("on_the_machine")
-    def test_only_a_file_with_content_of_its_own_would_go_in_whole(self, instance):
+    def test_only_a_file_with_content_of_its_own_is_refused(self, instance):
         (instance / "media/shot.jpg").write_text(f"{POINTER}oid sha256:0\nsize 1\n")
         (instance / "media/empty").touch()
         (instance / "media/link").symlink_to("clip.mp4")
-        repo = Git(instance)
-        asked = ["media/clip.mp4", "media/shot.jpg", "media/empty", "media/link", "media/gone"]
-        assert repo.stored_whole([*asked, "lens.md"]) == {"media/clip.mp4"}
-        assert repo.stored_whole([]) == frozenset()
-        repo.commit("the rest", asked[1:])
-        repo.set_up_lfs()
-        assert repo.stored_whole(asked) == frozenset()
+        paths = ["media/shot.jpg", "media/empty", "media/link"]
+        assert Git(instance).commit("the rest", paths) is not None
 
     @pytest.mark.usefixtures("on_the_machine")
     def test_no_commit_takes_one_in_whole(self, instance):
@@ -2414,8 +2427,6 @@ class TestGitLfs:
         repo.fetch()
         assert repo.merge().conflicts == ("media/clip.mp4",)
         (instance / "media/clip.mp4").write_bytes(b"\x00\xff video")
-        [why] = repo.unsettled(["media/clip.mp4"]).values()
-        assert "for git-lfs" in why
         with pytest.raises(GitError, match="for git-lfs"):
             repo.finish_merge("settled", ["media/clip.mp4"])
         repo.set_up_lfs()
@@ -2423,9 +2434,8 @@ class TestGitLfs:
         assert repo.changes() == ()
 
     @pytest.mark.usefixtures("on_the_machine")
-    @pytest.mark.parametrize("since", [True, False])
     def test_nor_one_staged_beside_the_conflict_while_it_was_settled(
-        self, instance, laptop, own_git, since
+        self, instance, laptop, own_git
     ):
         """Which `git add -A` does, and a merge is committed with all that is staged."""
         shutil.rmtree(instance / "media")
@@ -2435,65 +2445,31 @@ class TestGitLfs:
         (instance / "media/clip.mp4").write_bytes(b"\x00\xff video")
         os.utime(instance / "media/clip.mp4", (0, 0))
         own_git(instance, "add", "-A")
-        if since:
-            repo.set_up_lfs()
+        with pytest.raises(GitError, match=r"for git-lfs, .*: media/clip\.mp4"):
+            repo.finish_merge("settled", ["lens.md"])
+        repo.set_up_lfs()
         repo.finish_merge("settled", ["lens.md"])
         assert said(instance, "show", "HEAD:lens.md") == "Both.\n"
-        if since:
-            assert said(instance, "cat-file", "blob", "HEAD:media/clip.mp4").startswith(POINTER)
-            assert repo.changes() == ()
-        else:
-            assert "media" not in said(instance, "ls-tree", "--name-only", "HEAD")
-            assert states(repo) == {"media/clip.mp4": PathState.UNTRACKED}
+        assert said(instance, "cat-file", "blob", "HEAD:media/clip.mp4").startswith(POINTER)
+        assert repo.changes() == ()
 
-    @pytest.mark.usefixtures("taken_away")
-    def test_a_machine_without_it_commits_and_pushes_all_else(self, instance):
-        """The clone's filter and its hooks each name a program that is not there."""
-        (instance / "lens.md").write_text("More.\n")
-        repo = Git(instance).without_lfs()
-        assert repo.stored_whole(["media/clip.mp4"]) == {"media/clip.mp4"}
-        repo.commit("more", ["lens.md"])
-        assert repo.push().outcome is PushOutcome.PUSHED
-        assert states(repo) == {"media/clip.mp4": PathState.UNTRACKED}
-
-    @pytest.mark.usefixtures("set_up")
-    def test_it_looks_at_and_leaves_one_that_changed_there(self, instance, request):
-        Git(instance).commit("a clip")
-        request.getfixturevalue("no_git_lfs")
-        # Of the length it was, so git has to read it to tell that it changed.
-        (instance / "media/clip.mp4").write_bytes(b"\x00\xff VIDEO")
-        with pytest.raises(GitError):
-            Git(instance).changes()
-        repo = Git(instance).without_lfs()
-        assert states(repo) == {"media/clip.mp4": PathState.MODIFIED}
-        (instance / "lens.md").write_text("More.\n")
-        repo.commit("more", ["lens.md"])
-        assert states(repo) == {"media/clip.mp4": PathState.MODIFIED}
-
-    @pytest.mark.usefixtures("set_up")
-    def test_it_pushes_no_pointer_to_a_file_the_origin_was_never_sent(self, instance, request):
-        Git(instance).commit("a clip")
-        request.getfixturevalue("no_git_lfs")
-        push = Git(instance).without_lfs().push()
-        assert push.outcome is PushOutcome.UNREACHABLE
-        assert "git-lfs" in push.said
-
-    @pytest.mark.usefixtures("no_git_lfs")
-    def test_a_hook_of_the_owners_own_still_has_its_say(self, instance):
-        executable(instance / ".git/hooks/pre-push", "echo 'not today' >&2\nexit 1")
-        (instance / "lens.md").write_text("More.\n")
-        repo = Git(instance).without_lfs()
-        repo.commit("more", ["lens.md"])
-        assert "not today" in repo.push().said
-
-    @pytest.mark.usefixtures("taken_away")
-    def test_what_git_was_told_from_the_environment_stands(self, instance, monkeypatch):
-        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-        monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
-        monkeypatch.setenv("GIT_CONFIG_VALUE_0", "Margaret Ellis")
-        (instance / "lens.md").write_text("More.\n")
-        Git(instance).without_lfs().commit("more", ["lens.md"])
-        assert said(instance, "log", "-1", "--format=%an") == "Margaret Ellis\n"
+    @pytest.mark.usefixtures("on_the_machine")
+    def test_pulling_makes_each_pointer_its_file_and_brings_back_none_that_went(
+        self, instance, own_git
+    ):
+        own_git(instance, "remote", "set-url", "origin", (instance.parent / "origin.git").as_uri())
+        clip, shot = instance / "media/clip.mp4", instance / "media/shot.jpg"
+        shot.write_bytes(b"\x00\xff photo")
+        repo = Git(instance)
+        repo.set_up_lfs()
+        repo.commit("a clip and a shot")
+        repo.push()
+        shutil.rmtree(instance / ".git/lfs")
+        clip.write_text(said(instance, "cat-file", "blob", "HEAD:media/clip.mp4"))
+        shot.unlink()
+        repo.pull_lfs()
+        assert clip.read_bytes() == b"\x00\xff video"
+        assert states(repo) == {"media/shot.jpg": PathState.DELETED}
 
 
 class TestAddedBy:

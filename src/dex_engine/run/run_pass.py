@@ -106,13 +106,12 @@ class _Pass:
     work was committed under. ``reckonings`` are what each step made of the
     jobs it found, ``tally`` what they came to once the pass had its list,
     and ``closed`` what a session's word alone closed. ``refused`` are the
-    captures no item can be made of. ``lfs`` is whether git-lfs takes in the
-    files it is to hold, ``lfs_now`` that this pass set it up,
-    ``lfs_trouble`` what stood in the way, and ``for_lfs`` what is not
-    committed for want of it. ``unfiled_before`` is what earlier passes
-    could not file, ``filed`` says what became of what this one did, and
-    ``unchecked`` are the jobs handed out that it ended too early to check,
-    as ``cut_short`` says it may have.
+    captures no item can be made of. ``unfiled_before`` is what earlier
+    passes could not file, ``filed`` says what became of what this one did,
+    and ``unchecked`` are the jobs handed out that it ended too early to
+    check, as ``cut_short`` says it may have. ``git_lfs`` is what it did to
+    set git-lfs up, where it had to, and ``owner`` what it has for the
+    owner alone to act on.
     """
 
     instance: Instance
@@ -139,10 +138,8 @@ class _Pass:
     worked_on: tuple[memory.Job, ...] | None = None
     its_work: str | None = None
     closed: tuple[memory.Job, ...] = ()
-    lfs: Lfs = Lfs.SET_UP
-    lfs_now: bool = False
-    lfs_trouble: str = ""
-    for_lfs: tuple[str, ...] = ()
+    git_lfs: str | None = None
+    owner: list[str] = field(default_factory=list)
     refused: list[Job] = field(default_factory=list)
     reckonings: list[Reckoning] = field(default_factory=list)
     tally: Tally | None = None
@@ -197,13 +194,13 @@ def run_pass(
 
 
 def _take_steps(p: _Pass) -> None:
-    """Take each step in turn, until one ends the pass with a job or fails it."""
+    """Take each step in turn, until one ends the pass, with a job or without."""
     try:
         for step in _STEPS:
             stopping = step(p)
             if stopping:
                 _stop(p, stopping)
-            if stopping or p.resumed:
+            if p.cut_short or p.resumed:
                 break
     except Exception as e:  # noqa: BLE001 — the pass's one edge: what fails is reported, never a traceback
         p.cut_short = True
@@ -233,7 +230,6 @@ def _end_early(p: _Pass) -> None:
             _count_the_tries(p)
         if not p.failed:
             _file_what_ran_out(p, p.instance.cache_dir)
-        _see_what_waits_for_lfs(p)
     except (OSError, GitError) as e:
         p.failed = True
         p.wrong.append(one_line(str(e)))
@@ -263,17 +259,6 @@ def _any(*kinds: JobKind) -> Callable[[memory.Job], bool]:
     return lambda one: one.kind in kinds
 
 
-def _uncommitted(p: _Pass) -> dict[str, Change]:
-    """What is uncommitted, but for the files no commit may take in until git-lfs holds them."""
-    found = tree.uncommitted(p.seams.git)
-    kept_out = _kept_out(p, found)
-    return {path: change for path, change in found.items() if path not in kept_out}
-
-
-def _kept_out(p: _Pass, paths: Iterable[str]) -> frozenset[str]:
-    return frozenset() if p.lfs is Lfs.SET_UP else p.seams.git.stored_whole(paths)
-
-
 # ---------------------------------------------------------------------------
 # A session back from its list
 # ---------------------------------------------------------------------------
@@ -296,35 +281,46 @@ def _open_the_memory(p: _Pass) -> tuple[Job, ...]:
     return ()
 
 
-# Where a capture's file goes, which the instance's attributes give git-lfs.
-_A_MEDIA_FILE = "media/000000/a"
+def _ready_git_lfs(p: _Pass) -> tuple[Job, ...]:
+    """See that git-lfs takes in what it is to hold, before anything is written.
 
-
-def _set_up_lfs(p: _Pass) -> tuple[Job, ...]:
-    """Have git-lfs take in what it is to hold, before anything is committed.
-
-    A clone made before git-lfs was on its machine has no filter for it, and
-    commits a video whole. Where git-lfs is not on the machine at all, the
-    pass does without: nobody can install it in a run with nobody there.
+    Without it a video goes into history whole, and for good, or the origin
+    gets a pointer to a file it was never sent.
     """
     git = p.seams.git
-    if not git.for_lfs([_A_MEDIA_FILE]):
+    found = git.lfs()
+    if found is Lfs.ABSENT:
+        p.failed = p.cut_short = True
+        p.owner.append(_NO_GIT_LFS)
         return ()
-    p.lfs = git.lfs()
-    if p.lfs is Lfs.ABSENT:
-        p.seams = dataclasses.replace(p.seams, git=git.without_lfs())
-    if p.lfs is Lfs.UNSET:
+    if found is Lfs.UNSET:
         _begin(p, "Setting git-lfs up")
-        try:
-            git.set_up_lfs()
-        except GitError as e:
-            p.lfs_trouble = one_line(e.said)
-        p.lfs = git.lfs()
-        p.lfs_now = p.lfs is Lfs.SET_UP
-    if p.lfs is not Lfs.SET_UP and not git.merging():
-        # Staged, one would keep the pass from a pull that conflicts, whatever is in it.
-        p.seams.git.unstage(_kept_out(p, tree.uncommitted(p.seams.git)))
-    return ()
+        said = git.set_up_lfs()
+        if git.lfs() is not Lfs.SET_UP:
+            return _still_owed(p, [jobs.unfit_for_lfs(said)])
+        _pull_from_git_lfs(p)
+    return _still_owed(p, (), lambda one: one.subject == jobs.GIT_LFS)
+
+
+_NO_GIT_LFS = (
+    "git-lfs is not on this machine, or not on the PATH this run was given, and no run does "
+    "anything without it: nothing was synced, fetched, committed or pushed. Once it is there, "
+    "the next run carries on"
+)
+
+
+def _pull_from_git_lfs(p: _Pass) -> None:
+    """Bring in the files that stood here as pointers, before anything reads one."""
+    p.git_lfs = "set git-lfs up in this clone"
+    try:
+        p.seams.git.pull_lfs()
+    except GitError as e:
+        p.wrong.append(
+            "not every file git-lfs holds could be pulled, so some here are only its pointers: "
+            f"{e.said.splitlines()[0]}"
+        )
+    else:
+        p.git_lfs += ", and pulled the files it holds"
 
 
 def _settle_the_conflict(p: _Pass) -> tuple[Job, ...]:
@@ -375,7 +371,7 @@ def _take_the_sessions_work(p: _Pass) -> tuple[Job, ...]:
     if not p.back:
         return ()
     _begin(p, "Taking in the session's work")
-    found = _uncommitted(p)
+    found = tree.uncommitted(p.seams.git)
     unread = (*state.unreadable(p.instance), *state.unreadable_among(p.instance, found))
     if unread:
         repairs = [jobs.unreadable_state(one, holds_up=_SESSIONS_WORK) for one in unread]
@@ -423,7 +419,7 @@ def _look_at_the_checkout(p: _Pass) -> tuple[Job, ...]:
         for path, quoted in git.in_conflict().items()
     }
     _remember(p, in_conflict=tuple(in_conflict.values()))
-    found = _uncommitted(p)
+    found = tree.uncommitted(p.seams.git)
     job = jobs.astray(
         p.instance,
         wrong,
@@ -502,7 +498,7 @@ def _anomalies_of(migration: AppliedMigration) -> list[str]:
 
 def _stop_at_leftovers(p: _Pass) -> tuple[Job, ...]:
     _begin(p, "Looking for work left uncommitted")
-    found = _uncommitted(p)
+    found = tree.uncommitted(p.seams.git)
     filed = found.get(_ISSUES_FILED)
     if filed is not None and filed.state is not PathState.DELETED:
         # Only the engine writes it, and whatever it files after a session's
@@ -646,10 +642,8 @@ def _bring_in_staged_files(p: _Pass) -> tuple[Job, ...]:
     only copies.
     """
     _begin(p, "Bringing in staged files")
-    waiting = _staged_files(p)
-    if waiting and p.lfs is not Lfs.SET_UP:
-        return ()
     if p.push_refused is not None:
+        waiting = sum(map(_still_staged, p.instance.inbox_dir.glob("*.md")))
         if waiting:
             p.wrong.append(
                 f"{kernel.plural(waiting, 'staged file')} not brought in, because none is "
@@ -721,10 +715,6 @@ def _take_in_captures(p: _Pass) -> tuple[Job, ...]:
 def _settled_capture(instance: Instance, one: memory.Job) -> bool:
     """Whether ``one`` is a capture that is gone from the inbox, which is what settles it."""
     return one.kind == JobKind.CAPTURE and not (instance.root / one.subject).exists()
-
-
-def _staged_files(p: _Pass) -> int:
-    return sum(map(_still_staged, p.instance.inbox_dir.glob("*.md")))
 
 
 def _still_staged(capture: Path) -> bool:
@@ -991,31 +981,13 @@ def _list_jobs(p: _Pass) -> tuple[Job, ...]:
     p.left = what_is_left(_context(p), p.enriched, p.remembered)
     left = dict.fromkeys((*p.remembered.left, *p.left.judged))
     _remember(p, writing=p.left.writing, left=tuple(left))
-    p.jobs += _still_owed(p, [*p.left.jobs, *_unfit_for_lfs(p)], _any(*_ON_DISK))
+    p.jobs += _still_owed(p, p.left.jobs, _any(*_ON_DISK))
     return ()
 
 
 _ON_DISK = frozenset(
     {JobKind.WRITE_UP, JobKind.READ, JobKind.DESCRIBE, JobKind.PARKED, JobKind.REPAIR}
 )
-
-
-def _unfit_for_lfs(p: _Pass) -> list[Job]:
-    """What a clone git-lfs could not be set up in holds up, for a session to mend."""
-    _see_what_waits_for_lfs(p)
-    if p.lfs is not Lfs.UNSET or not p.for_lfs:
-        return []
-    return [jobs.unfit_for_lfs(p.lfs_trouble, p.for_lfs)]
-
-
-def _see_what_waits_for_lfs(p: _Pass) -> None:
-    """Name what is committed nowhere until git-lfs can hold it."""
-    if p.lfs is Lfs.SET_UP:
-        return
-    kept_out = sorted(_kept_out(p, tree.uncommitted(p.seams.git)))
-    staged = _staged_files(p)
-    release = f"{kernel.plural(staged, 'staged file')} still on the inbox release"
-    p.for_lfs = (*map(kernel.code, kept_out), *([release] if staged else []))
 
 
 def _count_the_tries(p: _Pass) -> tuple[Job, ...]:
@@ -1071,7 +1043,7 @@ def _push_the_rest(p: _Pass) -> tuple[Job, ...]:
 
 _STEPS: tuple[Callable[[_Pass], tuple[Job, ...]], ...] = (
     _open_the_memory,
-    _set_up_lfs,
+    _ready_git_lfs,
     _settle_the_conflict,
     _look_at_the_checkout,
     _stop_at_conflict_markers,
@@ -1119,8 +1091,7 @@ def _holding_changes(
 
 def _commit(p: _Pass, subject: str, named: Iterable[str] = ()) -> None:
     """Commit what the pass holds, if anything of it changed."""
-    ours = p.held - _kept_out(p, p.held)
-    if ours and p.seams.git.commit(_message(subject, named), sorted(ours)) is not None:
+    if p.held and p.seams.git.commit(_message(subject, named), sorted(p.held)) is not None:
         p.committed += 1
     p.held.clear()
 
@@ -1299,8 +1270,8 @@ def _sections(left: Sequence[Job]) -> list[dict[str, object]]:
 
 def _did(p: _Pass) -> list[str]:
     done = _said_of_lists(p)
-    if p.lfs_now:
-        done.append("set git-lfs up in this clone, which had no filter for the files it holds")
+    if p.git_lfs is not None:
+        done.append(p.git_lfs)
     done += [] if p.synced is None else _synced(p.synced)
     brought_in = _brought_in(p.inbox)
     if brought_in:
@@ -1333,8 +1304,8 @@ def _said_of_lists(p: _Pass) -> list[str]:
         said.append(f"committed the session's work as {kernel.code(p.its_work)}")
     # Uncommitted files are listed with every list they may belong to.
     if not any(job.kind in {JobKind.BRANCH, JobKind.LEFTOVERS} for job in p.jobs):
-        times = dict.fromkeys(one.at for made in p.reckonings for one in made.unanswered)
-        said += [f"the list given at {jobs.utc_minute(at)} never came back" for at in times]
+        times = dict.fromkeys(one.at for made in p.reckonings for one in made.unfinished)
+        said += [f"the list given at {jobs.utc_minute(at)} was not finished" for at in times]
     return said
 
 
@@ -1377,19 +1348,7 @@ def _committed(p: _Pass) -> list[str]:
 
 
 def _for_the_owner(p: _Pass) -> list[str]:
-    return [*_for_want_of_lfs(p), *_inbox_notes(p)]
-
-
-def _for_want_of_lfs(p: _Pass) -> list[str]:
-    """What is committed nowhere, where no job says so: git-lfs is missing, or was given up on."""
-    if not p.for_lfs or any(job.subject == jobs.GIT_LFS for job in p.jobs):
-        return []
-    why = (
-        "git-lfs is not on this machine"
-        if p.lfs is Lfs.ABSENT
-        else f"git-lfs could not be set up in this clone ({p.lfs_trouble})"
-    )
-    return [f"{why}, so until it is these are not committed: {', '.join(p.for_lfs)}"]
+    return [*p.owner, *_inbox_notes(p)]
 
 
 def _inbox_notes(p: _Pass) -> list[str]:
@@ -1405,7 +1364,6 @@ def _went_wrong(p: _Pass) -> list[str]:
     return [
         *([one_line(release_check)] if release_check else []),
         *(_inbox_failure(one) for one in p.inbox.failures if f"inbox/{one.capture}" not in listed),
-        *([p.lfs_trouble] if p.lfs_now and p.lfs_trouble else []),
         *(() if p.enriched is None else _troubles(p.enriched)),
         *p.wrong,
         *_unlanded(p),

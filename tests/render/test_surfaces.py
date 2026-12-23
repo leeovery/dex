@@ -1838,7 +1838,7 @@ class TestRunReport:
             },
         ]
         named = (
-            "not written up, with nothing fetched to write from: "
+            "not written up, because nothing of it could be read: "
             "`2026-12-20-a-ab12cd` (https://a.example.test), "
             "`2026-12-21-b-cd34ef` (https://b.example.test, https://c.test)"
         )

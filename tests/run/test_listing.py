@@ -5,6 +5,7 @@ import datetime
 import itertools
 import json
 import shutil
+from collections.abc import Mapping, Sequence
 
 import pytest
 
@@ -94,7 +95,10 @@ def url_of(item: str, place: int) -> str:
     return f"https://example.test/{item}/{place}"
 
 
-def add_item(instance: Instance, item: str, *urls: str) -> None:
+PHOTO = "media/ab12cd/photo.jpg"
+
+
+def add_item(instance: Instance, item: str, *urls: str, media: Sequence[str] = ()) -> None:
     corpus.write_item(
         instance.corpus_dir / "2026" / f"{item}.md",
         corpus.CorpusItem(
@@ -105,6 +109,7 @@ def add_item(instance: Instance, item: str, *urls: str) -> None:
             date=TODAY,
             urls=list(urls),
             kinds=["web"],
+            media=list(media),
             body="Renewals slip.\n",
         ),
     )
@@ -188,16 +193,44 @@ def test_every_item_not_written_up_is_a_job_or_waits_on_something_named(
             assert (url_of(item, place) in said) == (name not in settled), (mix, name)
 
 
+def hold_nothing(instance: Instance, items: Mapping[str, Sequence[str]]) -> None:
+    """Leave each item with its note and whatever landed."""
+
+
+def hold_a_photo(instance: Instance, items: Mapping[str, Sequence[str]]) -> None:
+    (instance.root / PHOTO).parent.mkdir(parents=True)
+    (instance.root / PHOTO).write_bytes(b"\x01photo")
+    for item, mix in items.items():
+        add_item(instance, item, *(url_of(item, n) for n in range(len(mix))), media=[PHOTO])
+
+
+def hold_a_description(instance: Instance, items: Mapping[str, Sequence[str]]) -> None:
+    for item in items:
+        (instance.enrichment_dir / item).mkdir(parents=True, exist_ok=True)
+        (instance.enrichment_dir / item / "media-1.md").write_text("A price list.\n")
+
+
+def lose_a_photo(instance: Instance, items: Mapping[str, Sequence[str]]) -> None:
+    hold_a_photo(instance, items)
+    (instance.root / PHOTO).unlink()
+
+
+@pytest.mark.parametrize("hold", [hold_nothing, hold_a_photo, hold_a_description, lose_a_photo])
 @pytest.mark.parametrize("provider", [False, True])
 @pytest.mark.parametrize("media", list(MediaFetch))
 def test_nor_is_one_forgotten_once_what_is_parked_was_looked_at_and_left(
-    instance, items, media, provider
+    instance, items, media, provider, hold
 ):
-    """An item is a job, or waits on something named, or is named with what was left."""
+    """An item is a job, or waits on something named, or is named with what was left.
+
+    One is a job once there is anything of it to read, wherever that is.
+    """
+    hold(instance, items)
+    held = hold in {hold_a_photo, hold_a_description}
     before = left(instance, media=media, provider=provider)
     remembered = Memory(left=looked_at(before))
     found = left(instance, media=media, provider=provider, remembered=remembered)
-    write_ups = subjects(found, JobKind.WRITE_UP)
+    write_ups = {job.subject: job for job in found.jobs if job.kind is JobKind.WRITE_UP}
     unread = {one.item: set(one.urls) for one in found.unread}
     said = subjects(found, JobKind.READ) | {url for wait in found.waits for url in wait.urls}
     settled = CLOSED | TO_JUDGE | (RESTS if media is MediaFetch.NONE else set())
@@ -205,11 +238,18 @@ def test_nor_is_one_forgotten_once_what_is_parked_was_looked_at_and_left(
         in_the_way = {url_of(item, place) for place, name in enumerate(mix) if name not in settled}
         were_left = {url_of(item, place) for place, name in enumerate(mix) if name in TO_JUDGE}
         assert in_the_way <= said, mix
-        nothing_read = were_left and not LANDED.intersection(mix)
+        nothing_read = were_left and not held and not LANDED.intersection(mix)
         assert (item in write_ups) == (not in_the_way and not nothing_read), mix
         assert unread.get(item, set()) == (
             were_left if nothing_read and not in_the_way else set()
         ), mix
+        if item in write_ups:
+            [_, *details] = write_ups[item].rows[0].get("details", [])
+            assert {
+                f"could not be read, which the digest is to say: {url} ({STATES[name]['reason']})"
+                for url, name in ((url_of(item, n), name) for n, name in enumerate(mix))
+                if url in were_left
+            } == set(details), mix
 
 
 class TestASourceLeft:
@@ -242,7 +282,18 @@ class TestASourceLeft:
 
     def test_is_taken_as_left_where_it_stood_before_runs_were_remembered(self, item):
         found = self.found(item, begun=TODAY + ONE_DAY)
-        assert self.ITEM in subjects(found, JobKind.WRITE_UP)
+        [write_up] = [job for job in found.jobs if job.kind is JobKind.WRITE_UP]
+        assert write_up.subject == self.ITEM
+        assert f"could not be read, which the digest is to say: {self.LINK} (a paywall)" in (
+            write_up.rows[0].get("details", [])
+        )
+
+    def test_is_not_said_to_be_unread_where_an_earlier_copy_of_it_stands(self, item):
+        add_unit(item, self.ITEM, self.LINK, **STATES["done"])
+        add_unit(item, self.ITEM, self.LINK, **STATES["manual"], rerun=True)
+        found = self.found(item, *looked_at(self.found(item)))
+        [write_up] = [job for job in found.jobs if job.kind is JobKind.WRITE_UP]
+        assert "could not be read" not in str(write_up.rows)
 
     def test_holds_it_back_again_once_something_about_it_changed(self, item):
         was = looked_at(self.found(item))
