@@ -528,6 +528,21 @@ class TestTheCheckout:
         assert said == "a merge was started and not finished / captures arrive on `main`"
         assert "- **lens.md** · `unmerged`" in result.report
 
+    def test_a_conflict_an_earlier_pass_met_is_remembered_beside_this_ones(
+        self, dex, phone, own_git
+    ):
+        """A rebase stops once for each commit that conflicts, and git tells only of the last."""
+        before = memory.InConflict(path="lens.md", quoted=())
+        memory.write(dex.instance.cache_dir, memory.Memory(begun=YESTERDAY, in_conflict=(before,)))
+        phone.push(PAGE, "Theirs.\n")
+        dex.write(PAGE, "Ours.\n")
+        dex.commit("ours", push=False)
+        own_git(dex.root, "fetch", "-q")
+        with pytest.raises(CalledProcessError):
+            own_git(dex.root, "merge", "-q", "origin/main")
+        dex.run()
+        assert [one.path for one in dex.kept.in_conflict] == ["lens.md", PAGE]
+
     def test_an_instance_whose_origin_is_empty_pushes_its_first_branch(self, dex, own_git):
         own_git(dex.root.parent, "init", "-q", "--bare", "first.git")
         own_git(dex.root, "remote", "set-url", "origin", str(dex.root.parent / "first.git"))
