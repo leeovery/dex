@@ -11,6 +11,7 @@ from dex_engine import enrich
 from dex_engine.directives import append_done
 from dex_engine.directives import log_path as directives_log
 from dex_engine.exclude import run_exclude
+from dex_engine.gitread import git_output
 from dex_engine.migrations import AppliedMigration
 from dex_engine.pipeline.issues import MEMORY_FILE
 from dex_engine.pipeline.run import fetch_urls, mark
@@ -25,6 +26,7 @@ from tests.conftest import FakeDriver
 from tests.directives.conftest import make_directive
 from tests.pipeline.test_issues import FakeGh
 from tests.run.conftest import (
+    GIT_LFS,
     NOW,
     PAGE,
     PIN,
@@ -37,7 +39,7 @@ from tests.run.conftest import (
     World,
     kinds,
 )
-from tests.test_inbox import ASSET_URL, NAME, FakeGithub
+from tests.test_inbox import ASSET_URL, NAME, REL
 from tests.test_sync import commit_for
 
 CAPTURE = "Renewals slip when the invoice is late.\n"
@@ -54,12 +56,12 @@ and the reporter's fuller note never leaves the instance.
 - engine: 0.3.0
 - verb: run
 - date: 2026-12-22
-- expected: a session finishes a job within three handovers
-- observed: a job of the kind 'write-up' was handed out three times, unfinished
-- fingerprint: fp-c8d1adc48cbb
+- expected: a session finishes a job within three tries
+- observed: a job of the kind 'write-up' was tried three times, unfinished
+- fingerprint: fp-a7a69a6d77ce
 
 steps:
-1. each handover ended with the job still owed and nothing about it changed
+1. each time, the session came back with nothing on its list changed
 2. still missing after the third: a harvest pass, a digest, a place in the taxonomy, a wiki pass"""
 
 
@@ -115,12 +117,17 @@ class TestAWriteUp:
         dex, item = written
         dex.write_up(item)
         result = dex.done()
-        assert dex.git("log", "-1", "--format=%B") == f"run: write up 1 item\n\n- {item}"
+        assert (
+            dex.git("log", "-1", "--format=%B")
+            == f"run: a session back from a list of 1 write-up\n\n- {item}"
+        )
         assert dex.pushed()
         assert dex.dirty == ""
         assert (result.jobs, result.exit_code) == ((), 0)
         assert f"- closed 1 write-up: `{item}`\n" in did(result)
-        assert "- committed the session's work as `run: write up 1 item`\n" in did(result)
+        assert (
+            "- committed the session's work as `run: a session back from a list of 1 write-up`\n"
+        ) in did(result)
         assert result.report.endswith("\nNothing left to do.\n")
         assert dex.kept.handover is None
         assert dex.run().report == QUIET
@@ -224,10 +231,45 @@ class TestThreeTries:
             )
         assert len(issues_filed(dex)) == 1
 
-    def test_each_time_before_that_says_how_often_it_was_handed_out(self, written):
+    def test_each_time_before_that_says_how_often_it_was_tried(self, written):
         dex, _ = written
         for said in ("once", "twice"):
-            assert f"handed out {said} before; still missing: a digest, " in dex.done().report
+            assert f"tried {said} before; still missing: a digest, " in dex.done().report
+
+    def test_captures_worked_two_at_a_time_are_never_given_up_on(self, dex):
+        """Each session does what it can of a long list, and says nothing against the rest."""
+        for number in range(9):
+            dex.capture(f"Renewal {number} slips.\n", f"20261222-05000{number}.md")
+        waiting = subjects(dex.run())
+        assert len(waiting) == 9
+        while waiting:
+            for item in waiting[:2]:
+                dex.write_up(item)
+            result = dex.done()
+            assert subjects(result) == waiting[2:]
+            assert dex.kept.tries == ()
+            waiting = waiting[2:]
+        assert issues_filed(dex) == []
+
+    def test_what_was_set_aside_is_named_by_a_pass_that_ends_before_it_can_look(self, written):
+        dex, item = written
+        self.third(dex)
+        dex.write(PAGE, "Half a page.\n")
+        result = dex.run()
+        assert kinds(result) == [JobKind.LEFTOVERS]
+        assert f"- write-up `{item}`\n" in section(result.report, "Not checked: ")
+
+    def test_what_was_set_aside_comes_back_with_a_new_release(self, written):
+        """The issue filed over it may have been fixed there, and its tries start again."""
+        dex, item = written
+        self.third(dex)
+        assert dex.run().jobs == ()
+        newer = dataclasses.replace(dex.seams(), engine_version="0.4.0")
+        result = dex.run(newer)
+        assert subjects(result) == [item]
+        assert "tried" not in result.report
+        assert dex.kept.set_aside == ()
+        assert subjects(dex.run(newer)) == [item]
 
     def test_a_new_source_landing_brings_it_back(self, page):
         dex, item = page
@@ -251,10 +293,10 @@ class TestThreeTries:
         self.third(dex)
         [created] = issues_filed(dex)
         [searched] = dex.gh.of("list")
-        assert searched[searched.index("--search") + 1] == "fp-c8d1adc48cbb in:title"
+        assert searched[searched.index("--search") + 1] == "fp-a7a69a6d77ce in:title"
         assert created[created.index("--title") + 1] == (
-            "[observed] run: expected a session finishes a job within three handovers; observed "
-            "a job of the kind 'write-up' was handed out three times, unfinished fp-c8d1adc48cbb"
+            "[observed] run: expected a session finishes a job within three tries; observed "
+            "a job of the kind 'write-up' was tried three times, unfinished fp-a7a69a6d77ce"
         )
         assert created[created.index("--body") + 1] == ISSUE
 
@@ -298,7 +340,10 @@ class TestThreeTries:
 
 
 class TestParked:
-    LEFT = "Nothing left to do; 1 parked source looked at and left.\n"
+    """The source is all its item has, so there is nothing to write that up from."""
+
+    ITEM = f"{TODAY}-walled-"
+    LEFT = "Nothing left to do; 1 parked source looked at and left; not written up, with nothing "
 
     @pytest.fixture
     def parked(self, dex: World) -> World:
@@ -307,12 +352,19 @@ class TestParked:
         assert kinds(dex.run()) == [JobKind.PARKED]
         return dex
 
+    def assert_quiet(self, result: PassResult) -> None:
+        """One line, which says what was left and names the item that leaves with nothing."""
+        assert result.report.startswith(f"{self.LEFT}fetched to write from: `{self.ITEM}")
+        assert result.report.endswith(f"` ({WALL}).\n")
+        assert result.report.count("\n") == 1
+
     def test_one_left_is_off_every_list_until_its_reason_changes(self, parked):
         result = parked.done()
         assert result.jobs == ()
         assert "1 parked source looked at and left" in result.report
+        assert f"fetched to write from: `{self.ITEM}" in result.report
         for _ in range(3):
-            assert parked.run().report == self.LEFT
+            self.assert_quiet(parked.run())
         mark(parked.seams().context(), WALL, Status.MANUAL, reason="a page with no words on it")
         parked.commit("healed")
         assert subjects(parked.run()) == [WALL]
@@ -329,13 +381,49 @@ class TestParked:
     def test_a_first_pass_takes_what_stood_before_it_as_left(self, parked):
         (parked.instance.cache_dir / memory.MEMORY_FILE).unlink()
         parked.next_day()
-        assert parked.run().report == self.LEFT
+        self.assert_quiet(parked.run())
         parked.capture("https://example.test/another\n")
         assert subjects(parked.run()) == ["https://example.test/another"]
 
     def test_and_what_was_parked_that_day_as_new(self, parked):
         (parked.instance.cache_dir / memory.MEMORY_FILE).unlink()
         assert subjects(parked.run()) == [WALL]
+
+
+class TestALinkLeftUnread:
+    """An item's page led its session to a second link, which came back behind a paywall."""
+
+    @pytest.fixture
+    def followed(self, page: tuple[World, str]) -> tuple[World, str]:
+        dex, item = page
+        dex.driver = FakeDriver(fetch_fn=lambda _unit: WALLED)
+        dex.write_up(item, without=Missing.DIGEST)
+        follow(dex, item)
+        result = dex.done()
+        assert (kinds(result), subjects(result)) == ([JobKind.PARKED], [TERMS])
+        return dex, item
+
+    def test_its_item_is_written_up_from_the_page_that_landed(self, followed):
+        dex, item = followed
+        result = dex.done()
+        assert (kinds(result), subjects(result)) == ([JobKind.WRITE_UP], [item])
+        assert "1 parked source looked at and left" in result.report
+        dex.write_up(item)
+        result = dex.done()
+        assert result.jobs == ()
+        assert f"- closed 1 write-up: `{item}`" in did(result)
+        assert dex.run().report == "Nothing left to do; 1 parked source looked at and left.\n"
+
+    def test_and_again_once_the_link_lands_after_all(self, followed):
+        dex, item = followed
+        dex.done()
+        dex.write_up(item)
+        assert dex.done().jobs == ()
+        dex.driver = FakeDriver()
+        mark(dex.seams().context(), TERMS, Status.QUEUED)
+        dex.commit("asked for again")
+        [job] = dex.run().jobs
+        assert (job.subject, job.missing) == (item, (Missing.DIGEST, Missing.WIKI))
 
 
 class TestTheHealthCheck:
@@ -485,11 +573,11 @@ class TestAConflict:
         head = dex.head
         [job] = dex.done().jobs
         assert job.rows == (
-            {"name": PAGE, "details": ["settled, and committed once the rest are"]},
+            {"name": PAGE, "details": ["holds no conflict markers: see that both sides are in it"]},
             {"name": self.OTHER, "details": ["still holds conflict markers"]},
         )
         assert job.notes[-1] == (
-            "handed out once before; still missing: a merge with no path left in conflict"
+            "listed before, and changed since; still missing: a merge with no path left in conflict"
         )
         assert Git(dex.root).merging()
         assert dex.head == head
@@ -538,7 +626,7 @@ class TestAConflict:
         for again in (dex.done, dex.run):
             result = again()
             assert kinds(result) == [JobKind.CONFLICT]
-            assert "the merge was committed with these still in conflict" in result.report
+            assert "the conflict was called settled with these still in it" in result.report
         assert not dex.pushed()
         dex.write(PAGE, "Both.\n")
         assert dex.done().jobs == ()
@@ -587,17 +675,18 @@ class TestAConflict:
 
 
 class TestASessionThatNeverCameBack:
-    def test_the_next_days_pass_counts_a_try_and_says_when_the_list_was_given(self, written):
+    def test_nights_cut_short_count_no_try_and_say_when_each_list_was_given(self, written):
+        """A usage limit, say, stops each before it has opened the item."""
         dex, item = written
-        dex.next_day()
-        result = dex.run()
-        assert subjects(result) == [item]
-        assert (
-            "- the list given at 2026-12-22 05:41 UTC never came back, which counts as a try at "
-            "each job on it still owed\n"
-        ) in did(result)
-        assert "handed out once before; still missing: a digest, " in result.report
-        assert [one.count for one in dex.kept.tries] == [1]
+        for day in range(22, 28):
+            dex.next_day()
+            result = dex.run()
+            assert subjects(result) == [item]
+            assert f"- the list given at 2026-12-{day} 05:41 UTC never came back\n" in did(result)
+            assert "listed before; still missing: a digest, " in result.report
+        assert dex.kept.tries == ()
+        assert dex.kept.set_aside == ()
+        assert issues_filed(dex) == []
 
     def test_what_it_had_finished_is_closed_all_the_same(self, written):
         dex, item = written
@@ -621,13 +710,6 @@ class TestASessionThatNeverCameBack:
         assert result.jobs == ()
         assert dex.kept == dataclasses.replace(dex.kept, handover=None, carried=(), tries=())
 
-    def test_two_that_died_and_one_that_did_nothing_are_three(self, written):
-        dex, _ = written
-        dex.run()
-        dex.run()
-        assert dex.done().jobs == ()
-        assert len(issues_filed(dex)) == 1
-
     def test_done_cut_short_is_no_second_try_and_what_it_took_in_counts(self, written, own_git):
         """The network goes as the session comes back, and the next day's pass finds its work."""
         dex, item = written
@@ -637,7 +719,7 @@ class TestASessionThatNeverCameBack:
         result = dex.done()
         assert result.exit_code == 1
         assert f"- write-up `{item}`\n" in section(result.report, "Not checked: ")
-        assert dex.subjects(1) == ["run: write up 1 item"]
+        assert dex.subjects(1) == ["run: a session back from a list of 1 write-up"]
         own_git(dex.root, "remote", "set-url", "origin", origin)
         result = dex.run()
         assert subjects(result) == [item]
@@ -706,7 +788,8 @@ class TestLeftovers:
         assert "- the files left uncommitted were settled\n" in did(result)
         assert left.pushed()
 
-    def test_one_the_owners_own_rules_hide_is_committed_with_them(self, dex, own_git, tmp_path):
+    def test_one_the_owners_own_rules_hide_is_committed_with_them(self, lfs, own_git, tmp_path):
+        dex = lfs
         (tmp_path / "excludes").write_text("*.zip\n")
         own_git(dex.root, "config", "--global", "core.excludesFile", str(tmp_path / "excludes"))
         dex.write("media/ab12cd/a.zip", "zip")
@@ -714,24 +797,11 @@ class TestLeftovers:
         assert dex.done().jobs == ()
         assert dex.files_in() == {"media/ab12cd/a.zip": "A"}
 
-    def test_those_nobody_settles_are_filed_and_still_listed(self, left):
-        for _ in range(2):
+    def test_those_no_session_comes_back_from_are_listed_and_never_filed(self, left):
+        for _ in range(4):
             assert kinds(left.run()) == [JobKind.LEFTOVERS]
-        assert issues_filed(left) == []
-        for _ in range(3):
-            result = left.run()
-            assert kinds(result) == [JobKind.LEFTOVERS]
-            # Not even the record of what was filed is written over them.
-            assert left.dirty == f"?? {PAGE}"
-        [created] = issues_filed(left)
-        assert "the kind 'uncommitted files' was" in created[created.index("--title") + 1]
-        assert left.kept.set_aside == ()
-
-    def test_those_that_change_between_are_another_try_each_time(self, left):
-        for words in "abc":
-            left.write(PAGE, f"{words}\n")
-            left.run()
         assert left.kept.tries == ()
+        assert left.gh.calls == []
 
 
 class TestTheCheckout:
@@ -762,12 +832,97 @@ class TestTheCheckout:
         assert f"- closed 1 write-up: `{item}`" in did(result)
 
 
+class TestAConflictOfTheOwnersOwn:
+    """One a session is given as a checkout to put right, whatever of git's stopped in it."""
+
+    @pytest.fixture(params=["stash", "merge", "rebase"])
+    def stopped(self, request, dex: World, phone: Phone) -> World:
+        phone.push(PAGE, "Theirs.\n")
+        dex.write(PAGE, "Ours.\n")
+        match request.param:
+            case "stash":
+                dex.own_git(dex.root, "stash", "push", "-q", "--include-untracked")
+                dex.own_git(dex.root, "pull", "-q")
+                # A file of the owner's kept aside would not go over one now tracked.
+                dex.write(PAGE, "Ours.\n")
+                dex.own_git(dex.root, "stash", "drop", "-q")
+                dex.own_git(dex.root, "stash", "push", "-q")
+                dex.write(PAGE, "Theirs, and more.\n")
+                dex.commit("theirs, and more")
+                stopping = ["stash", "pop"]
+            case "merge":
+                dex.commit("ours", push=False)
+                stopping = ["pull", "-q", "--no-rebase"]
+            case _:
+                dex.commit("ours", push=False)
+                stopping = ["pull", "-q", "--rebase"]
+        with pytest.raises(CalledProcessError):
+            dex.own_git(dex.root, *stopping)
+        assert kinds(dex.run()) == [JobKind.BRANCH]
+        return dex
+
+    def finish(self, dex: World, *, commit: bool) -> None:
+        """Do as a session does that takes git's word for it that all is settled."""
+        dex.own_git(dex.root, "add", "-A")
+        if Git(dex.root).merging():
+            dex.own_git(dex.root, "commit", "-q", "--no-edit")
+        elif (dex.root / ".git/rebase-merge").exists():
+            dex.own_git(dex.root, "-c", "core.editor=true", "rebase", "--continue")
+        elif commit:
+            dex.own_git(dex.root, "commit", "-q", "-m", "settled")
+
+    @pytest.mark.parametrize("commit", [True, False])
+    def test_one_kept_with_its_markers_is_given_out_again_and_never_pushed(self, stopped, commit):
+        """Git calls a file settled once it is added, whatever is in it."""
+        self.finish(stopped, commit=commit)
+        for again in (stopped.done, stopped.run):
+            result = again()
+            assert (kinds(result), result.jobs[0].rows) == (
+                [JobKind.CONFLICT],
+                ({"name": PAGE, "details": ["still holds conflict markers"]},),
+            )
+            assert "the conflict was called settled with these still in it" in result.report
+        assert "<<<<<<<" not in stopped.stored(PAGE, "origin/main")
+        stopped.write(PAGE, "Both.\n")
+        result = stopped.done()
+        assert result.jobs == ()
+        assert (stopped.pushed(), stopped.dirty) == (True, "")
+        assert stopped.stored(PAGE) == "Both."
+        assert stopped.kept.in_conflict == ()
+
+    def test_one_settled_is_done_with(self, stopped):
+        stopped.write(PAGE, "Both.\n")
+        self.finish(stopped, commit=True)
+        result = stopped.done()
+        assert result.jobs == ()
+        assert "- the checkout was put right\n" in did(result)
+        assert (stopped.pushed(), stopped.stored(PAGE)) == (True, "Both.")
+
+    def test_a_page_that_quoted_a_conflict_before_may_quote_it_still(self, dex, phone):
+        quote = "<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> main\n"
+        phone.push(PAGE, f"Theirs.\n\n{quote}")
+        dex.write(PAGE, f"Ours.\n\n{quote}")
+        dex.commit("ours", push=False)
+        with pytest.raises(CalledProcessError):
+            dex.own_git(dex.root, "pull", "-q", "--no-rebase")
+        assert kinds(dex.run()) == [JobKind.BRANCH]
+        dex.write(PAGE, f"Both.\n\n{quote}")
+        self.finish(dex, commit=True)
+        assert dex.done().jobs == ()
+        assert dex.pushed()
+
+
 class TestWhatWillNotRead:
     @pytest.mark.parametrize(
         ("path", "text"),
         [
             ("state/passes.jsonl", "{torn\n"),
             ("state/taxonomy.json", "{torn"),
+            ("state/issue-reports.jsonl", "{torn\n"),
+            (
+                "state/exclusions.tsv",
+                "<<<<<<< HEAD\na\tgone\n=======\nb\tgone\n>>>>>>> origin/main\n",
+            ),
             ("state/digests/2026-12-20-a-call-ab12cd.md", "no frontmatter\n"),
             ("corpus/2026/2026-12-20-a-call-ab12cd.md", "no frontmatter\n"),
         ],
@@ -790,7 +945,7 @@ class TestWhatWillNotRead:
         result = dex.done()
         assert result.jobs == ()
         assert dex.git("log", "-1", "--format=%B") == (
-            f"run: write up 1 item, repair 1 file\n\n- {item}\n- {path}"
+            f"run: a session back from a list of 1 write-up, 1 repair\n\n- {item}\n- {path}"
         )
         assert f"- closed 1 write-up: `{item}`" in did(result)
 
@@ -799,6 +954,8 @@ class TestWhatWillNotRead:
         dex.commit("a torn line")
         for _ in range(5):
             assert kinds(dex.done()) == [JobKind.REPAIR]
+            # Not even the record of what was filed is committed over it.
+            assert dex.dirty == ""
         assert len(issues_filed(dex)) == 1
         assert "End the run here" in dex.done().report
 
@@ -811,6 +968,40 @@ class TestWhatWillNotRead:
             result = dex.done()
         assert result.jobs == ()
         assert f"- repair `{path}`, still missing: a file that reads\n" in result.report
+
+
+class TestTheRecordOfWhatWasFiled:
+    """The engine alone writes it, whichever command of the session's filed something."""
+
+    LINE = '{"fingerprint": "fp-1", "action": "filed", "engine": "0.3.0", "date": "2026-12-22"}\n'
+    RECORD = f"state/{MEMORY_FILE}"
+
+    def test_one_a_session_left_uncommitted_stops_nothing(self, dex):
+        """Filed after its last pass, it would else be the next run's leftover."""
+        dex.capture(CAPTURE)
+        dex.write(self.RECORD, self.LINE)
+        result = dex.run()
+        assert kinds(result) == [JobKind.WRITE_UP]
+        assert dex.files_in("HEAD~1") == {self.RECORD: "A"}
+        assert dex.subjects(2)[1] == "run: record the issues filed"
+        assert (dex.pushed(), dex.dirty) == (True, "")
+
+    def test_beside_what_somebody_left_it_is_no_part_of_that(self, dex):
+        dex.write(self.RECORD, self.LINE)
+        dex.write(PAGE, "Half a page.\n")
+        [job] = dex.run().jobs
+        assert [row["name"] for row in job.rows] == [PAGE]
+        assert dex.dirty == f"?? {PAGE}"
+
+    def test_a_torn_one_is_to_be_repaired_and_is_not_committed(self, dex):
+        dex.write(self.RECORD, "{torn\n")
+        head = dex.head
+        [job] = dex.run().jobs
+        assert (job.kind, job.subject) == (JobKind.REPAIR, self.RECORD)
+        assert (dex.head, dex.dirty) == (head, f"?? {self.RECORD}")
+        dex.write(self.RECORD, self.LINE)
+        assert dex.done().jobs == ()
+        assert dex.pushed()
 
 
 class TestWhatAMigrationLeft:
@@ -831,18 +1022,17 @@ class TestWhatAMigrationLeft:
         assert f"- closed 1 migration anomaly: `{said}`\n" in did(result)
         assert dex.kept.anomalies == ()
 
-    def test_one_no_session_comes_back_from_is_set_aside_and_the_pass_goes_on(self, dex):
-        """It stops every pass, so nothing would be taken in until it was closed."""
+    def test_one_no_session_comes_back_from_is_listed_until_one_does(self, dex):
+        said = "migration 22: two items share an id"
         memory.write(
             dex.instance.cache_dir,
-            memory.Memory(begun=YESTERDAY, anomalies=("migration 22: two items share an id",)),
+            memory.Memory(begun=YESTERDAY, engine=VERSION, anomalies=(said,)),
         )
         dex.capture(CAPTURE)
-        for _ in range(3):
-            assert kinds(dex.run()) == [JobKind.ANOMALY]
-        result = dex.run()
-        assert kinds(result) == [JobKind.WRITE_UP]
-        assert "- migration anomaly `migration 22: two items share an id`" in result.report
+        for _ in range(4):
+            assert subjects(dex.run()) == [said]
+        assert dex.gh.calls == []
+        assert kinds(dex.done()) == [JobKind.WRITE_UP]
 
 
 class TestCaptures:
@@ -870,43 +1060,176 @@ class TestCaptures:
         )
 
 
-class TestAFileLfsWillNotTake:
-    @pytest.fixture
-    def unset(self, dex: World) -> World:
-        """A clone git-lfs was never set up in, so git takes a file in whole."""
-        dex.github = FakeGithub(lfs_ok=False)
-        dex.capture(f"---\nasset: {ASSET_URL}\nname: {NAME}\n---\n\nThe signed renewal.\n")
-        return dex
+class TestWhatGitLfsIsToHold:
+    """History keeps whatever goes in for good, so a photo goes in as a pointer or not at all."""
 
-    def test_it_is_a_job_saying_what_to_run_and_done_brings_the_file_in(self, unset, tmp_path):
-        (tmp_path / "bin/git-lfs").write_text("#!/bin/sh\necho git-lfs/3.7.0\n")
-        (tmp_path / "bin/git-lfs").chmod(0o755)
-        result = unset.run()
-        assert [(job.kind, job.subject) for job in result.jobs] == [(JobKind.REPAIR, "git-lfs")]
+    PHOTO = "media/ab12cd/photo.jpg"
+    POINTER = "version https://git-lfs.github.com/spec/v1"
+    BYTES = "\x01photo" * 50_000
+
+    @staticmethod
+    def no_filter(dex: World) -> bool:
+        return git_output(dex.root, ["config", "--get", "filter.lfs.clean"]) is None
+
+    def leave_a_photo(self, written: tuple[World, str]) -> tuple[World, str]:
+        """Have the session write its item up, and save a photo beside it."""
+        dex, item = written
+        dex.write_up(item)
+        dex.write(self.PHOTO, self.BYTES)
+        return dex, item
+
+    @pytest.mark.parametrize("back", [True, False])
+    def test_a_clone_it_was_never_set_up_in_has_it_set_up_before_anything_goes_in(
+        self, written, back
+    ):
+        dex, _ = self.leave_a_photo(written)
+        dex.install_git_lfs()
+        assert self.no_filter(dex)
+        result = dex.run(back=back)
         assert (
-            "- **git-lfs**\n  ↳ run `git lfs install --local` at the instance's root\n"
-            "  ↳ 1 staged file waiting on the inbox release"
+            "- set git-lfs up in this clone, which had no filter for the files it holds\n"
+        ) in did(result)
+        if not back:
+            assert kinds(result) == [JobKind.LEFTOVERS]
+            result = dex.done()
+            assert "git-lfs" not in result.report
+        assert result.jobs == ()
+        assert dex.stored(self.PHOTO) == self.POINTER
+        assert (dex.pushed(), dex.dirty) == (True, "")
+
+    def test_one_it_is_set_up_in_is_left_as_it_is(self, lfs):
+        lfs.write(self.PHOTO, self.BYTES)
+        result = lfs.done()
+        assert "git-lfs" not in result.report
+        assert lfs.stored(self.PHOTO) == self.POINTER
+
+    @pytest.mark.parametrize("was_set_up", [False, True])
+    def test_on_a_machine_without_it_the_photo_is_named_and_everything_else_goes_on(
+        self, written, was_set_up
+    ):
+        """A scheduled run whose PATH leaves it out still has its filter and its hooks."""
+        dex, item = self.leave_a_photo(written)
+        if was_set_up:
+            dex.set_up_git_lfs()
+            dex.uninstall_git_lfs()
+        dex.capture_beside_it("Invoices go out on Fridays.\n")
+        result = dex.done()
+        assert kinds(result) == [JobKind.WRITE_UP]
+        assert f"- closed 1 write-up: `{item}`" in did(result)
+        assert (
+            "- git-lfs is not on this machine, so until it is these are not committed: "
+            f"`{self.PHOTO}`\n"
+        ) in section(result.report, "For the owner")
+        assert (dex.pushed(), dex.dirty) == (True, f"?? {self.PHOTO}")
+        assert result.exit_code == 0
+        for _ in range(4):
+            assert JobKind.REPAIR not in kinds(dex.done())
+        assert self.PHOTO in dex.run().report
+
+    def test_a_photo_the_session_staged_there_keeps_no_pull_back(self, written, phone):
+        """A merge that conflicts is refused over anything staged, whatever is in it."""
+        dex, _ = self.leave_a_photo(written)
+        dex.own_git(dex.root, "add", "-A")
+        phone.push(PAGE, "Theirs.\n")
+        dex.write(PAGE, "Ours.\n")
+        assert kinds(dex.done()) == [JobKind.CONFLICT]
+        assert self.PHOTO not in dex.git("ls-tree", "-r", "--name-only", "HEAD").splitlines()
+        dex.write(PAGE, "Both.\n")
+        dex.own_git(dex.root, "add", "-A")
+        assert dex.done().jobs == ()
+        assert (dex.pushed(), dex.dirty) == (True, f"?? {self.PHOTO}")
+
+    def test_and_goes_in_once_it_is_there(self, written):
+        dex, _ = self.leave_a_photo(written)
+        dex.done()
+        dex.set_up_git_lfs()
+        assert kinds(dex.run()) == [JobKind.LEFTOVERS]
+        assert dex.done().jobs == ()
+        assert dex.stored(self.PHOTO) == self.POINTER
+        assert dex.pushed()
+
+    def test_a_photo_fetched_again_there_stops_no_pass(self, lfs):
+        """Git asks the filter of a file it knows whenever that has changed on disk."""
+        lfs.write(self.PHOTO, self.BYTES)
+        lfs.commit("a photo")
+        lfs.uninstall_git_lfs()
+        lfs.write(self.PHOTO, self.BYTES.swapcase())
+        lfs.capture_beside_it(CAPTURE)
+        result = lfs.run()
+        assert (kinds(result), result.exit_code) == ([JobKind.WRITE_UP], 0)
+        assert self.PHOTO in section(result.report, "For the owner")
+        assert lfs.pushed()
+
+    def test_a_push_that_would_leave_the_origin_a_pointer_to_nothing_waits(self, lfs):
+        lfs.write(self.PHOTO, self.BYTES)
+        lfs.commit("a photo", push=False)
+        lfs.uninstall_git_lfs()
+        result = lfs.run()
+        assert result.exit_code == 1
+        assert "git-lfs" in section(result.report, "What went wrong")
+        assert not lfs.pushed()
+        (lfs.root.parent / "bin/git-lfs").symlink_to(GIT_LFS)
+        lfs.run()
+        assert lfs.pushed()
+
+    @pytest.fixture
+    def unfit(self, written) -> tuple[World, str]:
+        """A clone whose own config nothing can be written to."""
+        dex, item = self.leave_a_photo(written)
+        dex.install_git_lfs()
+        (dex.root / ".git/config.lock").touch()
+        return dex, item
+
+    def test_where_it_cannot_be_set_up_that_is_a_repair_and_stops_nothing(self, unfit):
+        dex, item = unfit
+        result = dex.done()
+        [job] = result.jobs
+        assert (job.kind, job.subject) == (JobKind.REPAIR, "git-lfs")
+        [failed, fix, waits] = job.rows[0].get("details", [])
+        assert failed.startswith("the run could not set it up in this clone: ")
+        assert "config" in failed
+        assert "`git lfs install --local`" in fix
+        assert waits == f"not committed until then: `{self.PHOTO}`"
+        assert f"- closed 1 write-up: `{item}`" in did(result)
+        assert (dex.pushed(), dex.dirty) == (True, f"?? {self.PHOTO}")
+        (dex.root / ".git/config.lock").unlink()
+        result = dex.done()
+        assert result.jobs == ()
+        assert "- closed 1 repair: `git-lfs`\n" in did(result)
+        assert dex.stored(self.PHOTO) == self.POINTER
+
+    def test_a_repair_nobody_makes_is_set_aside_with_the_photo_still_named(self, unfit):
+        dex, _ = unfit
+        for _ in range(4):
+            result = dex.done()
+        assert result.jobs == ()
+        assert "- repair `git-lfs`, still missing: git-lfs set up in the clone\n" in result.report
+        [line] = [one for one in result.report.splitlines() if one.startswith("- git-lfs ")]
+        assert line.startswith("- git-lfs could not be set up in this clone (")
+        assert line.endswith(f": `{self.PHOTO}`")
+
+    def test_a_photo_another_machine_took_in_comes_as_its_pointer(self, lfs, phone):
+        lfs.uninstall_git_lfs()
+        pointer = f"{self.POINTER}\noid sha256:{'0' * 64}\nsize 9\n"
+        phone.push(self.PHOTO, pointer)
+        assert lfs.run().report == QUIET
+        assert (lfs.root / self.PHOTO).read_text() == pointer
+        assert lfs.run().report == QUIET
+
+    def test_a_staged_file_waits_on_the_release_until_it_is_there(self, dex):
+        dex.capture(f"---\nasset: {ASSET_URL}\nname: {NAME}\n---\n\nThe signed renewal.\n")
+        result = dex.run()
+        assert result.jobs == ()
+        assert (
+            "so until it is these are not committed: 1 staged file still on the inbox release\n"
         ) in result.report
         assert "What went wrong" not in result.report
-        assert unset.dirty == ""
-        unset.github = FakeGithub()
-        result = unset.done()
-        assert "- closed 1 repair: `git-lfs`\n" in did(result)
+        assert (dex.github.downloads, dex.github.deleted) == (0, [])
+        dex.set_up_git_lfs()
+        result = dex.run()
         assert "- brought in 1 staged file\n" in did(result)
         assert JobKind.WRITE_UP in kinds(result)
-
-    def test_on_a_machine_without_git_lfs_it_says_so(self, unset):
-        assert "↳ git-lfs is not on this machine: install it, then run " in unset.run().report
-
-    def test_one_nobody_sets_up_is_set_aside_and_the_file_still_waits(self, unset):
-        unset.run()
-        for _ in range(3):
-            result = unset.done()
-        assert result.jobs == ()
-        assert unset.run().report == (
-            "Nothing left to do; set aside after three tries: repair `git-lfs`.\n"
-        )
-        assert unset.github.deleted == []
+        assert dex.stored(REL) == self.POINTER
 
 
 class TestDoneWithNothingToAnswerFor:
@@ -975,7 +1298,7 @@ class TestANewReleaseDuringDone:
         dex.write_up(item)
         dex.tag = "v0.4.0"
         assert run_pass(dex.instance, dex.seams(), back=True) is None
-        assert dex.subjects(1) == ["run: write up 1 item"]
+        assert dex.subjects(1) == ["run: a session back from a list of 1 write-up"]
         dex.tag = PIN
         write_pin(dex.root, PIN, commit_for(PIN))
         result = dex.run()

@@ -6,6 +6,7 @@ time before.
 """
 
 from collections import Counter
+from collections.abc import Collection
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Self
@@ -38,8 +39,11 @@ class WriteUps:
     placed: AbstractSet[str]
 
     @classmethod
-    def read(cls, instance: Instance, config: Config) -> Self:
+    def read(cls, instance: Instance, config: Config, left: Collection[str] = ()) -> Self:
         """Read what is on disk.
+
+        ``left`` are the sources looked at and left, by their hash: an item
+        with a page and one of those is as ready to harvest as any other.
 
         Raises:
             ValueError: The taxonomy won't read.
@@ -51,7 +55,7 @@ class WriteUps:
             live=live,
             digests=passes_recorded(instance, live, "digest"),
             wikis=passes_recorded(instance, live, "wiki"),
-            unharvested=frozenset(never_harvested(instance, config)),
+            unharvested=frozenset(never_harvested(instance, config, left)),
             placed=frozenset(item for topic in topics.values() for item in topic.items),
         )
 

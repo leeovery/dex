@@ -228,9 +228,9 @@ class TestCaptures:
 
 class TestStagedFiles:
     @pytest.fixture
-    def staged(self, dex: World) -> World:
-        dex.capture(f"---\nasset: {ASSET_URL}\nname: {NAME}\n---\n\nThe signed renewal.\n")
-        return dex
+    def staged(self, lfs: World) -> World:
+        lfs.capture(f"---\nasset: {ASSET_URL}\nname: {NAME}\n---\n\nThe signed renewal.\n")
+        return lfs
 
     def test_they_are_committed_and_pushed_before_anything_else(self, staged):
         at_the_next_step: list[bool] = []
@@ -283,11 +283,11 @@ class TestStagedFiles:
         why, note = job.rows[0].get("details", [])
         return job.subject, why, note
 
-    def test_one_whose_pointer_names_no_file_is_a_job_at_once_with_its_note(self, dex):
-        path = dex.capture(
+    def test_one_whose_pointer_names_no_file_is_a_job_at_once_with_its_note(self, lfs):
+        path = lfs.capture(
             f"---\nasset: https://evil.example/assets/1\nname: {NAME}\n---\n\nThe renewal.\n"
         )
-        subject, why, note = self.settled(dex.run())
+        subject, why, note = self.settled(lfs.run())
         assert (subject, note) == (path, "its note: The renewal.")
         assert "malformed asset URL" in why
 
@@ -393,7 +393,8 @@ class TestLeftovers:
         assert dex.head == head
         assert dex.dirty == f"?? {PAGE}"
 
-    def test_a_dead_runs_file_the_owner_ignores_everywhere_is_one(self, dex, own_git, tmp_path):
+    def test_a_dead_runs_file_the_owner_ignores_everywhere_is_one(self, lfs, own_git, tmp_path):
+        dex = lfs
         (tmp_path / "excludes").write_text("*.zip\n.idea\n")
         own_git(dex.root, "config", "--global", "core.excludesFile", str(tmp_path / "excludes"))
         dex.write("media/ab12cd/a.zip", "zip")
@@ -874,6 +875,7 @@ class TestPull:
         assert dex.pushed()
 
     def test_no_staged_file_is_brought_in_while_a_push_is_refused(self, refused):
+        refused.set_up_git_lfs()
         refused.write("inbox/20261222-050000.md", f"---\nasset: {ASSET_URL}\nname: {NAME}\n---\n")
         refused.commit("capture", push=False)
         result = refused.run()

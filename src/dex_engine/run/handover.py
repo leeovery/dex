@@ -2,18 +2,22 @@
 
 A job is known by what it is about, and by a fingerprint of how that
 stands. One no longer owed is closed, and one whose fingerprint changed is
-under way. One that is as it was has been tried once more, whether its
-session came back without finishing it or never came back; but a parked
-source, or a failure of the health check, was looked at and left if the
-session did come back.
+under way. A parked source, or a failure of the health check, that is as it
+was when its session came back was looked at and left.
+
+A try is counted by the list and never by the job: a session cut short works
+the first few jobs of a long one, and says nothing about the rest. So a list
+nobody came back from counts none, and one a session came back from counts
+one against each of its jobs only if not one of them had changed.
 
 What was left stays off the list until it changes, and so does what was
-tried too often. A job that all the rest of a run would build on is listed
-again however often it was tried, because setting it aside would only hide
-it.
+tried too often, which a new engine release brings back as well. A job that
+all the rest of a run would build on is listed again however often it was
+tried, because setting it aside would only hide it.
 
-A pass that ends early can tell what became of some jobs and not of others,
-which stay on the list they were given on until a pass gets that far.
+A pass finds what is owed a step at a time, and one that ends early can tell
+what became of some jobs and not of others. So a list stands until one pass
+has told of every job on it, and its tries are counted then.
 """
 
 import dataclasses
@@ -31,9 +35,13 @@ from dex_engine.run.memory import Handover, Memory, Tries, Unfinished
 __all__ = [
     "TRIES",
     "Reckoning",
+    "Tally",
+    "at_release",
     "came_back",
     "check_logged",
+    "count_tries",
     "given",
+    "looked_at",
     "not_looked_at",
     "reckon",
     "work_done",
@@ -44,17 +52,18 @@ TRIES = 3
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Reckoning:
-    """What a pass makes of the jobs it found owed, held against those handed out.
+    """What one step of a pass makes of the jobs it found, held against those handed out.
 
     Attributes:
         kept: The memory, with every job this settled off its list.
-        owed: The jobs for a session, each saying how often it was tried.
+        owed: The jobs for a session.
         closed: What was handed out and is owed no longer.
         left: What still stands, and was looked at and left.
-        set_aside: What still stands and was tried too often, with what it lacks.
+        set_aside: What still stands and was set aside, with what it lacks.
+        unchanged: What was handed out and stands as it did.
+        listed: The kind and subject of all of the jobs handed out that this
+            tells of, whatever became of them.
         unanswered: The lists some of this was on that no session came back from.
-        spent: Whether the session just back has tried all of ``owed``, and
-            would only be told the same by trying again.
     """
 
     kept: Memory
@@ -62,7 +71,26 @@ class Reckoning:
     closed: tuple[memory.Job, ...] = ()
     left: tuple[memory.Job, ...] = ()
     set_aside: Mapping[memory.Job, tuple[Missing, ...]] = dataclasses.field(default_factory=dict)
+    unchanged: frozenset[memory.Job] = frozenset()
+    listed: frozenset[tuple[str, str]] = frozenset()
     unanswered: tuple[Handover, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Tally:
+    """What a pass hands on once every list it could tell all of is counted.
+
+    Attributes:
+        kept: The memory, with those lists gone from it.
+        owed: The jobs for a session, each saying how often it was tried.
+        set_aside: What has just been tried too often, with what it lacks.
+        spent: Whether the session just back has tried all of ``owed``, and
+            would only be told the same by trying again.
+    """
+
+    kept: Memory
+    owed: tuple[Job, ...] = ()
+    set_aside: Mapping[memory.Job, tuple[Missing, ...]] = dataclasses.field(default_factory=dict)
     spent: bool = False
 
 
@@ -88,8 +116,19 @@ class _Found:
         return one in self.standing or not self.tells_of(one)
 
 
+def at_release(kept: Memory, engine: str) -> Memory:
+    """The memory as ``engine`` takes it up.
+
+    What an earlier release gave up on is owed again, its tries begun
+    afresh: this one may have mended what stood in the way.
+    """
+    if kept.engine == engine:
+        return kept
+    return dataclasses.replace(kept, engine=engine, tries=(), set_aside=(), unfiled=())
+
+
 def given(kept: Memory) -> tuple[Handover, ...]:
-    """Every list with a job on it that no pass has checked, the oldest first."""
+    """Every list no pass has told of every job on, the oldest first."""
     return (*kept.carried, *([kept.handover] if kept.handover else []))
 
 
@@ -103,7 +142,8 @@ def came_back(kept: Memory) -> tuple[Memory, tuple[memory.Job, ...]]:
     closed = tuple(one for one in kept.handover.jobs if one.kind == JobKind.ANOMALY)
     said = {one.subject for one in closed}
     rest = tuple(one for one in kept.handover.jobs if one not in closed)
-    handover = dataclasses.replace(kept.handover, jobs=rest, back=True)
+    moved = kept.handover.moved or bool(closed)
+    handover = dataclasses.replace(kept.handover, jobs=rest, back=True, moved=moved)
     anomalies = tuple(line for line in kept.anomalies if line not in said)
     return dataclasses.replace(kept, handover=handover, anomalies=anomalies), closed
 
@@ -120,8 +160,9 @@ def check_logged(kept: Memory, *, back: bool) -> Memory:
     ]
 
     def without(handover: Handover) -> Handover:
-        jobs = tuple(one for one in handover.jobs if one != CHECK and one not in seen)
-        return dataclasses.replace(handover, jobs=jobs) if handover in lists else handover
+        if handover not in lists:
+            return handover
+        return _keeping(handover, lambda one: one != CHECK and one not in seen)
 
     return dataclasses.replace(
         kept,
@@ -131,68 +172,116 @@ def check_logged(kept: Memory, *, back: bool) -> Memory:
     )
 
 
+def looked_at(kept: Memory) -> frozenset[memory.Job]:
+    """What was looked at and left, by the session just back or before it, if it still stands."""
+    handed = (one for handover in given(kept) if handover.back for one in handover.jobs)
+    return frozenset((*kept.left, *filter(_may_be_left, handed)))
+
+
 def not_looked_at(kept: Memory, found: Iterable[memory.Job]) -> tuple[memory.Job, ...]:
     """Those of ``found`` neither left nor set aside, by the session just back or before it."""
-    handed = {one for handover in given(kept) if handover.back for one in handover.jobs}
-    return tuple(one for one in found if one not in {*handed, *kept.left, *kept.set_aside})
+    return tuple(one for one in found if one not in {*looked_at(kept), *kept.set_aside})
 
 
 def reckon(
     kept: Memory, found: Sequence[Job], *, settles: Callable[[memory.Job], bool]
 ) -> Reckoning:
-    """Hold what a pass found owed against what sessions were handed.
+    """Hold what one step of a pass found owed against what sessions were handed.
 
     Args:
         kept: The memory.
         found: The jobs found.
         settles: Whether a job that is not in ``found`` is owed no longer,
-            where otherwise this pass cannot tell.
+            where otherwise this step cannot tell.
     """
     now = _Found.of(found, settles)
-    checked = [
-        (handover.back, one)
-        for handover in given(kept)
-        for one in handover.jobs
-        if now.tells_of(one)
-    ]
-    again = [(back, one) for back, one in checked if one in now.standing]
-    looked_at = [one for back, one in again if back and _may_be_left(one)]
-    left = _distinct((*filter(now.bears_out, kept.left), *looked_at))
+    lists = given(kept)
+    told = _distinct(one for handover in lists for one in handover.jobs if now.tells_of(one))
+    seen = looked_at(kept)
+    just_left = (one for one in told if one in seen and one in now.standing)
+    left = _distinct((*filter(now.bears_out, kept.left), *just_left))
+    set_aside = tuple(filter(now.bears_out, kept.set_aside))
+    gone = {*left, *set_aside}
 
-    before = {tries.job: tries.count for tries in kept.tries if now.bears_out(tries.job)}
-    tried = Counter(
-        one for _, one in again if one not in looked_at and one.kind != JobKind.DIRECTIVE
-    )
-    counts = Counter(before) + tried
-    out_of_tries = [one for one in tried if before.get(one, 0) < TRIES <= counts[one]]
-    dropped = [one for one in out_of_tries if not now.standing[one].stands]
-    set_aside = _distinct((*filter(now.bears_out, kept.set_aside), *dropped))
+    def stays(one: memory.Job) -> bool:
+        return now.bears_out(one) and one not in left
 
-    seen_before = {_name(one) for _, one in checked}
-    owed = tuple(
-        _told_of(_covering(job, rest), max(counts[one] for one in rest), seen_before)
-        for job in found
-        if (rest := tuple(one for one in as_remembered(job) if one not in {*left, *set_aside}))
-    )
-    only_now = {one for back, one in again if back and _exhausted(now.standing[one], counts[one])}
     return Reckoning(
         kept=dataclasses.replace(
-            _unchecked(kept, now),
-            tries=tuple(Tries(job=one, count=n) for one, n in counts.items() if one not in dropped),
+            kept,
+            handover=_keeping(kept.handover, stays) if kept.handover else None,
+            carried=tuple(_keeping(handover, stays) for handover in kept.carried),
+            tries=tuple(tries for tries in kept.tries if now.bears_out(tries.job)),
             left=left,
             set_aside=set_aside,
-            unfiled=_to_file(kept.unfiled, {one: now.standing[one] for one in out_of_tries}),
         ),
-        owed=owed,
-        closed=_distinct(one for _, one in checked if _name(one) not in now.names),
+        owed=tuple(
+            _covering(job, rest)
+            for job in found
+            if (rest := tuple(one for one in as_remembered(job) if one not in gone))
+        ),
+        closed=tuple(one for one in told if _name(one) not in now.names),
         left=tuple(one for one in left if one in now.standing),
         set_aside={one: now.standing[one].missing for one in set_aside if one in now.standing},
+        unchanged=frozenset(one for one in told if one in now.standing and one not in left),
+        listed=frozenset(map(_name, told)),
         unanswered=tuple(
             handover
-            for handover in given(kept)
+            for handover in lists
             if not handover.back and any(map(now.tells_of, handover.jobs))
         ),
-        spent=bool(owed) and only_now.issuperset(one for job in owed for one in as_remembered(job)),
+    )
+
+
+def count_tries(kept: Memory, owed: Sequence[Job], made: Iterable[Reckoning]) -> Tally:
+    """Count a try against each job of every list this pass has told all of, where one is due.
+
+    Args:
+        kept: The memory, as the last of ``made`` left it.
+        owed: The jobs the pass ends with.
+        made: What each step of it made of what it found.
+    """
+    made = tuple(made)
+    standing = {one: job for job in owed for one in as_remembered(job)}
+    # A job a step found and the pass then gave up listing is still to be told of.
+    told = {one for each in made for one in each.unchanged} & {*standing, *kept.set_aside}
+    counted = [handover for handover in given(kept) if told.issuperset(handover.jobs)]
+    tried = Counter(
+        one
+        for handover in counted
+        if handover.back and not handover.moved
+        for one in handover.jobs
+        if one in standing and one.kind != JobKind.DIRECTIVE
+    )
+    before = {tries.job: tries.count for tries in kept.tries}
+    counts = Counter(before) + tried
+    out_of_tries = [one for one in tried if before.get(one, 0) < TRIES <= counts[one]]
+    dropped = {one: standing[one] for one in out_of_tries if not standing[one].stands}
+
+    listed = frozenset[tuple[str, str]]().union(*(each.listed for each in made))
+    still = tuple(
+        _told_of(_covering(job, rest), max(counts[one] for one in rest), told, listed)
+        for job in owed
+        if (rest := tuple(one for one in as_remembered(job) if one not in dropped))
+    )
+    just_tried = {one for handover in given(kept) if handover.back for one in handover.jobs}
+    return Tally(
+        kept=dataclasses.replace(
+            kept,
+            handover=None if kept.handover in counted else kept.handover,
+            carried=tuple(handover for handover in kept.carried if handover not in counted),
+            tries=tuple(Tries(job=one, count=n) for one, n in counts.items() if one not in dropped),
+            set_aside=_distinct((*kept.set_aside, *dropped)),
+            unfiled=_to_file(kept.unfiled, {one: standing[one] for one in out_of_tries}),
+        ),
+        owed=still,
+        set_aside={one: job.missing for one, job in dropped.items()},
+        spent=bool(still)
+        and all(
+            one in just_tried and _exhausted(job, counts[one])
+            for job in still
+            for one in as_remembered(job)
+        ),
     )
 
 
@@ -220,19 +309,11 @@ def _exhausted(job: Job, count: int) -> bool:
     return job.stands and (job.kind is JobKind.DIRECTIVE or count >= TRIES)
 
 
-def _unchecked(kept: Memory, now: _Found) -> Memory:
-    """The memory with only the jobs ``now`` cannot tell of still on their lists."""
-    rest = [
-        dataclasses.replace(
-            handover, jobs=tuple(one for one in handover.jobs if not now.tells_of(one))
-        )
-        for handover in given(kept)
-    ]
-    last = rest.pop() if kept.handover else None
+def _keeping(handover: Handover, stays: Callable[[memory.Job], bool]) -> Handover:
+    """The list with only the jobs that stay on it, moved if any went."""
+    jobs = tuple(filter(stays, handover.jobs))
     return dataclasses.replace(
-        kept,
-        carried=tuple(handover for handover in rest if handover.jobs),
-        handover=last if last and last.jobs else None,
+        handover, jobs=jobs, moved=handover.moved or len(jobs) < len(handover.jobs)
     )
 
 
@@ -254,19 +335,25 @@ def _covering(job: Job, rest: tuple[memory.Job, ...]) -> Job:
 _OF_MANY_FILES = frozenset({JobKind.LEFTOVERS, JobKind.CONFLICT})
 
 
-def _told_of(job: Job, count: int, seen_before: AbstractSet[tuple[str, str]]) -> Job:
+def _told_of(
+    job: Job,
+    count: int,
+    unchanged: AbstractSet[memory.Job],
+    listed: AbstractSet[tuple[str, str]],
+) -> Job:
     """``job`` saying how often it was tried and what it still lacks, if it was ever listed."""
-    listed = any(_name(one) in seen_before for one in as_remembered(job))
+    parts = as_remembered(job)
     # One with its digest in is owed only because an earlier pass listed it.
-    listed |= job.kind is JobKind.WRITE_UP and Missing.DIGEST not in job.missing
+    part_written = job.kind is JobKind.WRITE_UP and Missing.DIGEST not in job.missing
+    if not (count or part_written or any(_name(one) in listed for one in parts)):
+        return job
     if count:
-        said = f"handed out {_times(count)} before"
+        said = f"tried {_times(count)} before"
     elif job.kind is JobKind.DIRECTIVE:
         said = "given to a session before"
     else:
-        said = "listed before, and changed since"
-    if not count and not listed:
-        return job
+        changed = "" if unchanged >= {*parts} else ", and changed since"
+        said = f"listed before{changed}"
     said = f"{said}; still missing: {', '.join(job.missing)}"
     if job.kind in _OF_MANY_FILES:
         return dataclasses.replace(job, notes=(*job.notes, said))
@@ -291,20 +378,24 @@ _ALONE = {
     JobKind.ANOMALY: "repair: what a migration left",
     JobKind.CONFLICT: "merge: what else the conflict's settling changed",
 }
+# What one of each other kind is called, and more than one.
 _TOGETHER = {
-    JobKind.WRITE_UP: ("write up", "item"),
-    JobKind.READ: ("read", "source"),
-    JobKind.DESCRIBE: ("describe the media of", "item"),
-    JobKind.PARKED: ("judge", "source"),
-    JobKind.CAPTURE: ("settle", "capture"),
-    JobKind.REPAIR: ("repair", "file"),
+    JobKind.WRITE_UP: ("write-up", "write-ups"),
+    JobKind.READ: ("source to read", "sources to read"),
+    JobKind.DESCRIBE: ("item to describe", "items to describe"),
+    JobKind.PARKED: ("source to judge", "sources to judge"),
+    JobKind.CAPTURE: ("capture to settle", "captures to settle"),
+    JobKind.REPAIR: ("repair", "repairs"),
 }
 
 
 def work_done(
     jobs: Sequence[memory.Job], directives: Mapping[str, str]
 ) -> tuple[str, tuple[str, ...]]:
-    """The commit subject for the work a session did on ``jobs``, and what it names.
+    """The commit subject for the work of a session handed ``jobs``, and what it names.
+
+    Nothing has checked the work yet, so of a list of many jobs it says only
+    what was on it.
 
     Args:
         jobs: What the session was handed.
@@ -318,16 +409,16 @@ def work_done(
     for kind, subject in _ALONE.items():
         if kind in counts:
             return subject, names if kind in {JobKind.ANOMALY, JobKind.CONFLICT} else ()
-    parts = [
-        f"{verb} {kernel.plural(counts[kind], noun)}"
-        for kind, (verb, noun) in _TOGETHER.items()
-        if kind in counts
+    listed = [
+        kernel.plural(counts[kind], *called) for kind, called in _TOGETHER.items() if kind in counts
     ]
-    if JobKind.CHECK not in counts:
-        return f"run: {', '.join(parts) or 'the work a session left'}", names
-    if not parts:
-        return "health check: repairs", ()
-    return f"run: {', '.join(parts)}, repair what the health check found", names
+    if JobKind.CHECK in counts:
+        if not listed:
+            return "health check: repairs", ()
+        listed.append("a health check")
+    if not listed:
+        return "run: the work a session left", names
+    return f"run: a session back from a list of {', '.join(listed)}", names
 
 
 def _distinct_names(jobs: Iterable[memory.Job]) -> tuple[str, ...]:

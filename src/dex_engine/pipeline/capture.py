@@ -213,8 +213,9 @@ def create_item(  # noqa: PLR0913 — every input is injected, none ambient
 
     Raises:
         ValueError: The capture is unreadable, still carries a staged
-            asset (``dex inbox`` has not run), its media pointer is not a
-            ``dex inbox`` path, or the item already exists.
+            asset (``dex inbox`` has not run) or lost the pointer to one, its
+            media pointer is not a ``dex inbox`` path, or the item already
+            exists.
         OSError: The capture file cannot be read.
     """
     frontmatter, body = parse_capture(capture_path.read_text(encoding="utf-8"))
@@ -222,14 +223,19 @@ def create_item(  # noqa: PLR0913 — every input is injected, none ambient
     # are the same URL and must land in the frontmatter once.
     urls = list(dict.fromkeys(url.rstrip(".,") for url in URL_RE.findall(body)))
     media = frontmatter.get("media")
-    staged = [key for key in ("asset", "name") if key in frontmatter]
-    if media is None and staged:
-        # The binary is still on the staging release: creating a text item
-        # here would drop the reference silently and lose the provenance.
+    # Where the capture was shared with a file, creating a text item would
+    # drop the reference silently and lose the provenance.
+    if media is None and "asset" in frontmatter:
         raise ValueError(
-            f"{capture_path.name}: capture still carries a staged asset "
-            f"({', '.join(staged)}) — run `dex inbox` first (it downloads the "
-            "asset, files it under media/<id>/<name>, and rewrites the pointer)"
+            f"{capture_path.name}: capture still carries a staged asset — run "
+            "`dex inbox` first (it downloads the asset, files it under "
+            "media/<id>/<name>, and rewrites the pointer)"
+        )
+    if media is None and "name" in frontmatter:
+        raise ValueError(
+            f"{capture_path.name}: its `name:` line says it was shared with a file, "
+            f"{frontmatter['name']!r}, and it has no `asset:` line to say where that was "
+            "staged, so the file can never be fetched"
         )
     kinds: list[str]
     media_list: list[str] = []
@@ -257,8 +263,10 @@ def create_item(  # noqa: PLR0913 — every input is injected, none ambient
     target = item_path(instance, item_id)
     if target.exists():
         raise ValueError(
-            f"{target} already exists — captures are processed once; if this capture "
-            "was already ingested, delete the capture file instead"
+            f"the item it would make already stands, at {target.relative_to(instance.root)} — "
+            "read that and compare this capture with it: where it says all this one says, "
+            "the capture is spent and its file can go; otherwise make a second item, with a "
+            "`--slug` that tells the two apart"
         )
     item = corpus.CorpusItem(
         id=item_id,

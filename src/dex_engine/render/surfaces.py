@@ -1417,7 +1417,7 @@ _RUN_NOUNS: dict[str, tuple[str, str]] = {
 _RUN_BUSY = "Another run is already working in this instance"
 _RUN_QUIET = "Nothing left to do"
 # What a pass finds standing at every run, and says without making a report of it.
-_RUN_STANDING = frozenset({"waiting", "left", "set_aside"})
+_RUN_STANDING = frozenset({"waiting", "left", "unread", "set_aside"})
 
 
 def _render_run_report(payload: Mapping[str, object]) -> str:
@@ -1446,6 +1446,8 @@ def _render_run_report(payload: Mapping[str, object]) -> str:
                        "count": int}],   #   to act, and how many do
           "left": [{"kind": str,      # optional: what still stands and was looked at
                     "count": int}],   #   and left, how many of each kind
+          "unread": [{"item": str,    # optional: the items nothing was fetched of, whole,
+                      "sources": [str]}],  # and the sources of each that were left
           "set_aside": [{"kind": str,    # optional: what still stands and was tried too
                          "name": str,    #   often, whole
                          "missing": [str]}],  # what it still lacks
@@ -1460,8 +1462,9 @@ def _render_run_report(payload: Mapping[str, object]) -> str:
         }
 
     Only sections that hold something print. A pass that did nothing and has
-    no job is one line, which says besides what waits, what was left and
-    what was set aside, so that nothing owed goes without a word.
+    no job is one line, which says besides what waits, what was left, what
+    that leaves unwritten and what was set aside, so that nothing owed goes
+    without a word.
     """
     surface = "run-report"
     _check_keys(
@@ -1478,6 +1481,7 @@ def _render_run_report(payload: Mapping[str, object]) -> str:
                 "did",
                 "waiting",
                 "left",
+                "unread",
                 "set_aside",
                 "unchecked",
                 "switch",
@@ -1491,7 +1495,8 @@ def _render_run_report(payload: Mapping[str, object]) -> str:
     )
     if "busy" in payload:
         return kernel.document([_run_busy(surface, payload)])
-    standing = [*filter(None, (_run_waiting(surface, payload), _run_left(surface, payload)))]
+    says = (_run_waiting, _run_left, _run_unread)
+    standing = [*filter(None, (say(surface, payload) for say in says))]
     set_aside = _run_set_aside(surface, payload)
     if not any(said for key, said in payload.items() if key not in _RUN_STANDING):
         named = ", ".join(f"{noun} {kernel.code(name)}" for noun, name, _ in set_aside)
@@ -1522,7 +1527,8 @@ def _render_run_report(payload: Mapping[str, object]) -> str:
             *(block for _, blocks in jobs for block in blocks),
             *_run_section("What the pass did", did),
             *_run_section(
-                "Set aside after three tries, until something about them changes",
+                "Set aside after three tries, until something about them changes or a new engine "
+                "release comes",
                 [
                     f"{noun} {kernel.code(name)}, still missing: {', '.join(missing)}"
                     for noun, name, missing in set_aside
@@ -1604,6 +1610,18 @@ def _run_left(surface: str, payload: Mapping[str, object]) -> str:
         count = _int_at(surface, row, "count", where)
         counted.append(f"{count} {_run_noun(surface, row, where, count)}")
     return f"{', '.join(counted)} looked at and left" if counted else ""
+
+
+def _run_unread(surface: str, payload: Mapping[str, object]) -> str:
+    """The items with nothing to write up from, as one clause, each with its sources."""
+    named = [
+        f"{kernel.code(_str_at(surface, row, 'item', where))} "
+        f"({', '.join(_str_list_at(surface, row, 'sources', where))})"
+        for where, row in _run_rows(surface, payload, "unread", "item", "sources")
+    ]
+    return (
+        f"not written up, with nothing fetched to write from: {', '.join(named)}" if named else ""
+    )
 
 
 def _run_closed(surface: str, payload: Mapping[str, object]) -> list[str]:

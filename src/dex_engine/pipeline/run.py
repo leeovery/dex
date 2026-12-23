@@ -143,6 +143,7 @@ __all__ = [
     "is_resting",
     "items_owing_descriptions",
     "items_owing_work",
+    "items_with_a_landing",
     "live_item",
     "mark",
     "media_cap",
@@ -3248,7 +3249,7 @@ def _owed_units(
     entries: Mapping[str, LedgerEntry],
     owners: Mapping[str, tuple[str, ...]],
     landings: Mapping[str, LedgerEntry],
-    config: Config | None = None,
+    excused: Callable[[LedgerEntry], bool] = lambda _entry: False,
 ) -> set[str]:
     """The units still owed work — the ones that hold an item ``raw``.
 
@@ -3261,16 +3262,25 @@ def _owed_units(
     copies nobody had touched, and every blocked retry did the same. A rerun
     with no landing standing is owed exactly as a fresh unit is.
 
-    ``landings`` is :func:`ledger.latest_outputs`. With ``config``, a unit it
-    keeps resting (:func:`is_resting`) is not owed: no run will fetch it.
+    ``landings`` is :func:`ledger.latest_outputs`. A unit ``excused`` says so
+    of (:func:`_excused`) is not owed either.
     """
     return {
         entry.hash
         for entry in entries.values()
         if entry.status in OUTSTANDING
-        and not (config is not None and is_resting(entry, config))
+        and not excused(entry)
         and not _stands_on_its_landing(instance, entry, owners, landings)
     }
+
+
+def _excused(config: Config | None, left: Collection[str]) -> Callable[[LedgerEntry], bool]:
+    """Says whether nothing is to come of an outstanding unit, so that it holds no item back.
+
+    One that ``config`` keeps resting (:func:`is_resting`) no run will
+    fetch, and one in ``left``, by hash, a session looked at and left.
+    """
+    return lambda entry: entry.hash in left or (config is not None and is_resting(entry, config))
 
 
 def _stands_on_its_landing(
@@ -3734,7 +3744,9 @@ def _item_status(ctx: RunContext, entries: dict[str, LedgerEntry], item_id: str)
     return surfaces.render("item-status", {"item": item_id, "units": units})
 
 
-def digest_orphans(instance: Instance, config: Config | None = None) -> list[str]:
+def digest_orphans(
+    instance: Instance, config: Config | None = None, left: Collection[str] = ()
+) -> list[str]:
     """Items whose enrichment is newer than their digest — the backstop.
 
     Shared by ``enrich status`` and lint's health check: both list the same
@@ -3781,6 +3793,8 @@ def digest_orphans(instance: Instance, config: Config | None = None) -> list[str
         instance: The instance.
         config: Its config, where a unit that config keeps resting should
             hold no item back; without it, every outstanding unit does.
+        left: The hashes of the units a session looked at and left, which
+            hold none back either.
 
     Returns:
         Item ids that owe no further work and whose enrichment landed
@@ -3792,7 +3806,7 @@ def digest_orphans(instance: Instance, config: Config | None = None) -> list[str
         return orphans
     entries = _ledger_or_none(instance)
     owners = _unit_owners(instance, entries) if entries is not None else {}
-    owing = items_owing_work(instance, entries, owners, config)
+    owing = items_owing_work(instance, entries, owners, config, left)
     enriched_on = _last_enriched(entries, owners)
     live = {path.stem for path in instance.corpus_dir.glob("*/*.md")}
     recorded = digested_items(instance, live)
@@ -3958,6 +3972,7 @@ def items_owing_work(
     entries: dict[str, LedgerEntry] | None,
     owners: Mapping[str, tuple[str, ...]],
     config: Config | None = None,
+    left: Collection[str] = (),
 ) -> set[str]:
     """The items a unit is still owed on (:func:`_owed_units`) — the ones deriving ``raw``.
 
@@ -3969,20 +3984,33 @@ def items_owing_work(
     correctly parked item is not drift to place, it is work still owed.
 
     An unreadable ledger claims nothing: no item is held back, exactly as
-    no item is called stale. With ``config``, neither does a unit it keeps
-    resting, which would otherwise hold its item back for good.
+    no item is called stale. Neither does a unit ``config`` keeps resting,
+    where it is given, or one of ``left``, the hashes of those a session
+    looked at and left: either would otherwise hold its item back for good.
     """
     if entries is None:
         return set()
     landings = _landings_or_none(instance)
     if landings is None:
         return set()
-    owed = _owed_units(instance, entries, owners, landings, config)
+    owed = _owed_units(instance, entries, owners, landings, _excused(config, left))
     return {
         item_id
         for entry in entries.values()
         if entry.hash in owed
         for item_id in owners.get(entry.hash, (entry.item,))
+    }
+
+
+def items_with_a_landing(instance: Instance, owners: Mapping[str, tuple[str, ...]]) -> set[str]:
+    """The items holding something a unit of theirs landed, where it still stands on disk."""
+    landings = _landings_or_none(instance) or {}
+    return {
+        item_id
+        for landing in landings.values()
+        if landing.path is not None
+        and _landed_file(instance, _owner(landing, owners), landing.path) is not None
+        for item_id in owners.get(landing.hash, (landing.item,))
     }
 
 
@@ -4163,7 +4191,9 @@ def passes_recorded(instance: Instance, live: set[str], stage: str) -> Counter[s
     )
 
 
-def never_harvested(instance: Instance, config: Config | None = None) -> list[str]:
+def never_harvested(
+    instance: Instance, config: Config | None = None, left: Collection[str] = ()
+) -> list[str]:
     """Items whose fetched pages landed with no harvest pass ever recorded.
 
     A recorded pass is what makes "ran and promoted nothing" distinguishable
@@ -4198,6 +4228,8 @@ def never_harvested(instance: Instance, config: Config | None = None) -> list[st
         instance: The instance.
         config: Its config, where a unit that config keeps resting should
             excuse no item; without it, every outstanding unit does.
+        left: The hashes of the units a session looked at and left, which
+            excuse none either.
 
     Returns:
         Item ids owing a harvest pass that no record covers, sorted.
@@ -4206,7 +4238,7 @@ def never_harvested(instance: Instance, config: Config | None = None) -> list[st
     if not entries:
         return []
     owners = _unit_owners(instance, entries)
-    owing = items_owing_work(instance, entries, owners, config)
+    owing = items_owing_work(instance, entries, owners, config, left)
     live = {path.stem for path in instance.corpus_dir.glob("*/*.md")}
     fetched = {
         item_id

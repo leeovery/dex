@@ -115,16 +115,13 @@ class InboxFailure:
     or an error that cut the reconcile short. ``lost`` says no later
     reconcile can do better: the capture names no file at all. ``missing``
     says the file is neither on the inbox release, which the same token can
-    read, nor here, though another machine may yet push it. ``unstaged``
-    says git did not take the file as an LFS pointer, as it takes none on a
-    machine or in a clone git-lfs is not set up for.
+    read, nor here, though another machine may yet push it.
     """
 
     capture: str | None
     why: str
     lost: bool = False
     missing: bool = False
-    unstaged: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -327,19 +324,11 @@ class _Reconcile:
     written: list[str] = field(default_factory=list)
 
     def fail_capture(
-        self,
-        path: Path,
-        why: str,
-        *,
-        lost: bool = False,
-        missing: bool = False,
-        unstaged: bool = False,
+        self, path: Path, why: str, *, lost: bool = False, missing: bool = False
     ) -> bool:
         """Say and record why one capture failed; False, for the caller to return."""
         self.seams.echo(f"  FAIL {path.name}: {why}")
-        self.failures.append(
-            InboxFailure(capture=path.name, why=why, lost=lost, missing=missing, unstaged=unstaged)
-        )
+        self.failures.append(InboxFailure(capture=path.name, why=why, lost=lost, missing=missing))
         return False
 
     def fail_release(self, why: str) -> None:
@@ -452,7 +441,6 @@ class _Reconcile:
                 f"{rel} did not stage as an LFS pointer — check "
                 f".gitattributes covers media/** and `git lfs install` has run. "
                 f"Asset NOT deleted.",
-                unstaged=True,
             )
         # Before the delete: whatever fails from here on, this may be the only copy.
         self.written.append(rel)

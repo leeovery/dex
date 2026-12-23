@@ -1767,7 +1767,8 @@ class TestRunReport:
             "- 1 source waits on the engine's own retries, 2 on a newer engine release\n"
             "- 2 parked sources, 1 health check finding looked at and left\n"
             "\n"
-            "### Set aside after three tries, until something about them changes\n"
+            "### Set aside after three tries, until something about them changes or a new "
+            "engine release comes\n"
             "\n"
             f"- write-up `{LONG_ID}`, still missing: a digest, a wiki pass\n"
             "\n"
@@ -1826,6 +1827,24 @@ class TestRunReport:
             "Nothing left to do; 1 source waits on a release; 1 parked source looked at and left; "
             "set aside after three tries: repair `git-lfs`, capture `inbox/a.md`.\n"
         )
+
+    def test_an_item_with_nothing_to_write_from_is_named_with_its_sources_in_both(self):
+        """Nobody would write it up otherwise, with nothing ever saying so."""
+        unread = [
+            {"item": "2026-12-20-a-ab12cd", "sources": ["https://a.example.test"]},
+            {
+                "item": "2026-12-21-b-cd34ef",
+                "sources": ["https://b.example.test", "https://c.test"],
+            },
+        ]
+        named = (
+            "not written up, with nothing fetched to write from: "
+            "`2026-12-20-a-ab12cd` (https://a.example.test), "
+            "`2026-12-21-b-cd34ef` (https://b.example.test, https://c.test)"
+        )
+        assert render("run-report", {"unread": unread}) == f"Nothing left to do; {named}.\n"
+        out = render("run-report", {"unread": unread, "did": ["pushed 1 commit"]})
+        assert f"- pushed 1 commit\n- {named}\n" in out
 
     def test_jobs_only_just_tried_end_the_run(self):
         jobs = [{"kind": "directive", "rows": [{"name": "directive 3"}]}]
