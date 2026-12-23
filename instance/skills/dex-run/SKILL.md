@@ -55,7 +55,7 @@ bullets where there is little. Cover:
 - directives performed, still pending, or failed, with what the check said;
 - each item written up, and each the lens verdict dropped, with its reason;
 - what was parked, left or set aside, and why, and any item not written up
-  because nothing of it could be read;
+  because none of its sources could be read;
 - what was recovered, committed as found, or repaired;
 - what the health check found, when one ran;
 - any engine defect filed, and any config change proposed;

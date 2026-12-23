@@ -50,7 +50,7 @@ and take the steps that apply in this order:
 
 An earlier session died before it committed, or someone changed a file and
 left it. Read the files with `git status` and `git diff`, and whatever else
-the report says: a list that never came back tells you what that session was
+the report says: a list that was not finished tells you what that session was
 doing. A row marked as ignored by git needs `git add -f` when you commit it
 yourself. Then, for each:
 
@@ -62,11 +62,13 @@ yourself. Then, for each:
   still owe.
 - **A pending directive's work** is never kept, because half a judgment is
   one nobody checked. The report names the directive, and
-  `bin/dex directive show <n>` says which files are its own. When they are
-  all the tree holds, `git reset --hard HEAD`, then `git clean -fd` for the
-  files it created. When there is more, commit the rest first, as this
-  section says, then do the same. The directive is performed again from the
-  start.
+  `bin/dex directive show <n>` says which files are its own. Clearing it
+  takes everything uncommitted with it, so look first: `git status` for the
+  files changed, and `git clean -nd` for the untracked ones that would be
+  deleted. Keep anything that is not the directive's by committing it, as
+  this section says. Once only the directive's own files are left,
+  `git reset --hard HEAD`, then `git clean -fd`. The directive is performed
+  again from the start.
 - **What you can't account for**, an edit of the owner's included: commit it
   yourself, exactly as it stands, as `found uncommitted: <which files>`, with
   a line in the message saying no run is known to have made it. Never tidy

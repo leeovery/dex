@@ -61,15 +61,25 @@ other repairs need):
 - **A media file that will not read** — run `git lfs pull` for content this
   clone never fetched, and check the file's permissions. One git-lfs cannot
   find anywhere is lost: say so in the report, naming the item.
-- **git-lfs not set up in this clone** — without it a binary stages as
-  itself and not as an LFS pointer, and must never enter git history that
-  way. A run sets it up itself, so this is listed only when that failed: run
-  `git lfs install --local` at the root and mend what it complains of, such
-  as a hook of the owner's standing where its own would go. A machine with
-  no git-lfs at all is the owner's to fix, because a session installs
-  nothing on it unasked: the files that need it stay uncommitted, the
-  report names them, and nothing else waits. Pass that on, and never commit
-  one of them yourself.
+- **git-lfs not set up in this clone** — a run sets it up itself, before
+  anything is written, and fetches the real files. This job stops the run
+  where that failed, usually because the owner has a `pre-push` hook of their
+  own where git-lfs would put its own. At the root:
+  1. Make the hook call `git lfs pre-push "$@"` as well as what it already
+     did. Git hands a hook the refs on its standard input, once, so where the
+     hook reads them, keep them and give both the same lines:
+     `refs=$(command cat)`, then `printf '%s\n' "$refs" | git lfs pre-push "$@" || exit 1`, then
+     what the hook did, fed the same way. Otherwise git-lfs sees no refs,
+     uploads nothing and says nothing. Never use `--force`, which overwrites
+     the owner's hook.
+  2. If `git config --get filter.lfs.clean` prints nothing, run
+     `git lfs install --local`. It goes on saying the hook already exists,
+     and once the hook calls git-lfs that is no fault.
+  3. `git lfs pull`.
+
+  A machine with no git-lfs at all is no job: the run ends with a line for
+  the owner, who installs it, and nothing is written until it is there. Pass
+  that line on.
 - **Ledger items with no corpus file** — one row per item and cause;
   the row's parenthesis says which of three, and they want different
   things. **Excluded on record** — ruled out on purpose: write the id as

@@ -69,7 +69,7 @@ it; it goes through `bin/dex exclude` with its reason, and the closing report
 names it. Content the engine could not reach (a paywall, a blocked fetch,
 a dead link) is a fetch problem for the parking lanes and never a drop,
 and an item meets no verdict while a source of it is still being tried, nor
-ever when nothing of it could be read.
+when every source was given up on and only its own note is left to read.
 
 Overlap between instances is expected: the same link shared into two
 instances becomes two items, each read through its own lens, and nothing
