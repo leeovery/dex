@@ -1065,6 +1065,14 @@ class TestCrash:
         assert dex.files_in()[f"state/{MEMORY_FILE}"] == "A"
         assert dex.dirty == ""
 
+    def test_what_it_never_got_to_check_is_named(self, dex):
+        dex.capture("Renewals slip.\n")
+        [listed] = dex.run().jobs
+        dex.capture("https://example.test/pricing\n")
+        result = dex.run(self.crashing(dex))
+        _, _, unchecked = result.report.partition("### Not checked: ")
+        assert f"- write-up `{listed.subject}`\n" in unchecked
+
     def test_the_next_pass_carries_on(self, dex):
         dex.capture("https://example.test/pricing\n")
         dex.run(self.crashing(dex))
