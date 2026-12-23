@@ -441,9 +441,16 @@ class TestCommitPaths:
         assert Git(alone).changes() == ()
 
     def test_a_repository_inside_the_instance_is_passed_over(self, alone, own_git):
-        embed(alone, own_git, "corpus/nested")
+        embed(alone, own_git, "corpus/a-nested")
         (alone / "corpus" / "brief.md").write_text("x")
         commit = Git(alone).commit("items", ["corpus"])
+        assert files_in(alone, commit) == {"corpus/brief.md": "A"}
+
+    def test_one_someone_staged_is_left_out_and_nothing_else_is(self, alone, own_git):
+        embed(alone, own_git, "corpus/a-nested")
+        (alone / "corpus" / "brief.md").write_text("x")
+        own_git(alone, "add", "corpus")
+        commit = Git(alone).commit("everything")
         assert files_in(alone, commit) == {"corpus/brief.md": "A"}
 
     def test_what_the_owner_ignores_on_their_machine_is_committed(self, alone, owner_ignores):
@@ -1444,6 +1451,15 @@ class TestAMergeThatDies:
         assert content(instance) == before
         assert Git(instance).changes() == ()
 
+    @pytest.mark.usefixtures("offline")
+    def test_a_file_begun_is_put_back_beside_one_git_had_only_removed(self, instance, moments):
+        before = content(instance)
+        moments["among the files"]("rm corpus/call.md; printf Thei > corpus/new.md; exit 1")
+        with pytest.raises(GitError) as failed:
+            Git(instance).merge()
+        assert "left as they are" not in failed.value.said
+        assert content(instance) == before
+
     def test_one_stopped_before_it_said_whose_merge_it_is_can_be_finished(
         self, instance, laptop, moments
     ):
@@ -2248,8 +2264,10 @@ class TestCommittedInConflict:
 
     def test_one_quoted_in_either_sides_page_is_none(self, instance, laptop, own_git):
         publish(laptop, "how to.md", OPENED + CLOSED)
+        (instance / "guide.md").write_text(OPENED + CLOSED)
+        Git(instance).commit("a guide", ["guide.md"])
         repo = self.committed(instance, laptop, own_git, "Both.\n")
-        assert repo.committed_in_conflict(["how to.md", "gone.md"]) == ()
+        assert repo.committed_in_conflict(["how to.md", "guide.md", "gone.md"]) == ()
 
     def test_with_no_merge_there_is_none(self, alone):
         assert Git(alone).committed_in_conflict(["lens.md"]) == ()
