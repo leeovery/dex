@@ -8,9 +8,9 @@ was when its session came back was looked at and left.
 A try is counted by the list and never by the job: a session cut short works
 the first few jobs of a long one, and says nothing about the rest. So a list
 nobody came back from counts none, and one a session came back from counts
-one against each of its jobs only if not one of them had changed. The run
-ends there, because going over them again at once would only use up another:
-a job nobody can finish is tried once by each run, and three runs try it.
+one against each of its jobs only if not one of them had changed. Unless
+something new is listed beside them the run ends there, because going over
+them again at once would only use up another try.
 
 What was left stays off the list until it changes, and so does what was
 tried too often, which a new engine release brings back as well. A job that

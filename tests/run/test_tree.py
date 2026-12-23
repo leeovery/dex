@@ -26,6 +26,18 @@ def test_a_path_is_changed_when_its_content_is(tmp_path):
     }
 
 
+def test_a_path_no_file_can_be_read_at_is_the_same_until_one_can(tmp_path):
+    (tmp_path / "folder").mkdir()
+    (tmp_path / "closed.md").write_text("closed\n")
+    (tmp_path / "closed.md").chmod(0)
+    names = ["folder", "closed.md"]
+    before = tree.marks(tmp_path, names)
+    assert tree.marks(tmp_path, names) == before
+    (tmp_path / "folder").rmdir()
+    (tmp_path / "closed.md").chmod(0o600)
+    assert tree.changed(before, tree.marks(tmp_path, names)) == {*names}
+
+
 def test_a_path_only_the_second_look_found_is_changed(tmp_path):
     (tmp_path / "new.md").write_text("new\n")
     assert tree.changed({}, tree.marks(tmp_path, ["new.md"])) == {"new.md"}

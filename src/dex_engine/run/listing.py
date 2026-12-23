@@ -122,7 +122,7 @@ def what_is_left(context: RunContext, enriched: RunResult, remembered: Memory) -
             ),
             *parked,
             *jobs.undescribed(standing.undescribed),
-            *(jobs.unreadable_item(file) for file in enriched.broken),
+            *(jobs.unreadable_item(instance, file) for file in enriched.broken),
         ),
         waits=_waits(standing.parked, entries, config),
         writing=tuple(writing[item] for item in sorted(writing)),
