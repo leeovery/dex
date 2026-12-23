@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-23
+
+Scheduled runs now do the routine work in code and call on Claude only for what needs reading and judgment.
+
+💥 Breaking
+- Runs now do nothing on a machine without git-lfs, so install it and make sure it's on the run's PATH.
+
+✨ Added
+- `bin/dex run` does the parts of a run that need no judgment and lists what's left for Claude, and `bin/dex run --done` checks, commits and pushes that work — a night with nothing new makes no commit.
+- A job that can't be finished is set aside after three tries and reported as an engine issue if issue reporting is on, so it doesn't keep coming back.
+- Runs stop before building on a wrong branch, a half-finished merge or a file that won't read, and list it to be put right.
+- Only one run can work in an instance at a time.
+- Ask for a health check at any time with `bin/dex run --check`.
+
+🔧 Changed
+- An item with a source that can't be read is now written up from whatever did arrive, noting what's missing.
+- The weekly health check runs in code and brings in Claude only when something fails or there is something to judge.
+- A capture that can't be brought in or turned into an item no longer stops the run — the others still go through.
+- Uncommitted files that no run can account for are now committed as found and named in the report, instead of stopping the run.
+- A run that updates its own instructions now rereads them and carries on, instead of ending there.
+- A run may now repair a `state/config.json` that won't read, where the intended setting is unambiguous.
+- Entries added to `wiki/log.md` on two machines now merge without a conflict.
+
+🐛 Fixed
+- A source arriving later on the same day as an item's digest now gets the item listed to be written up again.
+- A staged file that fails to go into Git LFS is no longer left behind where it could be committed into git history.
+
 ## [0.3.0] - 2026-12-17
 
 One shared dex server on macOS means every Claude Code session reaches your dex through a single background process instead of starting its own.
