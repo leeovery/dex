@@ -26,6 +26,7 @@ from dex_engine.sync import (
     Release,
     ReleaseChannel,
     ReleaseCheckError,
+    SyncResult,
     build_parser,
     main,
     read_pin,
@@ -143,8 +144,13 @@ def inst(tmp_path: Path) -> Instance:
 
 
 def run(inst, channel, template, **kwargs):
+    result, echoes = drive(inst, channel, template, **kwargs)
+    return None if result is None else result.report, echoes
+
+
+def drive(inst, channel, template, **kwargs) -> tuple[SyncResult | None, list[str]]:
     echoes: list[str] = []
-    report = run_sync(
+    result = run_sync(
         inst,
         running_version=kwargs.pop("running_version", RUNNING),
         today=fixed_today,
@@ -154,7 +160,7 @@ def run(inst, channel, template, **kwargs):
         template=template,
         **kwargs,
     )
-    return report, echoes
+    return result, echoes
 
 
 class TestParser:
@@ -354,6 +360,171 @@ class TestBumpAndReexec:
         channel, _ = make_channel(listing_for("v0.1.1"))
         _, echoes = run(inst, channel, template)
         assert not any("MAJOR" in line for line in echoes)
+
+
+class TestResume:
+    """A bump re-executes whatever the caller is, not always dex-sync."""
+
+    @staticmethod
+    def resumed(inst, template, *, latest: str = "v0.1.2", **kwargs) -> list[str]:
+        """The command the re-exec runs at the new tag, past uvx's own arguments."""
+        channel, calls = make_channel(listing_for(latest))
+        result, _ = drive(inst, channel, template, **kwargs)
+        assert result is None
+        [argv] = calls["exec"]
+        head = ["uvx", "--python", "3.14", "--from", f"git+https://example.test/dex@{latest}"]
+        assert argv[: len(head)] == head
+        return argv[len(head) :]
+
+    def test_another_entry_point_resumes_with_its_arguments_and_the_old_pin(self, inst, template):
+        write_pin(inst.root, "v0.1.0")
+        resumed = self.resumed(inst, template, resume=("dex-run", "--check"))
+        assert resumed == ["dex-run", "--check", "--previous-pin", "v0.1.0"]
+
+    def test_a_major_bump_resumes_it_the_same_way(self, inst, template):
+        write_pin(inst.root, "v0.9.3")
+        resumed = self.resumed(inst, template, latest="v1.0.0", resume=("dex-run", "--check"))
+        assert resumed == ["dex-run", "--check", "--previous-pin", "v0.9.3"]
+        assert read_pin(inst.root) == "v1.0.0"
+
+    def test_an_unpinned_instance_resumes_it_with_its_arguments_alone(self, inst, template):
+        assert self.resumed(inst, template, resume=("dex-run", "--check")) == ["dex-run", "--check"]
+
+
+class TestSyncResult:
+    """The facts behind the report, as the caller driving a sync in process reads them."""
+
+    @pytest.fixture(autouse=True)
+    def _no_chat_client_here(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Keep a `claude` on the developer's own PATH out of the chat connection's answer."""
+        empty = tmp_path / "empty-bin"
+        empty.mkdir()
+        monkeypatch.setenv("PATH", str(empty))
+        monkeypatch.setattr(sys, "platform", "linux")
+
+    @staticmethod
+    def result(inst, template, *, listing: str = "", **kwargs) -> SyncResult:
+        kwargs.setdefault("migrate", lambda _root: [])
+        kwargs.setdefault("shipped", [])
+        kwargs.setdefault("switch", lambda _root, **_seams: None)
+        channel, _ = make_channel(listing)
+        result, _ = drive(inst, channel, template, **kwargs)
+        assert result is not None
+        return result
+
+    def test_a_quiet_sync_holds_nothing_but_the_pin(self, inst, template):
+        sync(inst.root, template=template)
+        write_pin(inst.root, "v0.2.0", commit_for("v0.2.0"))
+        result = self.result(inst, template, listing=listing_for("v0.2.0"))
+        assert result == SyncResult(
+            report=result.report,
+            pin="v0.2.0",
+            previous_pin=None,
+            applied=(),
+            directives=(),
+            instructions_changed=False,
+            instructions=(),
+            lens_note=None,
+            connect_gaps=(),
+            switch=None,
+            notes=(),
+        )
+        assert result.report.startswith("## Sync — engine pinned at v0.2.0")
+
+    def test_a_release_check_that_did_not_answer_says_why(self, inst, template):
+        channel, _ = make_channel(fail=True)
+        result, _ = drive(inst, channel, template, shipped=[], switch=lambda _root, **_seams: None)
+        assert result is not None
+        assert result.release_check is not None
+        assert result.release_check.startswith("release check failed (offline)")
+        assert result.release_check in result.notes
+
+    def test_a_remote_that_lists_no_release_is_said_as_an_unsettled_check(self, inst, template):
+        write_pin(inst.root, "v0.2.0", commit_for("v0.2.0"))
+        result = self.result(inst, template, listing="")
+        assert result.release_check == (
+            "pinned v0.2.0, but the remote lists no release tags — pin left alone; check the remote"
+        )
+
+    def test_what_held_claude_md_and_what_filing_a_switch_did_are_told_apart(self, inst, template):
+        (inst.root / "CLAUDE.md").write_text("The owner's own.\n")
+        result = self.result(
+            inst,
+            template,
+            uncommitted=lambda _path: "it has uncommitted changes",
+            switch=lambda _root, **_seams: Switch(SwitchResult.FAILED, SwitchFailure.NO_ANSWER),
+            gh=FakeGh(),
+        )
+        assert result.held is not None
+        assert result.held.startswith("left CLAUDE.md untouched: it has uncommitted changes")
+        [filing] = result.filing
+        assert filing.startswith("filed engine issue #7")
+        assert {result.held, filing} <= set(result.notes)
+
+    def test_the_pin_is_the_one_this_sync_settled_on(self, inst, template):
+        result = self.result(inst, template, listing=listing_for("v0.1.0"), running_version="0.1.0")
+        assert result.pin == "v0.1.0"
+
+    def test_a_resumed_sync_names_the_pin_it_moved_from(self, inst, template):
+        write_pin(inst.root, "v0.2.0")
+        result = self.result(inst, template, previous_pin="v0.1.0")
+        assert (result.previous_pin, result.pin) == ("v0.1.0", "v0.2.0")
+
+    def test_applied_migrations_keep_what_they_skipped_and_found_odd(self, inst, template):
+        applied = AppliedMigration(
+            number=4,
+            intent="re-key the ledger",
+            report=MigrationReport(
+                skipped=[Skipped(what="state/passes.jsonl", why="a torn line")],
+                anomalies=["two items claim one unit"],
+            ),
+        )
+        assert self.result(inst, template, migrate=lambda _root: [applied]).applied == (applied,)
+
+    def test_pending_directives_are_named_in_order(self, inst, template):
+        first, second = make_directive(1), make_directive(2)
+        assert self.result(inst, template, shipped=[first, second]).directives == (first, second)
+
+    def test_written_instructions_are_paths_and_other_machinery_is_not_among_them(
+        self, inst, template
+    ):
+        sync(inst.root, template=template)
+        skill = ".claude/skills/dex-run/SKILL.md"
+        for rel in (skill, ".claude/dex-contract.md", "bin/dex"):
+            (inst.root / rel).write_text("the previous release's text\n")
+        result = self.result(inst, template)
+        assert result.instructions_changed is True
+        assert result.instructions == (skill, ".claude/dex-contract.md")
+
+    def test_a_removed_instruction_file_is_a_change_with_nothing_to_read(self, inst, template):
+        sync(inst.root, template=template)
+        (inst.root / ".claude/skills/dex-run/references/old.md").write_text("stale\n")
+        result = self.result(inst, template)
+        assert result.instructions_changed is True
+        assert result.instructions == ()
+
+    def test_the_lens_note_is_carried(self, inst, template):
+        inst.lens_path.write_text(SEED_LENS)
+        note = self.result(inst, template).lens_note
+        assert note is not None
+        assert "placeholder text" in note
+
+    def test_the_connect_gaps_are_carried(self, inst, template, tmp_path, monkeypatch):
+        TestChatConnection.desktop_config(tmp_path, monkeypatch, {})
+        gaps = self.result(inst, template).connect_gaps
+        assert gaps == ({"client": "desktop", "gap": "unconnected"},)
+
+    def test_the_switch_is_carried(self, inst, template):
+        switched = Switch(SwitchResult.SWITCHED)
+        result = self.result(inst, template, switch=lambda _root, **_seams: switched)
+        assert result.switch == switched
+
+    def test_the_notes_are_the_reports(self, inst, template):
+        sync(inst.root, template=template)
+        (inst.root / "bin" / "dex").write_text("the previous release's text\n")
+        result = self.result(inst, template)
+        assert "refreshed: bin/dex" in result.notes
+        assert all(note in result.report for note in result.notes)
 
 
 class TestSteadyStateAndEdges:
@@ -918,6 +1089,7 @@ class TestInstructionsChanged:
         (current.root / "bin" / "dex").write_text("the previous release's\n")
         refresh = sync(current.root, template=template)
         assert refresh.instructions is True
+        assert refresh.rewritten == (".claude/dex-contract.md",)
         (current.root / "bin" / "dex").write_text("the previous release's\n")
         refresh = sync(current.root, template=template)
         assert refresh == Refresh(changed=["bin/dex"])

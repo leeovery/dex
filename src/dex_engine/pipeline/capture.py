@@ -35,7 +35,15 @@ from dex_engine import corpus
 from .detect import canonical_url, detect_kind, sniff_format
 from .types import Instance, Kind, SourceDriver
 
-__all__ = ["URL_RE", "item_new", "parse_capture", "slugify", "write_capture"]
+__all__ = [
+    "URL_RE",
+    "create_item",
+    "item_new",
+    "item_path",
+    "parse_capture",
+    "slugify",
+    "write_capture",
+]
 
 # The URL-in-prose pattern every corpus-item creator extracts with:
 # `normalize` reads chat exports through the same regex, so one route in
@@ -176,7 +184,7 @@ def _media_kind(instance: Instance, media_path: str) -> str:
     return Kind.FILE.value if fmt is not None else Kind.IMAGE.value
 
 
-def item_new(  # noqa: PLR0913 — every input is injected, none ambient
+def create_item(  # noqa: PLR0913 — every input is injected, none ambient
     capture_path: Path,
     *,
     instance: Instance,
@@ -184,8 +192,8 @@ def item_new(  # noqa: PLR0913 — every input is injected, none ambient
     today: Callable[[], datetime.date],
     slug: str | None = None,
     shared_by: str = "owner",
-) -> str:
-    """Create the corpus item for one capture file.
+) -> corpus.CorpusItem:
+    """Create the corpus item for one capture file, which stays where it is.
 
     Args:
         capture_path: The capture file (in ``inbox/``, media already
@@ -201,12 +209,13 @@ def item_new(  # noqa: PLR0913 — every input is injected, none ambient
         shared_by: The owner's display name for provenance.
 
     Returns:
-        A one-line confirmation naming the created file.
+        The item, as written to :func:`item_path`.
 
     Raises:
         ValueError: The capture is unreadable, still carries a staged
-            asset (``dex inbox`` has not run), its media pointer is not a
-            ``dex inbox`` path, or the item already exists.
+            asset (``dex inbox`` has not run) or lost the pointer to one, its
+            media pointer is not a ``dex inbox`` path, or the item already
+            exists.
         OSError: The capture file cannot be read.
     """
     frontmatter, body = parse_capture(capture_path.read_text(encoding="utf-8"))
@@ -214,14 +223,19 @@ def item_new(  # noqa: PLR0913 — every input is injected, none ambient
     # are the same URL and must land in the frontmatter once.
     urls = list(dict.fromkeys(url.rstrip(".,") for url in URL_RE.findall(body)))
     media = frontmatter.get("media")
-    staged = [key for key in ("asset", "name") if key in frontmatter]
-    if media is None and staged:
-        # The binary is still on the staging release: creating a text item
-        # here would drop the reference silently and lose the provenance.
+    # Where the capture was shared with a file, creating a text item would
+    # drop the reference silently and lose the provenance.
+    if media is None and "asset" in frontmatter:
         raise ValueError(
-            f"{capture_path.name}: capture still carries a staged asset "
-            f"({', '.join(staged)}) — run `dex inbox` first (it downloads the "
-            "asset, files it under media/<id>/<name>, and rewrites the pointer)"
+            f"{capture_path.name}: capture still carries a staged asset — run "
+            "`dex inbox` first (it downloads the asset, files it under "
+            "media/<id>/<name>, and rewrites the pointer)"
+        )
+    if media is None and "name" in frontmatter:
+        raise ValueError(
+            f"{capture_path.name}: its `name:` line says it was shared with a file, "
+            f"{frontmatter['name']!r}, and it has no `asset:` line to say where that was "
+            "staged, so the file can never be fetched"
         )
     kinds: list[str]
     media_list: list[str] = []
@@ -229,9 +243,9 @@ def item_new(  # noqa: PLR0913 — every input is injected, none ambient
         match = _MEDIA_RE.match(media)
         if match is None:
             raise ValueError(
-                f"{capture_path.name}: media pointer {media!r} is not a "
-                "media/<id>/<name> path — run `dex inbox` first (it materializes "
-                "staged assets and rewrites the pointer)"
+                f"{capture_path.name}: its `media:` line names {media!r}, which is not a "
+                "media/<id>/<name> path — it must name the file where media/ holds it, <id> "
+                "being the six hex digits of its directory"
             )
         shortid = match.group(1)  # the id was fixed at materialization
         media_list = [media]
@@ -246,11 +260,13 @@ def item_new(  # noqa: PLR0913 — every input is injected, none ambient
 
     date = _capture_date(capture_path.name, today)
     item_id = f"{date.isoformat()}-{slugify(slug or _slug_source(body, urls))}-{shortid}"
-    target = instance.corpus_dir / f"{date:%Y}" / f"{item_id}.md"
+    target = item_path(instance, item_id)
     if target.exists():
         raise ValueError(
-            f"{target} already exists — captures are processed once; if this capture "
-            "was already ingested, delete the capture file instead"
+            f"the item it would make already stands, at {target.relative_to(instance.root)} — "
+            "read that and compare this capture with it: where it says all this one says, "
+            "the capture is spent and its file can go; otherwise make a second item, with a "
+            "`--slug` that tells the two apart"
         )
     item = corpus.CorpusItem(
         id=item_id,
@@ -264,13 +280,39 @@ def item_new(  # noqa: PLR0913 — every input is injected, none ambient
         body=body if body.endswith("\n") or not body else body + "\n",
     )
     corpus.write_item(target, item)
-    rel = target.relative_to(instance.root)
-    if urls or Kind.FILE.value in kinds:
-        return f"created {rel} — `dex enrich run` fetches its sources"
-    return (
-        f"created {rel} — no fetchable sources; describe/digest it in this session "
-        "(the run report lists it as a no-source item until digested)"
+    return item
+
+
+def item_path(instance: Instance, item_id: str) -> Path:
+    """Where an item's corpus file stands: ``corpus/<year>/<id>.md``."""
+    return instance.corpus_dir / item_id[:4] / f"{item_id}.md"
+
+
+def item_new(  # noqa: PLR0913 — every input is injected, none ambient
+    capture_path: Path,
+    *,
+    instance: Instance,
+    drivers: Sequence[SourceDriver],
+    today: Callable[[], datetime.date],
+    slug: str | None = None,
+    shared_by: str = "owner",
+) -> str:
+    """:func:`create_item`, answered with a line naming the file and what is next for it."""
+    item = create_item(
+        capture_path,
+        instance=instance,
+        drivers=drivers,
+        today=today,
+        slug=slug,
+        shared_by=shared_by,
     )
+    rel = item_path(instance, item.id).relative_to(instance.root)
+    if item.urls or Kind.FILE.value in item.kinds:
+        return (
+            f"created {rel} — `bin/dex run --done` commits it, fetches its sources and lists it "
+            "for writing up"
+        )
+    return f"created {rel} — `bin/dex run --done` commits it and lists it for writing up"
 
 
 def _url_kind(drivers: Sequence[SourceDriver]) -> Callable[[str], str]:

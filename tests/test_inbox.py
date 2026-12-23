@@ -1,13 +1,17 @@
 """Tests for inbox.py: the device-tested materialization sequence, hermetic."""
 
+import dataclasses
 import hashlib
 import os
 import subprocess
+import urllib.error
 
 import pytest
 
 from dex_engine.inbox import (
     GithubSeams,
+    InboxFailure,
+    InboxResult,
     _api_request,
     _download_asset,
     _rewrite_pointer,
@@ -42,6 +46,7 @@ class FakeGithub:
         self.lfs_ok = lfs_ok
         self.deleted: list[str] = []
         self.api_calls: list[tuple[str, str]] = []
+        self.posted: list[dict[str, object]] = []
         self.git_calls: list[list[str]] = []
         # Every seam call in one interleaved log, so ordering across seams
         # (git-add BEFORE asset delete) is assertable.
@@ -52,7 +57,7 @@ class FakeGithub:
 
     # -- seams ------------------------------------------------------------
 
-    def api(self, url, token, method="GET", data=None):  # noqa: ARG002 — the fake ignores POST bodies
+    def api(self, url, token, method="GET", data=None):
         assert token, "api must never be called without auth"
         self.api_calls.append((method, url))
         self.ops.append(("api", method, url))
@@ -70,6 +75,7 @@ class FakeGithub:
                 return self.release_status, None
             return 200, {"id": 9, "assets": self.assets}
         if url == f"/repos/{REPO}/releases" and method == "POST":
+            self.posted.append(data or {})
             return 201, {"id": 9}
         raise AssertionError(f"unexpected api call {method} {url}")
 
@@ -85,7 +91,7 @@ class FakeGithub:
             return 0, f"git@github.com:{REPO}.git\n"
         if args[0] == "check-attr":
             return 0, f"{args[-1]}: filter: {'lfs' if self.lfs_ok else 'unspecified'}\n"
-        if args[0] == "add":
+        if args[0] in {"add", "reset", "checkout"}:
             return 0, ""
         if args[0] == "cat-file":
             return (0, "version https://git-lfs.github.com/spec/v1\noid sha256:...\n")
@@ -139,8 +145,8 @@ class TestMaterialize:
     def test_full_sequence_in_order(self, instance):
         capture = write_capture(instance)
         gh = FakeGithub()
-        code = reconcile(instance, gh.seams())
-        assert code == 0
+        result = reconcile(instance, gh.seams())
+        assert result.exit_code == 0
         # The binary landed at the derived path.
         assert (instance.root / REL).read_bytes() == DATA
         # LFS verification ran BEFORE the delete (order is load-bearing: a
@@ -174,9 +180,45 @@ class TestMaterialize:
     def test_malformed_asset_url_fails_loud(self, instance):
         write_capture(instance, asset="https://evil.example/assets/1")
         gh = FakeGithub()
-        assert reconcile(instance, gh.seams()) == 1
+        assert reconcile(instance, gh.seams()).exit_code == 1
         assert "malformed asset URL" in gh.out
         assert "may be lost" in gh.out
+
+    @pytest.mark.parametrize(
+        ("capture", "github", "why"),
+        [
+            ({"asset": "https://evil.example/assets/1"}, {}, "lost"),
+            ({}, {"asset_status": 404}, "missing"),
+            ({}, {"asset_status": 404, "release_status": 404}, None),
+            ({}, {"asset_status": 404, "release_status": 500}, None),
+            ({}, {"asset_status": 500}, None),
+            ({}, {"lfs_ok": False}, None),
+        ],
+        ids=["malformed", "gone", "repo unseen", "release unread", "no answer", "not a pointer"],
+    )
+    def test_a_file_is_missing_only_from_a_release_the_token_can_read(
+        self, instance, capture, github, why
+    ):
+        write_capture(instance, **capture)
+        gh = FakeGithub(**github)
+        gh.assets = []
+        [failure] = [one for one in reconcile(instance, gh.seams()).failures if one.capture]
+        assert (failure.lost, failure.missing) == (why == "lost", why == "missing")
+
+    def test_a_file_its_release_still_lists_is_not_missing(self, instance):
+        write_capture(instance)
+        gh = FakeGithub(asset_status=404)
+        gh.assets = [{"id": 123, "name": NAME}]
+        [failure] = reconcile(instance, gh.seams()).failures
+        assert not failure.missing
+
+    def test_a_nameless_pointer_to_a_file_that_is_gone_is_missing_too(self, instance):
+        capture = write_capture(instance)
+        capture.write_text(f"---\nasset: {ASSET_URL}\n---\n\nnote\n")
+        gh = FakeGithub(asset_status=404)
+        gh.assets = []
+        [failure] = reconcile(instance, gh.seams()).failures
+        assert (failure.lost, failure.missing) == (False, True)
 
     def test_gone_asset_with_local_file_updates_pointer(self, instance):
         capture = write_capture(instance)
@@ -184,20 +226,20 @@ class TestMaterialize:
         dest.parent.mkdir(parents=True)
         dest.write_bytes(DATA)
         gh = FakeGithub(asset_status=404)
-        assert reconcile(instance, gh.seams()) == 0
+        assert reconcile(instance, gh.seams()).exit_code == 0
         assert "asset already ingested; pointer updated" in gh.out
         assert parse_capture(capture.read_text())[0] == {"media": REL}
 
     def test_gone_asset_without_local_file_says_pull_first(self, instance):
         write_capture(instance)
         gh = FakeGithub(asset_status=404)
-        assert reconcile(instance, gh.seams()) == 1
+        assert reconcile(instance, gh.seams()).exit_code == 1
         assert "git pull first" in gh.out
 
     def test_lookup_failure_fails_that_capture(self, instance):
         write_capture(instance)
         gh = FakeGithub(asset_status=500)
-        assert reconcile(instance, gh.seams()) == 1
+        assert reconcile(instance, gh.seams()).exit_code == 1
         assert "asset lookup returned 500" in gh.out
 
     def test_size_mismatch_fails_and_deletes_nothing(self, instance):
@@ -214,14 +256,14 @@ class TestMaterialize:
             token=lambda: "tok",
             echo=gh.lines.append,
         )
-        assert reconcile(instance, seams) == 1
+        assert reconcile(instance, seams).exit_code == 1
         assert "expected" in gh.out
         assert gh.deleted == []
 
     def test_lfs_failure_keeps_the_asset(self, instance):
         write_capture(instance)
         gh = FakeGithub(lfs_ok=False)
-        assert reconcile(instance, gh.seams()) == 1
+        assert reconcile(instance, gh.seams()).exit_code == 1
         assert "did not stage as an LFS pointer" in gh.out
         assert "Asset NOT deleted" in gh.out
         assert gh.deleted == []
@@ -232,7 +274,7 @@ class TestMaterialize:
         dest.parent.mkdir(parents=True)
         dest.write_bytes(DATA)
         gh = FakeGithub()
-        assert reconcile(instance, gh.seams()) == 0
+        assert reconcile(instance, gh.seams()).exit_code == 0
         assert gh.downloads == 0
 
     def test_an_existing_file_of_another_size_is_fetched_again(self, instance):
@@ -243,7 +285,7 @@ class TestMaterialize:
         dest.parent.mkdir(parents=True)
         dest.write_text(f"version https://git-lfs.github.com/spec/v1\nsize {len(DATA)}\n")
         gh = FakeGithub()
-        assert reconcile(instance, gh.seams()) == 0
+        assert reconcile(instance, gh.seams()).exit_code == 0
         assert gh.downloads == 1
         assert dest.read_bytes() == DATA
 
@@ -251,7 +293,7 @@ class TestMaterialize:
         write_capture(instance, "20260818-000001.md", asset="https://evil.example/a/1")
         write_capture(instance, "20260818-000002.md")
         gh = FakeGithub()
-        assert reconcile(instance, gh.seams()) == 1
+        assert reconcile(instance, gh.seams()).exit_code == 1
         assert "1/2 staged asset(s) materialized" in gh.out
 
     def test_one_unreadable_capture_never_aborts_the_reconcile(self, instance):
@@ -262,7 +304,7 @@ class TestMaterialize:
         binary.write_bytes(b"\xff\xfe\x00 raw bytes, not utf-8")
         write_capture(instance, "20260818-000002.md")
         gh = FakeGithub()
-        assert reconcile(instance, gh.seams()) == 1
+        assert reconcile(instance, gh.seams()).exit_code == 1
         assert "FAIL 20260818-000000.md: unreadable capture" in gh.out
         assert "1/1 staged asset(s) materialized" in gh.out
         assert "0 text capture(s) untouched" in gh.out
@@ -286,7 +328,7 @@ class TestMaterialize:
             token=lambda: "tok",
             echo=gh.lines.append,
         )
-        assert reconcile(instance, seams) == 1
+        assert reconcile(instance, seams).exit_code == 1
         assert "did not stage as an LFS pointer" in gh.out
         assert gh.deleted == []
 
@@ -304,7 +346,7 @@ class TestMediaDirectory:
         other = write_capture(instance, "20260818-101531.md", asset=OTHER_ASSET_URL)
         gh = FakeGithub()
         gh.blobs[OTHER_ASSET_URL] = second
-        assert reconcile(instance, gh.seams()) == 0
+        assert reconcile(instance, gh.seams()).exit_code == 0
         pointers = [parse_capture(capture.read_text())[0]["media"] for capture in (first, other)]
         assert pointers[0] != pointers[1]
         assert [(instance.root / pointer).read_bytes() for pointer in pointers] == [DATA, second]
@@ -319,7 +361,7 @@ class TestMediaDirectory:
         (earlier / NAME).write_bytes(b"an earlier capture")
         capture = write_capture(instance)
         gh = FakeGithub()
-        assert reconcile(instance, gh.seams()) == 0
+        assert reconcile(instance, gh.seams()).exit_code == 0
         assert (earlier / NAME).read_bytes() == b"an earlier capture"
         assert parse_capture(capture.read_text())[0] == {"media": REL}
         assert (instance.root / REL).read_bytes() == DATA
@@ -328,14 +370,14 @@ class TestMediaDirectory:
 class TestReconcileModes:
     def test_no_inbox_dir_is_a_notice(self, instance):
         gh = FakeGithub()
-        assert reconcile(instance, gh.seams()) == 0
+        assert reconcile(instance, gh.seams()).exit_code == 0
         assert "no inbox/ here" in gh.out
 
     def test_text_captures_pass_through_untouched(self, instance):
         capture = write_capture(instance, asset=None, note="https://example.test/a\n\nnote")
         before = capture.read_text()
         gh = FakeGithub()
-        assert reconcile(instance, gh.seams()) == 0
+        assert reconcile(instance, gh.seams()).exit_code == 0
         assert capture.read_text() == before
         assert "1 capture(s), none with staged assets" in gh.out
         assert "commit and push" not in gh.out
@@ -343,13 +385,13 @@ class TestReconcileModes:
     def test_staged_without_auth_exits_loud(self, instance):
         write_capture(instance)
         gh = FakeGithub()
-        assert reconcile(instance, gh.seams(token=None)) == 1
+        assert reconcile(instance, gh.seams(token=None)).exit_code == 1
         assert "staged assets need GitHub auth" in gh.out
 
     def test_no_auth_notes_skipped_checks(self, instance):
         write_capture(instance, asset=None)
         gh = FakeGithub()
-        assert reconcile(instance, gh.seams(token=None)) == 0
+        assert reconcile(instance, gh.seams(token=None)).exit_code == 0
         assert "no GitHub auth here" in gh.out
         assert "skipped, not passed" in gh.out
 
@@ -371,7 +413,7 @@ class TestReconcileModes:
             token=lambda: "tok",
             echo=gh.lines.append,
         )
-        assert reconcile(instance, seams) == 0
+        assert reconcile(instance, seams).exit_code == 0
         assert "no origin remote" in gh.out
         assert "no GitHub auth" not in gh.out
         assert "skipped, not passed" in gh.out
@@ -379,8 +421,11 @@ class TestReconcileModes:
     def test_missing_release_self_heals(self, instance):
         write_capture(instance, asset=None)
         gh = FakeGithub(release_status=404)
-        assert reconcile(instance, gh.seams()) == 0
+        assert reconcile(instance, gh.seams()).exit_code == 0
         assert "created inbox release" in gh.out
+        # The tag is where every capture client uploads, and a prerelease is
+        # never shown as the repository's latest release.
+        assert [(made["tag_name"], made["prerelease"]) for made in gh.posted] == [("inbox", True)]
 
     def test_orphaned_assets_reported(self, instance):
         write_capture(instance)  # references asset 123
@@ -398,6 +443,262 @@ class TestReconcileModes:
         reconcile(instance, gh.seams())
         assert "1 asset(s) on the inbox release have no capture pointer" in gh.out
         assert "stray.png" in gh.out
+
+    def test_a_file_whose_capture_still_waits_for_it_is_not_stray(self, instance):
+        # The first capture is one no reader can open, so the pointer that
+        # counts is read past it.
+        unreadable = instance.root / "inbox" / "1.md"
+        unreadable.parent.mkdir(exist_ok=True)
+        unreadable.write_bytes(b"\xff\xfe")
+        write_capture(instance)
+        waiting = {"id": 123, "name": NAME, "size": 3, "url": ASSET_URL}
+        gh = FakeGithub(assets=[waiting, STRAY], lfs_ok=False)
+        reconcile(instance, gh.seams())
+        assert gh.deleted == []
+        assert "1 asset(s) on the inbox release have no capture pointer" in gh.out
+        assert f"{NAME} (3 bytes)" not in gh.out
+
+
+STRAY = {
+    "id": 999,
+    "name": "stray.png",
+    "size": 7,
+    "url": "https://api.github.com/repos/owner/instance/releases/assets/999",
+}
+
+
+class TestResult:
+    """What a reconcile found, as the caller driving it in process reads it."""
+
+    def test_a_clean_reconcile_counts_what_it_moved_and_what_is_there(self, instance):
+        write_capture(instance)
+        write_capture(instance, "20260818-101531.md", asset=None)
+        result = reconcile(instance, FakeGithub().seams())
+        assert result == InboxResult(
+            materialized=1, captures=2, written=(REL, "inbox/20260818-101530.md")
+        )
+
+    def test_every_file_brought_in_is_counted(self, instance):
+        write_capture(instance)
+        write_capture(instance, "20260818-101531.md")
+        assert reconcile(instance, FakeGithub().seams()).materialized == 2
+
+    def test_no_inbox_is_an_empty_result(self, tmp_path):
+        assert reconcile(Instance(root=tmp_path), FakeGithub().seams()) == InboxResult()
+
+    def test_each_failed_capture_is_named_with_the_reason_its_line_gives(self, instance):
+        unreadable = instance.root / "inbox" / "1.md"
+        unreadable.parent.mkdir(exist_ok=True)
+        unreadable.write_bytes(b"\xff\xfe")
+        write_capture(instance, "2.md", asset="https://evil.example/a/1")
+        write_capture(instance, "3.md")
+        write_capture(instance, "4.md", asset=OTHER_ASSET_URL)
+        gh = FakeGithub()
+        gh.blobs[OTHER_ASSET_URL] = DATA
+
+        def drop_one(url, token):
+            if url == OTHER_ASSET_URL:
+                raise OSError("connection reset")
+            return gh.download(url, token)
+
+        result = reconcile(instance, dataclasses.replace(gh.seams(), download=drop_one))
+        assert (result.materialized, result.captures, result.exit_code) == (1, 4, 1)
+        assert [failure.capture for failure in result.failures] == ["1.md", "2.md", "4.md"]
+        assert result.failures[-1].why == "connection reset"
+        assert [f"  FAIL {failure.capture}: {failure.why}" for failure in result.failures] == [
+            line for line in gh.lines if "FAIL" in line
+        ]
+
+    def test_staged_captures_without_auth_fail_as_a_whole(self, instance):
+        write_capture(instance)
+        gh = FakeGithub()
+        result = reconcile(instance, gh.seams(token=None))
+        assert result == InboxResult(
+            captures=1, failures=(InboxFailure(capture=None, why=gh.lines[-1]),), exit_code=1
+        )
+
+    def test_a_release_that_will_not_answer_is_a_failure_of_no_capture(self, instance):
+        write_capture(instance, asset=None)
+        gh = FakeGithub(release_status=500)
+        result = reconcile(instance, gh.seams())
+        why = f"release lookup on {REPO} returned 500"
+        assert result == InboxResult(
+            captures=1, failures=(InboxFailure(capture=None, why=why),), exit_code=1
+        )
+        assert gh.lines[-1] == f"FAIL: {why}"
+
+    def test_stray_assets_are_one_note_and_no_failure(self, instance):
+        write_capture(instance, asset=None)
+        gh = FakeGithub(assets=[STRAY])
+        result = reconcile(instance, gh.seams())
+        [note] = result.notes
+        assert result.exit_code == 0
+        assert note.startswith("1 asset(s) on the inbox release have no capture pointer")
+        assert note.endswith(f": stray.png (7 bytes) — {STRAY['url']}")
+        assert gh.lines[-1] == f"  stray.png (7 bytes) — {STRAY['url']}"
+
+    def test_skipped_release_checks_are_a_note_and_no_failure(self, instance):
+        write_capture(instance, asset=None)
+        gh = FakeGithub()
+        result = reconcile(instance, gh.seams(token=None))
+        assert result.exit_code == 0
+        assert [f"note: {note}" for note in result.notes] == [gh.lines[-1]]
+
+    def test_an_asset_that_would_not_delete_is_a_note_and_still_materialized(self, instance):
+        write_capture(instance)
+        gh = FakeGithub()
+
+        def undeletable(url, token, method="GET", data=None):
+            return (500, None) if method == "DELETE" else gh.api(url, token, method, data)
+
+        result = reconcile(instance, dataclasses.replace(gh.seams(), api=undeletable))
+        [note] = result.notes
+        assert (result.materialized, result.failures, result.exit_code) == (1, (), 0)
+        assert f"  warn {note}" in gh.lines
+
+
+class TestWritten:
+    """The paths to commit, which hold wherever the reconcile failed."""
+
+    CAPTURE = "inbox/20260818-101530.md"
+
+    def test_a_pointer_that_will_not_rewrite_still_leaves_its_media_file(
+        self, instance, monkeypatch
+    ):
+        write_capture(instance)
+        gh = FakeGithub()
+
+        def full(_path, _text):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr("dex_engine.atomic.write_text", full)
+        result = reconcile(instance, gh.seams())
+        assert gh.deleted == [ASSET_URL]
+        assert (result.materialized, result.exit_code) == (0, 1)
+        assert result.written == (REL,)
+
+    def test_the_next_run_names_that_file_again_with_its_capture(self, instance):
+        # The asset is gone and the file may never have been committed.
+        write_capture(instance)
+        dest = instance.root / REL
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(DATA)
+        result = reconcile(instance, FakeGithub(asset_status=404).seams())
+        assert result.materialized == 1
+        assert result.written == (REL, self.CAPTURE)
+
+    def test_a_file_an_interrupted_run_fetched_is_named(self, instance):
+        write_capture(instance)
+        dest = instance.root / REL
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(DATA)
+        gh = FakeGithub()
+        assert reconcile(instance, gh.seams()).written == (REL, self.CAPTURE)
+        assert gh.downloads == 0
+
+    def test_two_captures_of_one_asset_name_its_file_once(self, instance):
+        write_capture(instance)
+        write_capture(instance, "20260818-101531.md")
+        result = reconcile(instance, FakeGithub().seams())
+        assert result.written == (REL, self.CAPTURE, "inbox/20260818-101531.md")
+
+    def test_a_file_that_is_no_lfs_pointer_is_not_to_be_committed(self, instance):
+        write_capture(instance)
+        result = reconcile(instance, FakeGithub(lfs_ok=False).seams())
+        assert result.written == ()
+
+    def test_nothing_staged_writes_nothing(self, instance):
+        write_capture(instance, asset=None)
+        assert reconcile(instance, FakeGithub().seams()).written == ()
+
+
+class TestAFileThatDidNotStage:
+    """What git holds after a raw binary was staged, over real git with no LFS filter."""
+
+    @pytest.fixture
+    def staged(self, instance, own_git, monkeypatch) -> Instance:
+        (instance.root / ".gitattributes").write_text("media/** filter=lfs -text\n")
+        write_capture(instance)
+        own_git(instance.root, "init", "-q")
+        own_git(instance.root, "add", "-A")
+        own_git(instance.root, "commit", "-q", "-m", "first")
+        monkeypatch.chdir(instance.root)
+        return instance
+
+    @staticmethod
+    def seams(gh: FakeGithub) -> GithubSeams:
+        def git(args):
+            return gh.git(args) if args[0] == "config" else _run_git(args)
+
+        return dataclasses.replace(gh.seams(), git=git)
+
+    def test_it_is_gone_from_the_disk_and_the_index_and_fetched_again(self, staged):
+        gh = FakeGithub()
+        result = reconcile(staged, self.seams(gh))
+        assert [failure.capture for failure in result.failures] == ["20260818-101530.md"]
+        assert _run_git(["status", "--porcelain", "--untracked-files=all"]) == (0, "")
+        assert not (staged.root / REL).parent.exists()
+        reconcile(staged, self.seams(gh))
+        assert gh.downloads == 2
+
+    def test_one_already_committed_comes_back_as_it_was(self, staged, own_git):
+        # Another machine's run committed it as its pointer, and died before
+        # the capture was repointed.
+        pointer = "version https://git-lfs.github.com/spec/v1\nsize 1\n"
+        (staged.root / REL).parent.mkdir(parents=True)
+        (staged.root / REL).write_text(pointer)
+        own_git(staged.root, "add", "-A")
+        own_git(staged.root, "commit", "-q", "-m", "recovered")
+        reconcile(staged, self.seams(FakeGithub()))
+        assert (staged.root / REL).read_text() == pointer
+        assert _run_git(["status", "--porcelain", "--untracked-files=all"]) == (0, "")
+
+
+class TestInterruption:
+    """The release checks run after assets are deleted, so an error there loses nothing."""
+
+    @pytest.fixture
+    def offline(self) -> FakeGithub:
+        """GitHub dropping out once the captures are in, at the release lookup."""
+
+        class Dropping(FakeGithub):
+            def api(self, url, token, method="GET", data=None):
+                if url == RELEASE_URL:
+                    raise urllib.error.URLError("network is down")
+                return super().api(url, token, method, data)
+
+        return Dropping()
+
+    def test_the_result_still_says_what_has_to_be_committed(self, instance, offline):
+        capture = write_capture(instance)
+        result = reconcile(instance, offline.seams())
+        assert offline.deleted == [ASSET_URL]
+        assert (result.materialized, result.exit_code) == (1, 1)
+        assert result.written == (REL, f"inbox/{capture.name}")
+        assert isinstance(result.interruption, urllib.error.URLError)
+        assert result.failures == (
+            InboxFailure(capture=None, why="<urlopen error network is down>"),
+        )
+
+    def test_an_error_with_no_words_is_named_by_its_class(self, instance):
+        class TimingOut(FakeGithub):
+            def api(self, url, token, method="GET", data=None):  # noqa: ARG002 — the seam's shape
+                raise TimeoutError
+
+        write_capture(instance, asset=None)
+        [failure] = reconcile(instance, TimingOut().seams()).failures
+        assert failure.why == "TimeoutError"
+
+    @pytest.mark.usefixtures("no_directives_pending")
+    def test_the_command_exits_on_the_error_itself(self, instance, offline, monkeypatch, capsys):
+        write_capture(instance)
+        monkeypatch.chdir(instance.root)
+        monkeypatch.setattr("dex_engine.inbox.default_seams", offline.seams)
+        with pytest.raises(SystemExit) as exited:
+            main([])
+        assert exited.value.code == "dex-inbox: <urlopen error network is down>"
+        assert "commit and push the materialized media now" in offline.lines[-1]
+        assert capsys.readouterr().out == ""
 
 
 class TestEnsure:
@@ -496,9 +797,9 @@ class TestMain:
         def use(name: str, code: int) -> list[tuple[Instance, GithubSeams]]:
             calls: list[tuple[Instance, GithubSeams]] = []
 
-            def fake(given: Instance, seams: GithubSeams) -> int:
+            def fake(given: Instance, seams: GithubSeams) -> InboxResult | int:
                 calls.append((given, seams))
-                return code
+                return code if name == "ensure" else InboxResult(exit_code=code)
 
             monkeypatch.setattr(f"dex_engine.inbox.{name}", fake)
             monkeypatch.chdir(instance.root)

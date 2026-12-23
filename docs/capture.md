@@ -15,8 +15,8 @@ One capture = one markdown file in `inbox/` at the instance repo root, created
 through the GitHub contents API. The commit is the delivery; there is no
 server-side machinery. The next run processes each file and deletes it.
 
-The capture file IS the provenance record — the processor
-(`dex enrich item new`) stamps the corpus item from it:
+The capture file IS the provenance record — the run stamps the corpus item
+from it:
 
 - `{name}` — the filename's timestamp becomes the item's capture date;
 - the body — the URL and/or note — becomes the item body **verbatim**
@@ -87,9 +87,8 @@ creates it), and the capture file points at it:
    the note
    ```
 
-At the next run, `bin/dex inbox` downloads the asset into `media/<id>/`, the
-id keyed by the asset and never by its file name, which may recur,
-verifies it staged under LFS, deletes the asset, and rewrites the capture's
+The next run downloads the asset into `media/<id>/`, the id keyed by the
+asset and never by its file name, which may recur, verifies it staged under LFS, deletes the asset, and rewrites the capture's
 frontmatter to `media:` — in that order, so a binary that failed to stage
 never loses its only remote copy. End state: media in LFS, git history
 text-only, release empty.
@@ -126,5 +125,4 @@ printf -- '---\nasset: %s\nname: %s\n---\n\n%s\n' "$asset" "$stamp.jpg" "the not
 - **Wrapped base64**: the contents API rejects base64 containing line breaks.
   Encode without wrapping.
 - **Orphaned assets**: if the asset uploads but the pointer PUT fails, the
-  asset sits on the release unreferenced. `bin/dex inbox` reports these at
-  every run.
+  asset sits on the release unreferenced. Every run reports these.

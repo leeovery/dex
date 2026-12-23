@@ -15,9 +15,10 @@ missing, unknown, or mistyped key raises :class:`PayloadError` naming the
 surface and the key — never a half-rendered report.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import NoReturn, TypeVar
 
+from dex_engine.pipeline.results import needs_you
 from dex_engine.pipeline.types import OUTSTANDING, PARKED, Need, Status
 
 from . import kernel
@@ -29,11 +30,6 @@ class PayloadError(ValueError):
     """A surface payload does not conform to that surface's shape."""
 
 
-# The split that decides which section a parked entry lands in: `manual` is
-# the engine saying it has given up, and only a person moves it. Everything
-# else re-enters the queue unasked — blocked once its backoff runs out,
-# waiting when a provider appears, error when a newer engine ships.
-_OWNER_IS_YOU = frozenset({Status.MANUAL})
 _PROVIDER_STATES = frozenset({"active", "available", "unavailable"})
 
 
@@ -244,7 +240,15 @@ def _parked_rows(
             entry,
             required=frozenset({"item", "url", "status", "reason"}),
             optional=frozenset(
-                {"attempts", "attempt_cap", "next_try", "resting", "drainable", "cognitive"}
+                {
+                    "need",
+                    "attempts",
+                    "attempt_cap",
+                    "next_try",
+                    "resting",
+                    "drainable",
+                    "cognitive",
+                }
             ),
             where=where,
         )
@@ -261,13 +265,9 @@ def _parked_rows(
             "status": status,
             "reason": _str_at(surface, entry, "reason", where),
         }
-        if "attempts" in entry:
-            row["attempts"] = _int_at(surface, entry, "attempts", where)
-        for key, read in (("attempt_cap", _int_at), ("next_try", _str_at)):
-            if key in entry:
-                if "attempts" not in entry:
-                    _fail(surface, f"{where}{key} without attempts says nothing")
-                row[key] = read(surface, entry, key, where)
+        if "need" in entry:
+            _need_at(surface, entry, "need", where)
+        row |= _parked_retry(surface, entry, where)
         for key in _PARKED_MARKERS:
             if _marker_at(surface, entry, key, where):
                 row[key] = True
@@ -279,6 +279,19 @@ def _parked_rows(
             )
         rows.append(row)
     return rows
+
+
+def _parked_retry(surface: str, entry: Mapping[str, object], where: str) -> dict[str, object]:
+    """A parked row's retry state, checked: the attempt it is on, the cap, the next try."""
+    retry: dict[str, object] = {}
+    if "attempts" in entry:
+        retry["attempts"] = _int_at(surface, entry, "attempts", where)
+    for key, read in (("attempt_cap", _int_at), ("next_try", _str_at)):
+        if key in entry:
+            if "attempts" not in entry:
+                _fail(surface, f"{where}{key} without attempts says nothing")
+            retry[key] = read(surface, entry, key, where)
+    return retry
 
 
 # A parked row's classification markers, each present-means-true.
@@ -318,23 +331,9 @@ _DRAINABLE_NOTE = "a provider is active — drains on the next run"
 _COGNITIVE_NOTE = "no provider will appear — you read this one"
 
 
-def _owner_is_you(row: dict[str, object]) -> bool:
-    """Whether the row's next action belongs to the reader, not the engine.
-
-    ``manual`` always does; a ``resting`` row does too, whatever its
-    status — the builder marked it because the engine will not touch it
-    (a media unit deferred under ``media_fetch: none``), so only the
-    owner's own change of config moves it. So does a ``cognitive`` one:
-    its capability resolves to the floor, which is the reader's eyes, and
-    filing it under the engine put it on the retry list of a report whose
-    own cognitive section said the engine could not do it.
-    """
-    return row["status"] in _OWNER_IS_YOU or bool(row.get("resting") or row.get("cognitive"))
-
-
 def _parked_section(parked: list[dict[str, object]], *, mine: bool) -> str:
     """One parked section: the entries whose next action belongs to one owner."""
-    rows = [row for row in parked if _owner_is_you(row) == mine]
+    rows = [row for row in parked if needs_you(row) == mine]
     if not rows:
         return ""
     if mine:
@@ -454,6 +453,8 @@ def _render_enrich_report(payload: Mapping[str, object]) -> str:
           "items": [{"id": str, "reason": str}],     # items with new material
           "parked": [{"item": str, "url": str,       # survives the session
                       "status": str, "reason": str,
+                      "need": str,                   # optional, never printed: the
+                                                     #   capability it waits on
                       "attempts": int,               # optional: retry state
                       "attempt_cap": int,            #   (blocked entries)
                       "next_try": str,               # optional, beside attempts:
@@ -1322,6 +1323,416 @@ def _sync_migration(surface: str, migration: Mapping[str, object], *, where: str
 
 
 # ---------------------------------------------------------------------------
+# run-report — one pass, and the jobs it leaves for the session
+# ---------------------------------------------------------------------------
+
+_RUN_REFERENCES = ".claude/skills/dex-run/references"
+_GATES = (
+    f"the rules are in `{_RUN_REFERENCES}/gates.md`; nothing after this has run, because it "
+    "would build on it"
+)
+_INGEST_ITEM = f"`{_RUN_REFERENCES}/ingest-item.md`"
+
+# Each kind of job: its section's title, what one row of it is, where they are
+# worth counting, and how it is done.
+_RUN_JOBS: dict[str, tuple[str, str, str]] = {
+    "branch": (
+        "Set the checkout right",
+        "",
+        (
+            f"the rules are in `{_RUN_REFERENCES}/gates.md`; a run works only on the branch "
+            "captures arrive on, with nothing half done in it"
+        ),
+    ),
+    "leftovers": ("Settle what was left uncommitted", "file", _GATES),
+    "anomaly": ("Repair what a migration could not", "row", _GATES),
+    "conflict": ("Resolve the pull's conflict", "file", _GATES),
+    "repair": (
+        "Repair what will not read",
+        "file",
+        (
+            "each repair, and the narrow sanction for it, is in "
+            "`.claude/skills/dex-lint/references/repairs.md`"
+        ),
+    ),
+    "directive": (
+        "Perform the directive",
+        "directive",
+        (
+            "do exactly what `bin/dex directive show <n>` says, then record it with "
+            "`bin/dex directive done <n>`; nothing after this has run, because content waits "
+            "for it"
+        ),
+    ),
+    "capture": (
+        "Settle these captures",
+        "capture",
+        f"none became an item, and each is still in `inbox/`; the rules are in {_INGEST_ITEM}",
+    ),
+    "write-up": ("Write these up", "item", f"each step is in {_INGEST_ITEM}"),
+    "read": (
+        "Read these yourself",
+        "source",
+        f"nothing mechanical reads them; how to close one is in {_INGEST_ITEM}",
+    ),
+    "describe": (
+        "Describe this media",
+        "item",
+        (
+            "view each file with no description and write one through "
+            "`bin/dex enrich item describe <item> --of <file> --file cache/description.md`"
+        ),
+    ),
+    "parked": (
+        "Judge what is parked",
+        "source",
+        f"the engine has given up on each; the heal procedure is in {_INGEST_ITEM}",
+    ),
+    "check": (
+        "Repair and judge the health check",
+        "check",
+        "follow `.claude/skills/dex-lint/SKILL.md` from its repairs, over the report below",
+    ),
+}
+
+# Kinds that are one job however many rows say what it covers.
+_RUN_ONE_JOB = frozenset({"branch", "leftovers", "conflict"})
+
+# What one of each kind is called where it is only counted or named.
+_RUN_NOUNS: dict[str, tuple[str, str]] = {
+    "branch": ("wrong checkout", "wrong checkouts"),
+    "leftovers": ("lot of uncommitted files", "lots of uncommitted files"),
+    "anomaly": ("migration anomaly", "migration anomalies"),
+    "conflict": ("file in conflict", "files in conflict"),
+    "repair": ("repair", "repairs"),
+    "directive": ("directive", "directives"),
+    "capture": ("capture", "captures"),
+    "write-up": ("write-up", "write-ups"),
+    "read": ("source to read", "sources to read"),
+    "describe": ("item to describe", "items to describe"),
+    "parked": ("parked source", "parked sources"),
+    "check": ("health check finding", "health check findings"),
+}
+
+_RUN_BUSY = "Another run is already working in this instance"
+_RUN_QUIET = "Nothing left to do"
+# What a pass finds standing at every run, and says without making a report of it.
+_RUN_STANDING = frozenset({"waiting", "left", "unread", "set_aside"})
+
+
+def _render_run_report(payload: Mapping[str, object]) -> str:
+    """Render one pass of the run command: what is left for the session, and what it did.
+
+    Payload::
+
+        {
+          "busy": {"since": str,      # optional, and then alone: another pass holds
+                   "doing": str,      #   the instance; both optional, as it said
+                   "done": true},     #   optional: this one came to say a list is done
+          "reread": [str],            # optional: instruction files sync replaced
+          "jobs": [                   # optional: one per kind of job, in order
+            {"kind": str,             #   a key of the kinds this surface knows
+             "notes": [str],          #   optional: what holds for the whole section
+             "rows": [{"name": str,   #   an item id, a path or a number, whole
+                       "tags": [str],       # optional
+                       "details": [str]}],  # optional
+             "report": str}],         #   optional: a rendered report, verbatim
+          "end": true,                # optional: the session has just been over every
+                                      #   job above and changed none, so the run ends
+          "closed": [{"kind": str,    # optional: the jobs handed out and done since,
+                      "names": [str]}],  # by kind, each whole
+          "did": [str],               # optional: what the pass did, a line each
+          "waiting": [{"on": str,     # optional: what sources wait on, nobody having
+                       "count": int}],   #   to act, and how many do
+          "left": [{"kind": str,      # optional: what still stands and was looked at
+                    "count": int}],   #   and left, how many of each kind
+          "unread": [{"item": str,    # optional: the items nothing could be read of, whole,
+                      "sources": [str]}],  # and the sources of each that were left
+          "set_aside": [{"kind": str,    # optional: what still stands and was tried too
+                         "name": str,    #   often, whole
+                         "missing": [str]}],  # what it still lacks
+          "unchecked": [{"kind": str,    # optional: what was handed out before, and this
+                         "name": str}],  #   pass ended too early to check
+          "switch": {...},            # optional: as sync-report carries it
+          "lens": str,                # optional: as sync-report carries it
+          "connect": [{...}],         # optional: as sync-report carries it
+          "owner": [str],             # optional: more lines for the owner
+          "wrong": [str],             # optional: what went wrong
+          "failed": true,             # optional: the pass itself failed
+        }
+
+    Only sections that hold something print. A pass that did nothing and has
+    no job is one line, which says besides what waits, what was left, what
+    that leaves unwritten and what was set aside, so that nothing owed goes
+    without a word.
+    """
+    surface = "run-report"
+    _check_keys(
+        surface,
+        payload,
+        required=frozenset(),
+        optional=frozenset(
+            {
+                "busy",
+                "reread",
+                "jobs",
+                "end",
+                "closed",
+                "did",
+                "waiting",
+                "left",
+                "unread",
+                "set_aside",
+                "unchecked",
+                "switch",
+                "lens",
+                "connect",
+                "owner",
+                "wrong",
+                "failed",
+            }
+        ),
+    )
+    if "busy" in payload:
+        return kernel.document([_run_busy(surface, payload)])
+    says = (_run_waiting, _run_left, _run_unread)
+    standing = [*filter(None, (say(surface, payload) for say in says))]
+    set_aside = _run_set_aside(surface, payload)
+    if not any(said for key, said in payload.items() if key not in _RUN_STANDING):
+        named = ", ".join(f"{noun} {kernel.code(name)}" for noun, name, _ in set_aside)
+        aside = [f"set aside after three tries: {named}"] if named else []
+        return kernel.document([f"{'; '.join([_RUN_QUIET, *standing, *aside])}."])
+    failed = _marker_at(surface, payload, "failed", "")
+    end = _marker_at(surface, payload, "end", "")
+    jobs = _run_jobs(surface, payload)
+    count = sum(held for held, _ in jobs)
+    did = [
+        *_run_closed(surface, payload),
+        *_str_list_at(surface, payload, "did"),
+        *filter(None, _sync_switch(surface, payload)),
+        *standing,
+    ]
+    owner = [
+        *filter(None, _sync_lens(surface, payload)),
+        *_sync_connect(surface, payload),
+        *_str_list_at(surface, payload, "owner"),
+    ]
+    return kernel.document(
+        [
+            kernel.heading(_run_head(count, failed=failed)),
+            *_run_section(
+                "Sync replaced these: read again any you have read",
+                _str_list_at(surface, payload, "reread"),
+            ),
+            *(block for _, blocks in jobs for block in blocks),
+            *_run_section("What the pass did", did),
+            *_run_section(
+                "Set aside after three tries, until something about them changes or a new engine "
+                "release comes",
+                [
+                    f"{noun} {kernel.code(name)}, still missing: {', '.join(missing)}"
+                    for noun, name, missing in set_aside
+                ],
+            ),
+            *_run_section(
+                "Not checked: handed out before, and this pass ended too early to tell",
+                _run_unchecked(surface, payload),
+            ),
+            *_run_section("For the owner", owner),
+            *_run_section("What went wrong", _str_list_at(surface, payload, "wrong")),
+            "",
+            _run_next(count, failed=failed, end=end),
+        ]
+    )
+
+
+def _run_busy(surface: str, payload: Mapping[str, object]) -> str:
+    holder = payload["busy"]
+    if not isinstance(holder, Mapping) or len(payload) > 1:
+        _fail(surface, "busy must be an object, and the only key")
+    _check_keys(
+        surface,
+        holder,
+        required=frozenset(),
+        optional=frozenset({"since", "doing", "done"}),
+        where="busy.",
+    )
+    line = _RUN_BUSY
+    if "since" in holder:
+        line += f", since {_str_at(surface, holder, 'since', 'busy.')}"
+    if "doing" in holder:
+        line += f" ({_str_at(surface, holder, 'doing', 'busy.')})"
+    line += ", so this one did nothing."
+    if _marker_at(surface, holder, "done", "busy."):
+        line += " Run `bin/dex run --done` again once it has finished."
+    return line
+
+
+def _run_rows(
+    surface: str, payload: Mapping[str, object], key: str, *fields: str
+) -> Iterator[tuple[str, Mapping[str, object]]]:
+    """Each row under ``key``, holding exactly ``fields``, with where it is for an error to say."""
+    for i, row in enumerate(_obj_list_at(surface, payload, key, required=False)):
+        where = f"{key}[{i}]."
+        _check_keys(surface, row, required=frozenset(fields), optional=frozenset(), where=where)
+        yield where, row
+
+
+def _run_waiting(surface: str, payload: Mapping[str, object]) -> str:
+    """What sources wait on, as one clause: ``2 sources wait on the queue, 1 on a provider``."""
+    said = []
+    for where, row in _run_rows(surface, payload, "waiting", "on", "count"):
+        count = _int_at(surface, row, "count", where)
+        on = f"on {_str_at(surface, row, 'on', where)}"
+        waits = f"{kernel.plural(count, 'source')} {_agree(count, 'waits', 'wait')}"
+        said.append(f"{count} {on}" if said else f"{waits} {on}")
+    return ", ".join(said)
+
+
+# Closed whole, so there is nothing to name or count.
+_RUN_CLOSED = {
+    "branch": "the checkout was put right",
+    "leftovers": "the files left uncommitted were settled",
+}
+
+
+def _run_noun(surface: str, row: Mapping[str, object], where: str, count: int = 1) -> str:
+    kind = _str_at(surface, row, "kind", where)
+    if kind not in _RUN_NOUNS:
+        _fail(surface, f"{where}kind must be one of {', '.join(_RUN_NOUNS)}, got {kind!r}")
+    return _agree(count, *_RUN_NOUNS[kind])
+
+
+def _run_left(surface: str, payload: Mapping[str, object]) -> str:
+    """What was looked at and left, as one clause: ``2 parked sources looked at and left``."""
+    counted = []
+    for where, row in _run_rows(surface, payload, "left", "kind", "count"):
+        count = _int_at(surface, row, "count", where)
+        counted.append(f"{count} {_run_noun(surface, row, where, count)}")
+    return f"{', '.join(counted)} looked at and left" if counted else ""
+
+
+def _run_unread(surface: str, payload: Mapping[str, object]) -> str:
+    """The items with nothing to write up from, as one clause, each with its sources."""
+    named = [
+        f"{kernel.code(_str_at(surface, row, 'item', where))} "
+        f"({', '.join(_str_list_at(surface, row, 'sources', where))})"
+        for where, row in _run_rows(surface, payload, "unread", "item", "sources")
+    ]
+    return (
+        f"not written up, because nothing of it could be read: {', '.join(named)}" if named else ""
+    )
+
+
+def _run_closed(surface: str, payload: Mapping[str, object]) -> list[str]:
+    lines = []
+    for where, row in _run_rows(surface, payload, "closed", "kind", "names"):
+        names = _str_list_at(surface, row, "names", where)
+        called = _run_noun(surface, row, where, len(names))
+        whole = _RUN_CLOSED.get(_str_at(surface, row, "kind", where))
+        lines.append(whole or f"closed {len(names)} {called}: {', '.join(map(kernel.code, names))}")
+    return lines
+
+
+def _run_set_aside(surface: str, payload: Mapping[str, object]) -> list[tuple[str, str, list[str]]]:
+    """Each job set aside, as its noun, its name and what it lacks."""
+    return [
+        (
+            _run_noun(surface, row, where),
+            _str_at(surface, row, "name", where),
+            _str_list_at(surface, row, "missing", where),
+        )
+        for where, row in _run_rows(surface, payload, "set_aside", "kind", "name", "missing")
+    ]
+
+
+def _run_unchecked(surface: str, payload: Mapping[str, object]) -> list[str]:
+    return [
+        f"{_run_noun(surface, row, where)} {kernel.code(_str_at(surface, row, 'name', where))}"
+        for where, row in _run_rows(surface, payload, "unchecked", "kind", "name")
+    ]
+
+
+def _run_head(count: int, *, failed: bool) -> str:
+    left = f"{kernel.plural(count, 'job')} for you" if count else ""
+    if failed:
+        return f"Run — {', '.join(filter(None, ('failed', left)))}"
+    return f"Run — {left or _RUN_QUIET.lower()}"
+
+
+def _run_next(count: int, *, failed: bool, end: bool) -> str:
+    if end:
+        return (
+            f"{kernel.bold('Next')} — nothing above has changed since it was last listed, so "
+            "trying it again now gains nothing. End the run here, and say so in the closing "
+            "report: a later run takes it up again."
+        )
+    if count:
+        return f"{kernel.bold('Next')} — do the jobs above, then run `bin/dex run --done`."
+    if failed:
+        return (
+            f"{kernel.bold('Next')} — no job is listed. What the pass did is committed, unless "
+            "said above, and a later run gets no further until what went wrong has passed or "
+            "been put right."
+        )
+    return f"{_RUN_QUIET}."
+
+
+def _run_jobs(surface: str, payload: Mapping[str, object]) -> list[tuple[int, list[str]]]:
+    """Each job section as how many jobs it holds, and its blocks."""
+    return [
+        _run_job(surface, job, f"jobs[{i}].")
+        for i, job in enumerate(_obj_list_at(surface, payload, "jobs", required=False))
+    ]
+
+
+def _run_job(surface: str, job: Mapping[str, object], where: str) -> tuple[int, list[str]]:
+    _check_keys(
+        surface,
+        job,
+        required=frozenset({"kind", "rows"}),
+        optional=frozenset({"notes", "report"}),
+        where=where,
+    )
+    kind = _str_at(surface, job, "kind", where)
+    if kind not in _RUN_JOBS:
+        _fail(surface, f"{where}kind must be one of {', '.join(_RUN_JOBS)}, got {kind!r}")
+    title, noun, how = _RUN_JOBS[kind]
+    rows = _obj_list_at(surface, job, "rows", required=True)
+    if not rows:
+        _fail(surface, f"{where}rows must name at least one {noun or 'row'}")
+    heading = f"{title} — {kernel.plural(len(rows), noun)}" if noun else title
+    blocks = ["", kernel.heading(heading, level=3), "", f"{kernel.bold('How')} — {how}."]
+    blocks += ["", *map(kernel.bullet, _str_list_at(surface, job, "notes", where)), ""]
+    blocks += [_run_row(surface, row, f"{where}rows[{i}].") for i, row in enumerate(rows)]
+    if "report" in job:
+        report = job["report"]
+        if not isinstance(report, str) or not report.strip():
+            _fail(surface, f"{where}report must be a rendered report, got {report!r}")
+        blocks += ["", report.strip()]
+    return 1 if kind in _RUN_ONE_JOB else len(rows), blocks
+
+
+def _run_row(surface: str, row: Mapping[str, object], where: str) -> str:
+    _check_keys(
+        surface,
+        row,
+        required=frozenset({"name"}),
+        optional=frozenset({"tags", "details"}),
+        where=where,
+    )
+    details = _str_list_at(surface, row, "details", where)
+    entry = _entry(_str_at(surface, row, "name", where), *_str_list_at(surface, row, "tags", where))
+    return "\n".join([entry, *map(kernel.detail, details)])
+
+
+def _run_section(title: str, lines: list[str]) -> list[str]:
+    if not lines:
+        return []
+    return ["", kernel.heading(title, level=3), "", *map(kernel.bullet, lines)]
+
+
+# ---------------------------------------------------------------------------
 # ingest-receipt — the per-item receipt the session renders
 # ---------------------------------------------------------------------------
 
@@ -1958,6 +2369,7 @@ SURFACES: dict[str, Callable[[Mapping[str, object]], str]] = {
     "item-status": _render_item_status,
     "capability-report": _render_capability_report,
     "sync-report": _render_sync_report,
+    "run-report": _render_run_report,
     "ingest-receipt": _render_ingest_receipt,
     "health-report": _render_health_report,
 }

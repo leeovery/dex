@@ -27,6 +27,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn
 
@@ -48,6 +49,8 @@ __all__ = [
     "MAX_STEPS",
     "MAX_STEP_CHARS",
     "IssuePayloadError",
+    "Observation",
+    "file_observed",
     "observed_fingerprint",
     "report_observed",
 ]
@@ -79,6 +82,7 @@ KNOWN_VERBS = (
     "new",
     "normalize",
     "render",
+    "run",
     "serve",
     "sync",
 )
@@ -137,6 +141,17 @@ _EXCERPT_CHARS = 40
 
 class IssuePayloadError(ValueError):
     """An issue payload does not conform, or a public field leaks instance content."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Observation:
+    """One defect as it was seen. All of it is filed but ``note``, which stays here."""
+
+    verb: str
+    expected: str
+    observed: str
+    steps: tuple[str, ...] = ()
+    note: str | None = None
 
 
 def observed_fingerprint(*, verb: str, expected: str, observed: str) -> str:
@@ -206,24 +221,62 @@ def report_observed(  # noqa: PLR0913 — every input is injected, none ambient
         OSError: The payload file cannot be read.
     """
     payload = _load(payload_path)
-    verb = _verb(payload_path, payload)
-    expected = _clause(payload_path, payload, "expected")
-    observed = _clause(payload_path, payload, "observed")
-    steps = _steps(payload_path, payload)
-    note = _note(payload_path, payload)
-    _reject_leaks(
-        payload_path,
-        [("expected", expected), ("observed", observed)]
-        + [(f"steps[{i}]", step) for i, step in enumerate(steps)],
+    seen = Observation(
+        verb=_verb(payload_path, payload),
+        expected=_clause(payload_path, payload, "expected"),
+        observed=_clause(payload_path, payload, "observed"),
+        steps=tuple(_steps(payload_path, payload)),
+        note=_note(payload_path, payload),
     )
-    fp = observed_fingerprint(verb=verb, expected=expected, observed=observed)
+    try:
+        outcome = file_observed(
+            seen,
+            enabled=enabled,
+            state_dir=state_dir,
+            engine_version=engine_version,
+            today=today,
+            gh=gh,
+        )
+    except IssuePayloadError as leaks:
+        _fail(payload_path, str(leaks))
+    return _render_outcome(outcome, fp=_fingerprint(seen), note=seen.note)
+
+
+def file_observed(  # noqa: PLR0913 — every input is injected, none ambient
+    seen: Observation,
+    *,
+    enabled: bool,
+    state_dir: Path,
+    engine_version: str,
+    today: Callable[[], datetime.date],
+    gh: issues.GhRunner,
+) -> issues.FilerOutcome:
+    """File one observation through the shared mechanism, unless a public field leaks.
+
+    Args:
+        seen: What was observed.
+        enabled: The ``report_issues`` config gate.
+        state_dir: The directory holding the local memory.
+        engine_version: The running engine's version (injected).
+        today: Injected clock.
+        gh: The ``gh`` seam.
+
+    Returns:
+        What the filer did.
+
+    Raises:
+        IssuePayloadError: A public field trips a leak rejector. Nothing is
+            filed and nothing is written.
+    """
+    _reject_leaks(
+        [("expected", seen.expected), ("observed", seen.observed)]
+        + [(f"steps[{i}]", step) for i, step in enumerate(seen.steps)],
+    )
+    fp = _fingerprint(seen)
 
     def body(regression_of: int | None) -> str:
         return _body(
-            verb=verb,
-            expected=expected,
-            observed=observed,
-            steps=steps,
+            seen,
             fp=fp,
             engine_version=engine_version,
             date=today(),
@@ -232,12 +285,12 @@ def report_observed(  # noqa: PLR0913 — every input is injected, none ambient
 
     filable = issues.Filable(
         fingerprint=fp,
-        title=_title(verb=verb, expected=expected, observed=observed, fp=fp),
-        summary=f"observed report on {verb}",
+        title=_title(seen, fp),
+        summary=f"observed report on {seen.verb}",
         body=body,
-        note=note,
+        note=seen.note,
     )
-    outcome = issues.file_reports(
+    return issues.file_reports(
         [filable],
         enabled=enabled,
         state_dir=state_dir,
@@ -245,25 +298,25 @@ def report_observed(  # noqa: PLR0913 — every input is injected, none ambient
         today=today,
         gh=gh,
     )
-    return _render_outcome(outcome, fp=fp, note=note)
 
 
-def _title(*, verb: str, expected: str, observed: str, fp: str) -> str:
+def _fingerprint(seen: Observation) -> str:
+    return observed_fingerprint(verb=seen.verb, expected=seen.expected, observed=seen.observed)
+
+
+def _title(seen: Observation, fp: str) -> str:
     """The templated title: ``[observed] <verb>: expected …; observed … fp-…``.
 
     The fp suffix is the dedup search key, exactly as on exception
     titles; the bounds on both clauses keep the whole line under
     GitHub's title cap.
     """
-    return f"[observed] {verb}: expected {expected}; observed {observed} fp-{fp}"
+    return f"[observed] {seen.verb}: expected {seen.expected}; observed {seen.observed} fp-{fp}"
 
 
-def _body(  # noqa: PLR0913 — the allowlist IS the parameter list; nothing else can get in
+def _body(
+    seen: Observation,
     *,
-    verb: str,
-    expected: str,
-    observed: str,
-    steps: list[str],
     fp: str,
     engine_version: str,
     date: datetime.date,
@@ -289,15 +342,15 @@ def _body(  # noqa: PLR0913 — the allowlist IS the parameter list; nothing els
         ]
     lines += [
         f"- engine: {engine_version}",
-        f"- verb: {verb}",
+        f"- verb: {seen.verb}",
         f"- date: {date.isoformat()}",
-        f"- expected: {expected}",
-        f"- observed: {observed}",
+        f"- expected: {seen.expected}",
+        f"- observed: {seen.observed}",
         f"- fingerprint: fp-{fp}",
     ]
-    if steps:
+    if seen.steps:
         lines += ["", "steps:"]
-        lines += [f"{i}. {step}" for i, step in enumerate(steps, start=1)]
+        lines += [f"{i}. {step}" for i, step in enumerate(seen.steps, start=1)]
     return "\n".join(lines)
 
 
@@ -409,8 +462,8 @@ def _note(path: Path, payload: dict[str, object]) -> str | None:
     return note
 
 
-def _reject_leaks(path: Path, fields: list[tuple[str, str]]) -> None:
-    """Refuse the payload when any public field trips a scrubber detector.
+def _reject_leaks(fields: list[tuple[str, str]]) -> None:
+    """Refuse the observation when any public field trips a scrubber detector.
 
     ALL fields are scanned before refusing, so the session gets every
     reason at once — abstract, rewrite, retry. One reason per field (the
@@ -424,8 +477,7 @@ def _reject_leaks(path: Path, fields: list[tuple[str, str]]) -> None:
                 reasons.append(f"{name}: contains {what} ({_excerpt(match.group(0))!r}) — {fix}")
                 break
     if reasons:
-        _fail(
-            path,
+        raise IssuePayloadError(
             "a public field leaks instance content, and this verb refuses "
             "rather than scrubs:\n"
             + "\n".join(f"  - {reason}" for reason in reasons)

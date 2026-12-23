@@ -5,135 +5,93 @@ description: Operate this dex instance — sync, process the inbox, drain the pi
 
 # Run
 
-One run leaves the instance clean: everything processable processed and
-pushed, or a loud report of why not. The pipeline's report — not the
-inbox — is the work list: `enrich run` names every item with new or
-changed content, and this session completes the cognitive steps for all
-of them.
-
-Detail lives in `references/` in this skill's directory. Read each
-reference at the step that names it, not before — a reference's
-instructions apply when its step is reached.
+One command, `bin/dex run`, does all of a run that needs no judgment, and
+its report lists what is left for you: the reading, the deciding and the
+writing. This file is all a quiet run needs. Read a reference only when you
+reach the part of the report that names it.
 
 ## Every run
 
-1. **Prepare.** Read `references/preparation.md` now and perform its six
-   steps: anchor → sync → guard → pull → directives → inbox. The
-   invariants: stay inside this instance's root for the whole run and
-   never enter another dex instance; `bin/dex sync` runs before anything
-   else touches state; after sync's commit, a still-dirty tree means a
-   previous run died mid-work — never build on it silently; the reference
-   says how to recover. Pending directives are performed after the pull
-   and before the inbox, in order, each as its own commit.
+1. **Run it.** Work from this instance's root, the folder holding this
+   `.claude/`, and stay in it to the end; never enter another dex instance,
+   even one beside this one. Before anything else touches the instance, run
+   `bin/dex run` with the longest time limit you can give a command. One that
+   outlasts the limit carries on in the background: wait to be told it has
+   finished, and never start a second. If it says another run is already
+   working here, tell the owner so and end.
+2. **Read again** each file the report says sync replaced that you have
+   already read, this one and the contract included, and follow it as it now
+   stands. The others are read when their turn comes.
+3. **Work the list** in the order given. Each section says how its jobs are
+   done, or names the reference that does: read it when you get there, and do
+   every job. What waits on the engine is not yours to act on. If you wrote
+   anything up, answer the two questions in `references/engine-defects.md`
+   before you go on, and file any defect you noticed.
+4. **Run `bin/dex run --done`**, the same way. It commits everything in the
+   tree, so if another session is writing a file there, let it finish first.
+   It pushes your work, checks each job and prints what is left, saying what
+   a job listed again still needs. If it says another run is working here,
+   your work is not committed yet: wait a few minutes and run it again.
+   While it lists jobs, go back to step 2, until it says to end the run. A
+   job you can take no further still gets this step: leave it as it is, and
+   the command counts the try and says what happens next. The one exception
+   is a job whose reference tells you to end the run without `--done`.
+5. **Report** to the owner, as below.
 
-2. **Process.** Read `references/processing.md` now and perform its four
-   steps: an item created from every capture, then `bin/dex enrich run`
-   with its report completed section by section, then the `bin/dex enrich
-   status` backstop, then the reconcile. It dispatches the per-item work,
-   from the corpus item through the lens verdict to the receipt, to
-   `references/ingest-item.md`.
+When the first report says nothing is left to do, one line to the owner ends
+the run, along with whatever it holds for the owner or says went wrong.
 
-3. **Compile the map.** Run `bin/dex map`. The placement and exclusion
-   verbs recompile on their own writes, but wiki pages are edited
-   directly — this closes the gap the session's page edits open, before
-   the health check diffs the artifacts.
+A pass that failed is reported in its own words, loudly, once any jobs it
+listed are done. Never work round a failure by hand, such as by pulling,
+pushing or downloading a staged file yourself, and never leave work half done
+without saying so. With the owner in the session, put the cause right with
+them and run it again.
 
-4. **Health check.** Log lines are `## [YYYY-MM-DD] <op> | <title>`, so a
-   health check reads `## [<date>] lint | …`. If `wiki/log.md` holds no such
-   line dated within the past 7 days, run the dex-lint skill
-   (`.claude/skills/dex-lint`) — including when the inbox was empty.
+## The closing report
 
-5. **Verify.** Working tree clean, everything committed and pushed (a
-   local-only instance, with no origin remote, commits without pushing:
-   the push is skipped, not passed).
+One report to the owner, drawn from everything this run printed and did. Its
+content is fixed and its form is yours: prose where there is substance,
+bullets where there is little. Cover:
 
-6. **Report.** Close with one report to the owner. Its content is fixed;
-   its form is yours. Cover: which directives were performed, which are
-   still pending, and any that failed, with what its check reported; what
-   was ingested (full item ids), what was parked and why, each item the
-   lens verdict dropped (full item id) with its reason, what the health
-   check found or why it was not due, the lens note when the sync report
-   or the health check carried one, any engine defect filed, any config
-   change proposed, and the end state (pushed commit, or clean with
-   nothing to push). "Nothing to do" covers every empty
-   section in one line. Shape the rest to the run — prose where there is
-   substance, bullets where there is little — but item ids, URLs, and
-   paths reach the owner whole, never truncated. Report any failure —
-   auth, network, a command — loudly. Never work around a failure by
-   hand; never leave work half-done silently. A scheduled run never asks
-   the owner questions — it acts or it reports.
+- directives performed, still pending, or failed, with what the check said;
+- each item written up, and each the lens verdict dropped, with its reason;
+- what was parked, left or set aside, and why, and any item not written up
+  because none of its sources could be read;
+- what was recovered, committed as found, or repaired;
+- what the health check found, when one ran;
+- any engine defect filed, and any config change proposed;
+- what went wrong, and everything under **For the owner**;
+- the end state: pushed, committed with no origin to push to (the push is
+  skipped, not passed), or nothing to commit.
 
-   While the sync report carries a **Chat connection** line, close with
-   it: one last footnote, in your own words, saying this dex is not
-   reachable from the Claude desktop app's chat (or is not in its
-   roster — whichever sync raised) and offering to connect it. On a yes,
-   read the URL that line names and do the whole setup yourself; the
-   owner never runs anything.
+One line covers everything with nothing to say. The report sums up what the
+commands printed and pastes none of it, but item ids, URLs and paths are
+always whole.
+
+While there is a **Chat connection** line, close with it: one last footnote
+in your own words, saying where this dex can't be reached from and offering
+to connect it. On a yes, read the URL the line names and do the whole setup
+yourself; the owner never runs anything.
 
 ## Unattended rules
 
-- **Never edit `state/config.json`** (or any owner-editable config) in an
-  unattended run. A config change is a policy decision; the run's job is
-  to surface it: put the proposed change and its rationale in the report,
-  and the owner ratifies it in an attended session. This rule governs
-  the run's own judgment, so it does not apply to a directive: a
-  directive is the engine's decision, not the run's, and has full
-  authority over every file its instructions name.
-- The lens verdict is the run's own judgment, made without asking: an
-  item that yields nothing through the lens is dropped and named in the
-  report, never skipped or left waiting for an attended decision
-  (details in `references/ingest-item.md`).
-- An instance with no lens is a general knowledge dex, which is a
-  legitimate way to run one: it reads every share for its general
-  substance, and its verdict drops only content with nothing in it at
-  all. A **Lens note** on the sync report or the health check (the seed's
-  placeholder lines left in `lens.md`, or a file that cannot be read)
-  says the dex reads as general knowledge until the owner fills in or
-  deletes the file. It is the owner's to act on: carry it into the report
-  and never edit `lens.md` for it.
-- Cap-fired events (depth/URL caps) are internal — they live in the
-  ledger for the health check. An `enrich fetch` refusal is already
-  answered on the engine's own report; the summaries and receipts you
-  write never restate cap fires.
-- An ENGINE defect you observe — output contradicting state on disk, a
-  documented behaviour that did not happen, a verb writing the wrong
-  thing — is filed with `bin/dex issue` per the rubric in
-  `references/processing.md`, and then the run continues: filing is a
-  side errand, never a stop. World and content failures (dead links,
-  paywalls, blocked fetches, poor transcripts) never file — the
-  classifier owns the world.
+- A scheduled run never asks the owner questions: it acts or it reports.
+- **Never edit `state/config.json`**, or any other config of the owner's.
+  Put the change and the reason for it in the report, for the owner to settle
+  in a session with you. Two things may: a directive, over every file its
+  instructions name, because it is the engine's decision and not the run's;
+  and a repair job for a config that won't read, within the limits its
+  reference sets.
+- The lens verdict is yours to make, without asking: an item that yields
+  nothing through the lens is dropped and named in the report, never skipped
+  or left for someone else to decide.
+- A **Lens note** is the owner's to act on: pass it on, and never edit
+  `lens.md` for it.
+- When the engine itself misbehaves, file it by
+  `references/engine-defects.md` and carry on. A dead link, a paywall or a
+  poor transcript is never filed.
 
-## State writes
+## When the owner asks for more
 
-Where a state file has a verb, the verb writes it and you never do:
-corpus items come from `enrich item new`, digests from `enrich item digest
---file cache/digest.json` (which records the digest pass itself), ledger
-lines from `enrich mark` and the run itself, harvest and wiki stage
-records from `enrich pass`, taxonomy and entity members from `enrich
-place`. You supply the judgment as JSON or arguments; the engine decides
-the shape, so a malformed file cannot be written. Same motion as
-rendering, below.
-
-## Rendering
-
-A state-bearing report — a receipt, a status view, an enrich or health
-report — renders through its surface, never hand-drawn. Write the
-payload JSON to `cache/`, run `bin/dex render --file cache/<name>.json`
-(the file is `{"surface": "<name>", "payload": {...}}`). Engine commands
-(`enrich run`, `enrich status`, `sync`, `lint`) already render their own
-reports.
-
-Verbatim is scoped to quotation: whenever a surface's or an engine
-command's output is shown — to answer the owner, or because a step says
-to emit it — reproduce it whole, identity (item ids, URLs, paths)
-untruncated, never paraphrased into a new layout. The closing report
-(step 6) is the one report that is not a surface's output: it is
-composed with judgment against step 6's content list, and it summarizes
-surface output rather than pasting it.
-
-## Backfills (exports in raw/)
-
-Exports land in `raw/` and go through `bin/dex normalize`. When exports
-are waiting there, or the owner asks for a Discord pull, read
-`references/backfills.md`: where exports come from, how a Discord pull
-is set up and run, the converted-export contract, and the flow at scale.
+An export to take in, or a Discord pull: `references/backfills.md`. A run
+never looks in `raw/` by itself. A health check: the dex-lint skill.

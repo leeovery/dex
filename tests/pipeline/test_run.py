@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import ssl
+import time
 import urllib.parse
 import zipfile
 from collections.abc import Callable
@@ -43,6 +44,7 @@ from dex_engine.pipeline.enrichment import (
     youtube_body,
 )
 from dex_engine.pipeline.ownership import unit_owners, work_identity
+from dex_engine.pipeline.results import RunResult
 from dex_engine.pipeline.run import (
     _SHOWN_ID_MAX,
     _SNIFF_PREFIX_BYTES,
@@ -497,8 +499,13 @@ class TestSeedAndDone:
             raise PermissionError("Operation not permitted")
 
         monkeypatch.setattr(run_mod, "_sniff_bytes", unreadable)
-        report = run_mod.run(make_ctx(instance, FakeDriver()))  # completes — no abort
-        flat = " ".join(report.split())
+        ctx = make_ctx(instance, FakeDriver())
+        result = run_mod.run_result(ctx)  # completes — no abort
+        flat = " ".join(result.report.split())
+        assert result.broken == (
+            {"path": "media/aaaaaa/paper.pdf", "why": "Operation not permitted"},
+        )
+        assert result.broken_notes == result.notes
         assert "media file media/aaaaaa/paper.pdf could not be read" in flat
         assert "Operation not permitted" in flat
         entries = ledger.load(instance.ledger_path)
@@ -580,8 +587,11 @@ class TestFrontmatterRefresh:
         bad_dir = instance.enrichment_dir / ITEM
         bad_dir.mkdir(parents=True)
         (bad_dir / "Notes, part 2.md").write_text("hand-written\n", encoding="utf-8")
-        report = run_mod.run(make_ctx(instance, FakeDriver()))  # completes — no abort
-        flat = " ".join(report.split())
+        result = run_mod.run_result(make_ctx(instance, FakeDriver()))  # completes — no abort
+        flat = " ".join(result.report.split())
+        [broken] = result.broken
+        assert broken["path"] == f"enrichment/{ITEM}"
+        assert "Notes, part 2.md" in broken["why"]
         assert f"item {ITEM}: an enrichment file cannot be listed" in flat
         assert "Notes, part 2.md" in flat
         assert "rename it" in flat
@@ -1149,7 +1159,9 @@ class TestHttpOnlySources:
         write_item(instance, urls=[self.HTTP_URL])
         driver = self.scheme_split_driver()
         ctx = make_ctx(instance, driver)
-        report = run_mod.run(ctx)
+        result = run_mod.run_result(ctx)
+        report = result.report
+        assert result.did == result.notes
         assert [unit.url for unit in driver.fetched] == [self.CANONICAL, self.HTTP_URL]
         entry = entry_for(ctx, self.CANONICAL)
         assert entry.status is Status.DONE
@@ -5169,6 +5181,7 @@ class TestVerbs:
             "stage": "harvest",
             "item": ITEM,
             "date": "2026-08-20",
+            "at": NOW.isoformat(),
             "rules": run_mod.HARVEST_RULES_VERSION,
         }
         assert "rules" not in lines[1]
@@ -5454,6 +5467,57 @@ class TestStatusReport:
         self._enriched_and_digested(instance, enriched=day, digested=day)
         assert run_mod.digest_orphans(instance) == []
 
+    @pytest.mark.parametrize(("hours", "orphans"), [(-1, []), (0, []), (1, [ITEM])])
+    @pytest.mark.parametrize("by", ["mark", "fetch"])
+    def test_a_source_that_lands_after_the_digest_that_day_makes_it_stale(
+        self, instance, by, hours, orphans
+    ):
+        """An owner's evening is news to a digest drawn that morning."""
+        write_item(instance)
+        run_mod.run(make_ctx(instance, FakeDriver()))
+        self._second_unit(instance, Status.MANUAL)
+        digest_item(make_ctx(instance, FakeDriver()))
+        then = NOW + datetime.timedelta(hours=hours)
+        ctx = make_ctx(instance, FakeDriver(), now=lambda: then)
+        if by == "mark":
+            run_mod.mark(ctx, self.PARKED_URL, Status.DONE)
+        else:
+            run_mod.fetch_urls(ctx, ITEM, [self.PARKED_URL])
+        assert run_mod.digest_orphans(instance) == orphans
+
+    def test_a_digest_recorded_without_its_instant_covers_the_whole_of_its_day(self, instance):
+        """As every digest did before a pass was recorded with one."""
+        self._enriched_and_digested(instance, enriched=TODAY, digested=TODAY)
+        digested = instance.passes_path.read_text()
+        self._second_unit(instance, Status.MANUAL)
+        run_mod.mark(make_ctx(instance, FakeDriver()), self.PARKED_URL, Status.DONE)
+        assert '"at"' not in digested
+        assert run_mod.digest_orphans(instance) == []
+
+    @pytest.mark.parametrize(("days", "orphans"), [(0, [ITEM]), (1, [ITEM]), (2, []), (12, [])])
+    def test_a_rerun_that_found_its_page_as_it_stood_is_no_news_to_the_digest(
+        self, instance, days, orphans
+    ):
+        """Its line carries the day the page landed, and the instant it was looked at again.
+
+        While that day may still have been the writer's own, the line reads
+        as a landing, which costs the item one digest more.
+        """
+        write_item(instance)
+        run_mod.run(make_ctx(instance, FakeDriver()))
+        digest_item(make_ctx(instance, FakeDriver()))
+        done = entry_for(make_ctx(instance, FakeDriver()))
+        queued = dataclasses.replace(done, status=Status.QUEUED, path=None, title=None, rerun=True)
+        at = NOW + datetime.timedelta(days=days, seconds=1)
+        ctx = make_ctx(instance, FakeDriver(), today=at.date, now=lambda: at)
+        ledger.append(instance.ledger_path, dataclasses.replace(queued, at=at))
+        run_mod.run(ctx)
+        again = entry_for(ctx)
+        assert (again.status, again.date, again.at) == (Status.DONE, TODAY, at)
+        assert run_mod.digest_orphans(instance) == orphans
+        digest_item(ctx)
+        assert run_mod.digest_orphans(instance) == []
+
     def test_a_digest_pass_after_the_enrichment_is_not_stale(self, instance):
         self._enriched_and_digested(
             instance, enriched=datetime.date(2026, 8, 18), digested=datetime.date(2026, 8, 20)
@@ -5582,8 +5646,12 @@ class TestIssueFiling:
 
     def test_error_outcomes_file_and_appear_on_the_report(self, instance):
         gh = FakeGh()
-        report = run_mod.run(self._crashing_ctx(instance, gh))
-        assert len(gh.of("create")) == 1
+        ctx = self._crashing_ctx(instance, gh)
+        report = run_mod.run(ctx)
+        [created] = gh.of("create")
+        body = created[created.index("--body") + 1]
+        assert f"- engine: {ctx.engine_version}\n" in body
+        assert f"- command: {ctx.command}\n" in body
         assert "**Reported upstream** — 1 issue filed" in report
         assert "filed engine issue" in report
         assert (instance.state_dir / "issue-reports.jsonl").exists()
@@ -5619,6 +5687,154 @@ class TestIssueFiling:
         report = run_mod.run(self._crashing_ctx(instance, FakeGh()))
         assert "issue filing failed" in report
         assert "## Enrich run" in report  # the report itself survived
+
+
+class TestResults:
+    """What the run, the transcription drain and the standing view found, as data."""
+
+    VIDEO = "https://example.test/video"
+    SCAN = "https://example.test/scan"
+    GATED = "https://example.test/gated"
+    BROKEN = "https://example.test/broken"
+
+    def mixed(self, instance: Instance) -> RunContext:
+        """One item landing a page and owing four more, one untouched by any source."""
+        write_item(instance, urls=[URL, self.VIDEO, self.SCAN, self.GATED, self.BROKEN])
+        write_item(instance, PHOTO_ITEM, urls=[], kinds=["image"], media=["media/x/photo.png"])
+        photo = instance.root / "media" / "x" / "photo.png"
+        photo.parent.mkdir(parents=True)
+        photo.write_bytes(PNG_BYTES)
+
+        def fetch(unit: WorkUnit) -> Outcome:
+            match unit.url:
+                case self.VIDEO:
+                    return NeedsCapability(need=Need.TRANSCRIBE, reason="no captions")
+                case self.SCAN:
+                    return NeedsCapability(need=Need.OCR, reason="a scan")
+                case self.GATED:
+                    return Unusable(evidence="paywalled")
+                case self.BROKEN:
+                    raise RuntimeError("engine bug")
+                case _:
+                    return Content(meta={"title": "t"}, body="substantial body " * 30)
+
+        return make_ctx(
+            instance,
+            FakeDriver(fetch_fn=fetch),
+            capabilities=Capabilities.build(Config()),
+            gh=FakeGh(),
+        )
+
+    def test_a_run_holds_every_row_its_report_shows(self, instance):
+        result = run_mod.run_result(self.mixed(instance))
+        assert result.counts == {
+            Status.DONE: 1,
+            Status.WAITING: 2,
+            Status.MANUAL: 1,
+            Status.ERROR: 1,
+        }
+        assert result.items == (
+            {"id": ITEM, "reason": "1 new enrichment file"},
+            {"id": PHOTO_ITEM, "reason": "no-source item — awaiting description + digest"},
+        )
+        assert {row["url"]: row["status"] for row in result.parked} == {
+            self.VIDEO: Status.WAITING,
+            self.SCAN: Status.WAITING,
+            self.GATED: Status.MANUAL,
+            self.BROKEN: Status.ERROR,
+        }
+        [incomplete] = result.incomplete
+        assert (incomplete["item"], incomplete["landed"], incomplete["total"]) == (ITEM, 1, 5)
+        assert {"status": Status.WAITING, "needs": Need.OCR, "count": 1} in (
+            incomplete["outstanding"]
+        )
+        assert {"status": Status.MANUAL, "count": 1} in incomplete["outstanding"]
+        assert result.cognitive == ({"item": ITEM, "url": self.SCAN, "need": Need.OCR},)
+        assert result.undescribed == ({"item": PHOTO_ITEM, "binaries": 1, "described": 0},)
+        assert result.unchanged == ()
+        assert result.issues_filed == 1
+        assert result.report.startswith("## Enrich run — 5 units processed\n")
+
+    def test_a_run_with_nothing_to_do_holds_nothing(self, instance):
+        result = run_mod.run_result(make_ctx(instance, FakeDriver()))
+        assert result == RunResult(
+            report=result.report,
+            counts={},
+            items=(),
+            parked=(),
+            incomplete=(),
+            cognitive=(),
+            undescribed=(),
+            unchanged=(),
+            notes=(),
+            issues_filed=0,
+        )
+
+    def test_a_note_on_what_the_engine_takes_up_itself_is_told_apart(self, instance):
+        write_item(instance)
+        (instance.corpus_dir / "2026" / "torn.md").write_text("no frontmatter\n")
+        ctx = make_ctx(instance, FakeDriver(fetch_fn=lambda _unit: Refused(evidence="busy")))
+        run_mod.run(ctx)
+        result = run_mod.run_result(ctx)
+        [unreadable, held] = result.notes
+        assert "is unreadable" in unreadable
+        assert held.startswith("1 blocked unit waits out its backoff")
+        assert result.pacing == (held,)
+        assert result.broken_notes == (unreadable,)
+        [broken] = result.broken
+        assert broken["path"] == "corpus/2026/torn.md"
+        assert broken["why"].startswith("corpus item must open with")
+
+    def test_a_refetch_to_the_same_bytes_is_unchanged_and_no_item_to_write_up(self, instance):
+        write_item(instance)
+        ctx = make_ctx(instance, FakeDriver())
+        run_mod.run(ctx)
+        ledger.append(
+            instance.ledger_path,
+            dataclasses.replace(
+                entry_for(ctx), status=Status.QUEUED, path=None, title=None, rerun=True
+            ),
+        )
+        result = run_mod.run_result(ctx)
+        assert result.unchanged == ({"id": ITEM, "count": 1},)
+        assert result.items == ()
+
+    def test_a_transcription_drain_holds_its_own_notes(self, instance):
+        result = run_mod.transcribe_result(make_ctx(instance, FakeDriver()))
+        [note] = result.notes
+        assert note.startswith("no transcription provider available")
+        assert note in result.report
+
+    def test_the_standing_view_holds_what_outlived_the_run(self, instance):
+        ctx = self.mixed(instance)
+        run_mod.run(ctx)
+        result = run_mod.status_result(ctx)
+        assert result.counts == {
+            Status.DONE: 1,
+            Status.WAITING: 2,
+            Status.MANUAL: 1,
+            Status.ERROR: 1,
+        }
+        assert result.waiting == {Need.TRANSCRIBE: 1, Need.OCR: 1}
+        assert {row["url"]: row.get("need") for row in result.parked} == {
+            self.VIDEO: Need.TRANSCRIBE,
+            self.SCAN: Need.OCR,
+            self.GATED: None,
+            self.BROKEN: None,
+        }
+        assert [row["url"] for row in result.parked if "cognitive" in row] == [self.SCAN]
+        assert [row["url"] for row in result.parked] == sorted(
+            [self.VIDEO, self.SCAN, self.GATED, self.BROKEN]
+        )
+        assert result.undescribed == ({"item": PHOTO_ITEM, "binaries": 1, "described": 0},)
+        assert result.orphans == ()
+        assert result.report == run_mod.status_report(ctx)
+
+    def test_the_standing_view_names_the_digest_orphans(self, instance):
+        write_item(instance)
+        ctx = make_ctx(instance, FakeDriver())
+        run_mod.run(ctx)
+        assert run_mod.status_result(ctx).orphans == (ITEM,)
 
 
 class TestNoSourceItems:
@@ -5744,6 +5960,188 @@ class TestClosedWithoutContentItems:
         run_mod.run(self._dead_ctx(instance))
         (instance.corpus_dir / "2026" / f"{ITEM}.md").unlink()
         assert run_mod.digest_orphans(instance) == []
+
+
+class TestMachinesInDifferentZones:
+    """The day is each machine's own, so one instant has two, and only the instant orders them."""
+
+    PARKED = "https://example.test/parked"
+    # Six in the morning of the 21st in Brisbane, and still the 20th in London.
+    THEN = datetime.datetime(2026, 8, 20, 20, 0, tzinfo=datetime.UTC)
+    HALF_AN_HOUR = datetime.timedelta(minutes=30)
+    AHEAD, BEHIND = 10, 0
+
+    @staticmethod
+    def machine(instance: Instance, hours: int, at: datetime.datetime) -> RunContext:
+        """The engine on a machine ``hours`` ahead of UTC, at the instant ``at``."""
+        zone = datetime.timezone(datetime.timedelta(hours=hours))
+        day = at.astimezone(zone).date()
+        return make_ctx(instance, FakeDriver(), today=lambda: day, now=lambda: at)
+
+    @pytest.fixture
+    def digested(self, instance: Instance) -> Instance:
+        """An item digested the week before, holding one page and one parked source."""
+        write_item(instance, urls=[URL, self.PARKED])
+
+        def fetch(unit):
+            if unit.url == self.PARKED:
+                return Refused(evidence="a paywall", permanent=True)
+            return Content(meta={"title": "t"}, body="substantial body " * 30)
+
+        week_before = self.machine(instance, self.BEHIND, self.THEN - datetime.timedelta(days=7))
+        run_mod.run(dataclasses.replace(week_before, drivers=[FakeDriver(fetch_fn=fetch)]))
+        assert entry_for(week_before, self.PARKED).status is Status.MANUAL
+        digest_item(week_before)
+        assert run_mod.digest_orphans(instance, left=[work_hash(self.PARKED)]) == []
+        return instance
+
+    @pytest.mark.parametrize("by", ["mark", "fetch"])
+    @pytest.mark.parametrize(
+        ("lands_in", "digested_in"), [(AHEAD, BEHIND), (BEHIND, AHEAD), (AHEAD, AHEAD)]
+    )
+    @pytest.mark.parametrize("digest_first", [False, True])
+    def test_a_landing_is_news_to_the_digests_before_it_alone(
+        self, digested, by, lands_in, digested_in, digest_first
+    ):
+        def land(at: datetime.datetime) -> None:
+            ctx = self.machine(digested, lands_in, at)
+            if by == "mark":
+                run_mod.mark(ctx, self.PARKED, Status.DONE)
+            else:
+                run_mod.fetch_urls(ctx, ITEM, [self.PARKED])
+
+        def digest(at: datetime.datetime) -> None:
+            digest_item(self.machine(digested, digested_in, at))
+
+        first, then = (digest, land) if digest_first else (land, digest)
+        first(self.THEN)
+        then(self.THEN + self.HALF_AN_HOUR)
+        assert run_mod.digest_orphans(digested) == ([ITEM] if digest_first else [])
+
+    @pytest.mark.parametrize("read_in", ["Australia/Brisbane", "Europe/London", "Etc/GMT+12"])
+    @pytest.mark.parametrize("digest_first", [False, True])
+    def test_so_is_a_page_a_rerun_changed_wherever_the_ledger_is_read(
+        self, digested, monkeypatch, read_in, digest_first
+    ):
+        """Only its day tells it from a rerun that changed nothing, and that is the writer's."""
+
+        def fetch_again(at: datetime.datetime) -> None:
+            ctx = self.machine(digested, self.BEHIND, at)
+            ctx = dataclasses.replace(
+                ctx,
+                drivers=[
+                    FakeDriver(
+                        fetch_fn=lambda _unit: Content(
+                            meta={"title": "t"}, body="a new price " * 40
+                        )
+                    )
+                ],
+            )
+            run_mod.fetch_urls(ctx, ITEM, [URL])
+            assert entry_for(ctx).rerun
+
+        def digest(at: datetime.datetime) -> None:
+            digest_item(self.machine(digested, self.AHEAD, at))
+
+        run_mod.mark(
+            self.machine(digested, self.BEHIND, self.THEN),
+            self.PARKED,
+            Status.SKIPPED,
+            reason="ruled out",
+        )
+        first, then = (digest, fetch_again) if digest_first else (fetch_again, digest)
+        first(self.THEN)
+        then(self.THEN + self.HALF_AN_HOUR)
+        monkeypatch.setenv("TZ", read_in)
+        time.tzset()
+        try:
+            assert run_mod.digest_orphans(digested) == ([ITEM] if digest_first else [])
+        finally:
+            monkeypatch.undo()
+            time.tzset()
+
+    @pytest.mark.parametrize("digest_first", [False, True])
+    def test_so_is_the_loss_of_a_page(self, digested, digest_first):
+        def lose(at: datetime.datetime) -> None:
+            ctx = self.machine(digested, self.BEHIND, at)
+            gone = FakeDriver(fetch_fn=lambda _unit: Missing(evidence="HTTP 404"))
+            ctx = dataclasses.replace(ctx, drivers=[gone])
+            (digested.root / str(entry_for(ctx).path)).unlink()
+            run_mod.fetch_urls(ctx, ITEM, [URL])
+
+        def digest(at: datetime.datetime) -> None:
+            digest_item(self.machine(digested, self.AHEAD, at))
+
+        first, then = (digest, lose) if digest_first else (lose, digest)
+        first(self.THEN)
+        then(self.THEN + self.HALF_AN_HOUR)
+        orphans = run_mod.digest_orphans(digested, left=[work_hash(self.PARKED)])
+        assert orphans == ([ITEM] if digest_first else [])
+
+
+class TestSeveralLandingsAndDigests:
+    """An item is drawn whole once each thing that landed has a digest from after it."""
+
+    DAY = datetime.date(2026, 8, 20)
+
+    @classmethod
+    def when(cls, days: int, hour: int | None) -> tuple[datetime.date, datetime.datetime | None]:
+        day = cls.DAY + datetime.timedelta(days=days)
+        at = (
+            None
+            if hour is None
+            else datetime.datetime.combine(day, datetime.time(hour), datetime.UTC)
+        )
+        return day, at
+
+    @pytest.mark.parametrize(
+        ("landings", "digests", "stale"),
+        [
+            ([(0, 10), (0, 14)], [(0, 12)], True),
+            ([(0, 10), (0, 14)], [(0, 12), (0, 15)], False),
+            ([(0, 14), (0, 10)], [(0, 15), (0, 12)], False),
+            # Where either has no instant their days decide, and a digest covers its whole day.
+            ([(0, None), (0, 10)], [(0, 9)], True),
+            ([(0, None), (-1, 10)], [(0, 9)], False),
+            ([(0, None)], [(-1, 9)], True),
+            ([(0, 14)], [(0, 12), (-1, None)], True),
+            ([(0, 14)], [(0, 12), (0, None)], False),
+            ([(0, 14)], [(0, None)], False),
+            ([(0, 14), (1, None)], [(0, None), (0, 15)], True),
+            ([(0, 14), (1, None)], [(0, None), (1, 1)], False),
+        ],
+    )
+    def test_one_with_none_since_makes_the_item_stale(self, instance, landings, digests, stale):
+        write_item(instance)
+        (instance.enrichment_dir / ITEM).mkdir(parents=True)
+        for number, landing in enumerate(landings):
+            url = f"{URL}/{number}"
+            path = f"enrichment/{ITEM}/web-{work_hash(url)[:6]}.md"
+            (instance.root / path).write_text("A page.\n", encoding="utf-8")
+            day, at = self.when(*landing)
+            ledger.append(
+                instance.ledger_path,
+                LedgerEntry(
+                    hash=work_hash(url),
+                    url=url,
+                    item=ITEM,
+                    kind=Kind.WEB,
+                    status=Status.DONE,
+                    engine="0.3.0",
+                    date=day,
+                    at=at,
+                    path=path,
+                ),
+            )
+        instance.digests_dir.mkdir(parents=True)
+        (instance.digests_dir / f"{ITEM}.md").write_text("digested\n", encoding="utf-8")
+        with instance.passes_path.open("w", encoding="utf-8") as passes:
+            for digest in digests:
+                day, at = self.when(*digest)
+                record = {"stage": "digest", "item": ITEM, "date": day.isoformat()}
+                stamped = record if at is None else {**record, "at": at.isoformat()}
+                passes.write(json.dumps(stamped) + "\n")
+        assert run_mod.digest_orphans(instance) == ([ITEM] if stale else [])
 
 
 class TestARerunThatTookAPageAway:
@@ -6854,8 +7252,8 @@ class TestOwnershipIsTheCorpusAnswer:
         instance.digests_dir.mkdir(parents=True, exist_ok=True)
         (instance.digests_dir / f"{OLD_ITEM}.md").write_text("digested\n", encoding="utf-8")
         run_mod.record_pass(make_ctx(instance, FakeDriver()), OLD_ITEM, "digest")
-        later = datetime.date(2026, 8, 22)
-        run_mod.fetch_urls(make_ctx(instance, FakeDriver(), today=lambda: later), NEW_ITEM, [URL])
+        later = on_day(instance, FakeDriver(), datetime.date(2026, 8, 22))
+        run_mod.fetch_urls(later, NEW_ITEM, [URL])
         assert run_mod.digest_orphans(instance) == [NEW_ITEM]
 
     def test_the_newest_pass_across_a_rename_decides_whatever_the_file_order(self, instance):
@@ -7173,6 +7571,18 @@ class TestRenameAwareDigestBackstop:
         assert "digest pass recorded" in confirmation
         assert run_mod.digest_orphans(instance) == []
 
+    @pytest.mark.parametrize(("media", "owes"), [(MediaFetch.NONE, [ITEM]), (MediaFetch.LEAD, [])])
+    def test_media_the_config_rests_holds_no_item_back(self, instance, media, owes):
+        write_item(instance)
+        driver = FakeDriver(
+            fetch_fn=lambda _unit: Content(
+                meta={"title": "Renewals"}, body="Slips.\n", media=["https://example.test/a.jpg"]
+            )
+        )
+        run_mod.run(make_ctx(instance, driver, config=Config(media_fetch=MediaFetch.NONE)))
+        assert run_mod.digest_orphans(instance, Config(media_fetch=media)) == owes
+        assert run_mod.never_harvested(instance, Config(media_fetch=media)) == owes
+
     def test_a_directory_matching_no_live_shortid_keeps_its_name(self, instance):
         # Nothing to attribute to — the name stands, as it always did.
         stray = instance.enrichment_dir / "2026-01-01-gone-abcdef"
@@ -7290,7 +7700,9 @@ class TestRedetection:
         )
         write_item(instance, urls=[self.PDF_URL])
         ctx = make_ctx(instance, FakeDriver(), drivers=self._drivers(instance, transport))
-        report = run_mod.run(ctx)
+        result = run_mod.run_result(ctx)
+        report = result.report
+        assert result.did == result.notes
         entry = entry_for(ctx, self.PDF_URL)
         assert entry.status is Status.DONE
         assert entry.kind is Kind.FILE

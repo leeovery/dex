@@ -1644,7 +1644,7 @@ class TestTranscriptLandsBesideTheVideo:
         *,
         video: HttpResponse | None = None,
         transcriber=None,
-        today=None,
+        day: datetime.date = TODAY,
         hears=None,
     ) -> tuple[str, dict]:
         responses = {
@@ -1660,7 +1660,8 @@ class TestTranscriptLandsBesideTheVideo:
             transport,
             capabilities=caps,
             provider_available=caps.available,
-            today=today,
+            today=lambda: day,
+            now=lambda: NOW + (day - TODAY),
             hears_speech=hears if hears is not None else cannot_tell,
         )
         report = " ".join(run_mod.run(ctx).split())  # the surface wraps
@@ -1831,7 +1832,7 @@ class TestTranscriptLandsBesideTheVideo:
         )
         digest_item(make_ctx(instance, FakeDriver()))
         gone = HttpResponse(status=404, content_type="text/html", body=b"")
-        report, entries = self.rerun(instance, video=gone, today=lambda: LATER)
+        report, entries = self.rerun(instance, video=gone, day=LATER)
         assert "the post stays done as it was re-fetched" in report
         assert entries[self.post_hash()].date == (LATER if listed else TODAY)
         assert run_mod.digest_orphans(instance) == ([ITEM] if listed else [])

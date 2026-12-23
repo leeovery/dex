@@ -64,7 +64,15 @@ class LedgerSchemaError(ValueError):
     an interrupted append, which no migration mends — and names the
     sanctioned deletion; a valid-JSON line breaking the schema names the
     likely missing migration.
+
+    ``line`` is the line at fault as the file holds it, set where a whole
+    file is read and empty where the caller handed over the line itself.
     """
+
+    def __init__(self, message: str, *, line: str = "") -> None:
+        """Say ``message``, about ``line`` where the caller has the file's own text."""
+        super().__init__(message)
+        self.line = line
 
 
 # Pre-rename vocabulary — the one spelling of what the old engine wrote.
@@ -374,7 +382,7 @@ def _records(path: Path) -> Iterator[tuple[int, LedgerEntry]]:
         try:
             entry = from_line(line)
         except LedgerSchemaError as e:
-            raise LedgerSchemaError(f"{path}:{lineno}: {e}") from e
+            raise LedgerSchemaError(f"{path}:{lineno}: {e}", line=line) from e
         yield lineno, entry
 
 

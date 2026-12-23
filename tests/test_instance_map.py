@@ -720,6 +720,33 @@ class TestWrite:
         assert compiled.edges == 5
 
 
+class TestChanged:
+    """The write says which of its two files it changed, so a quiet pass can tell."""
+
+    def test_a_first_write_changes_both(self, instance):
+        seed(instance)
+        assert write_map(instance).changed == ("state/map.json", "wiki/index.md")
+
+    def test_recompiling_unchanged_inputs_changes_neither(self, instance):
+        seed(instance)
+        write_map(instance)
+        assert write_map(instance).changed == ()
+
+    def test_only_the_file_that_differed_is_named(self, instance):
+        seed(instance)
+        write_map(instance)
+        instance.index_path.write_text("hand edited\n")
+        assert write_map(instance).changed == ("wiki/index.md",)
+
+    def test_a_file_that_cannot_be_read_is_replaced_and_named(self, instance):
+        seed(instance)
+        write_map(instance)
+        instance.map_path.chmod(0o000)
+        compiled = write_map(instance)
+        assert compiled.changed == ("state/map.json",)
+        assert instance.map_path.read_text(encoding="utf-8") == serialize_map(compiled.payload)
+
+
 class TestCli:
     def test_main_compiles_and_prints_the_summary(self, instance, monkeypatch, capsys):
         monkeypatch.chdir(instance.root)

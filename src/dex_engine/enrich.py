@@ -32,7 +32,7 @@ from .pipeline.transcribe import TRANSCRIBE_RUN_CAP
 from .pipeline.types import Config, Instance, Need, Status
 from .version import engine_version
 
-__all__ = ["build_parser", "engine_version", "main"]
+__all__ = ["build_context", "build_parser", "engine_version", "main"]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -264,6 +264,37 @@ def _unquoted(value: str) -> str:
     return value
 
 
+def build_context(instance: Instance, *, command: str, model: str | None = None) -> RunContext:
+    """The production run context for ``instance``: its secrets, config, providers and drivers.
+
+    Args:
+        instance: The instance.
+        command: The command that runs, as a filed issue names it.
+        model: A whisper model for this run, over the config's.
+
+    Raises:
+        OSError: ``.env`` or the config cannot be read.
+        ValueError: The config is malformed, or names an unknown provider.
+    """
+    _load_env(instance.root)
+    config = Config.load(instance.config_path)
+    # One Capabilities object feeds the drain seam, the transcribe path,
+    # the file driver, and the status surface — they cannot disagree.
+    capabilities = Capabilities.build(config, model=model)
+    return RunContext(
+        instance=instance,
+        config=config,
+        drivers=build_drivers(capabilities=capabilities, root=instance.root, config=config),
+        today=datetime.date.today,
+        now=lambda: datetime.datetime.now(datetime.UTC),
+        engine_version=engine_version(),
+        provider_available=capabilities.available,
+        capabilities=capabilities,
+        hears_speech=hears_speech,
+        command=command,
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     """Parse, build the context from the instance at cwd, call the pipeline."""
     args = build_parser().parse_args(argv)
@@ -273,22 +304,8 @@ def main(argv: list[str] | None = None) -> None:
         refuse_while_pending(instance.root, verb=verb)
         # Inside the wrapper: an unreadable .env is instance state like any
         # other, and it must fail as a stated line, not a traceback.
-        _load_env(instance.root)
-        config = Config.load(instance.config_path)
-        # One Capabilities object feeds the drain seam, the transcribe path,
-        # the file driver, and the status surface — they cannot disagree.
-        capabilities = Capabilities.build(config, model=getattr(args, "model", None))
-        ctx = RunContext(
-            instance=instance,
-            config=config,
-            drivers=build_drivers(capabilities=capabilities, root=instance.root, config=config),
-            today=datetime.date.today,
-            now=lambda: datetime.datetime.now(datetime.UTC),
-            engine_version=engine_version(),
-            provider_available=capabilities.available,
-            capabilities=capabilities,
-            hears_speech=hears_speech,
-            command=f"enrich {args.command}",
+        ctx = build_context(
+            instance, command=f"enrich {args.command}", model=getattr(args, "model", None)
         )
         output = _dispatch(args, ctx)
     except (OSError, ValueError, RuntimeError) as e:

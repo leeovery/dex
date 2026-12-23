@@ -10,7 +10,8 @@ the engine stays unaware of which ones exist.
 - `src/dex_engine/` — the mechanical commands, exposed as entry points in
   `pyproject.toml` (`dex-normalize`, `dex-enrich`, `dex-lint`, `dex-map`,
   `dex-exclude`, `dex-inbox`, `dex-sync`, `dex-directive`, `dex-render`,
-  `dex-new`, `dex-issue`, `dex-serve`, `dex-connect`) and run in instances
+  `dex-new`, `dex-issue`, `dex-serve`, `dex-connect`, `dex-run`) and run in
+  instances
   through the `bin/dex` shim (`uvx --python 3.14 --from` this repo at the
   pinned tag; `serve --launchd` alone execs the `dex-serve` of the
   environment uvx resolves for that release, because launchd hands a job
@@ -28,7 +29,26 @@ the engine stays unaware of which ones exist.
     media-description write point), `placement.py` (`enrich place` — the
     ONE taxonomy/entity-members write point), `issues.py` (the issue
     filer), `observed.py` (`dex issue` — the observation-shaped
-    producer and its leak rejectors).
+    producer and its leak rejectors), `results.py` (what a run, a
+    transcription drain and the status view found, as data beside the
+    report each rendered).
+  - `run/` — `dex-run`: the code's part of a run, in one pass that ends
+    with nothing left or the jobs a session does: `run_pass.py` (the pass:
+    every step in order, each able to end it with a job; its one broad
+    except), `jobs.py` (the kinds of job, and what each is read off),
+    `listing.py` (everything the instance owes: a job, or a named wait),
+    `writeup.py` (which steps of an item's write-up are still to do),
+    `handover.py` (what became of the jobs a session was handed: closed,
+    left as looked at, tried again or set aside), `unfinished.py` (files
+    a job nobody could finish, by its kind alone),
+    `branch.py` (whether the checkout is one a run may work in),
+    `state.py` (the state files that will not read, and why), `tree.py`
+    (what is uncommitted, and what changed between two looks), `health.py`
+    (when the health check is due), `git.py` (the ONE place the engine
+    commits, merges and pushes for a run), `lock.py` (one pass at a time
+    in an instance), `memory.py` (`cache/run.json`, what one run leaves
+    for the next), and `cli.py` (`dex-run`, `--check`, and `--done`, which
+    commits and checks a session's work before the next pass).
   - `drivers/` — one per source shape: youtube, x, instagram, github,
     paper, podcast, web (catch-all, always last), file; `transport.py` is
     the HTTP seam.
@@ -76,20 +96,23 @@ the engine stays unaware of which ones exist.
     materials: text rendered for the instance, which `dex-directive show`
     prints between marker lines, and `show <n> --materials` alone, byte
     for byte, and optional `PERMITS`: the `dex-enrich` verbs its own work
-    runs) with its instructions beside it as `directive_<n>.md`. Sync
-    lists the pending ones, the run session performs them after the pull,
-    `dex-directive done` records each in `state/directives.jsonl` only
+    runs) with its instructions beside it as `directive_<n>.md`. The run
+    hands the pending ones over after its pull, one at a time, the session
+    performs each, `dex-directive done` records each in `state/directives.jsonl` only
     once its check passes, and `dex-new` records every shipped one as
     done. While any is pending, `dex-inbox`, `dex-normalize`, `dex-enrich`
     and `dex-exclude` refuse through the package's one gate,
     `refuse_while_pending`, called from each CLI's `main`, save a
-    `dex-enrich` verb every pending directive permits. A directive never
+    `dex-enrich` verb every pending directive permits, and `place` and
+    `item digest` while a merge is in progress, because the pull comes
+    before the directives and they alone settle a conflict in the files
+    they write. A directive never
     asks a session to delete a tracked file: an unattended session's
     permissions refuse it, and a directive that cannot complete is
     retried every run while content waits. The procedure
     lives in the commands' output, never in the synced skills: `list`
     says how to perform the pending ones, and `done`, refusing an unmet
-    check, says what the run does next, so a session holding instructions
+    check, says what the session does next, so a session holding instructions
     older than the engine it just synced still does it right. A directive
     always completes unattended and never waits on the owner, so one that
     did not is filed as an engine defect whatever stopped it, a refused
@@ -214,10 +237,14 @@ the engine stays unaware of which ones exist.
   text-only. In-session captures go through the dex-capture skill — same
   file, committed directly. Protocol: `docs/capture.md`.
 - **Mechanical vs cognitive.** Engine commands fetch, move, and verify
-  deterministically; the ledger is the work queue and the run report is the
-  session's work list. Understanding — describing media, digesting,
-  placing, writing wiki pages — is Claude's job, specified in the synced
-  skills. State-bearing reports render through surfaces, never
+  deterministically; the ledger is the work queue and `dex-run`'s report is
+  the session's work list, which `dex-run --done` commits, checks and renews
+  until nothing is left, or nothing on the list had changed. A job is worked out from the state on disk at every
+  pass, so what a dead session left is listed again; `cache/run.json` holds
+  only what no file says, such as which steps of a write-up were seen
+  missing and how often a job was tried, and a machine may lose it.
+  Understanding — describing media, digesting, placing, writing wiki pages —
+  is Claude's job, specified in the synced skills. State-bearing reports render through surfaces, never
   hand-drawn; the one hand-composed report is a session's closing
   summary to the owner — free-form by design, its required content
   fixed by the dex-run skill.
@@ -238,8 +265,8 @@ the engine stays unaware of which ones exist.
   via `enrich item digest`, taxonomy and entity members via `enrich
   place` — the session supplies the values, the engine owns the bytes.
   What derives from them — `state/map.json` and `wiki/index.md` — is
-  compiled by `dex-map`, triggered by the writing verbs and by the run
-  flow's closing step, and deterministic to the byte, so lint's freshness
+  compiled by `dex-map`, triggered by the writing verbs and by every
+  pass of `dex-run`, and deterministic to the byte, so lint's freshness
   check is a recompile and a diff. Nothing derived is ever hand-edited,
   and the index is unpinnable: a catalog correction is a taxonomy
   correction, made through the verb.
@@ -255,18 +282,20 @@ the engine stays unaware of which ones exist.
 - **Engine/instance separation.** Instances hold content plus synced
   machinery; every machinery change happens here and reaches instances via
   `bin/dex sync` (pinned: `.dex-engine-pin` is one line, `<tag> <commit>`;
-  Mint cuts releases, sync bumps pins, runs migrations, lists the
-  directives the run then performs, and on a Mac whose Claude Code someone
+  Mint cuts releases, sync bumps pins, runs migrations, reads which
+  directives are pending, and on a Mac whose Claude Code someone
   connected moves it onto the shared dex server by itself once the anchor
   runs the release, filing any failure as an engine issue, leaving the
   working entry in place and waiting a day before the same release tries
   again). A run
-  loads its instructions before it syncs, so a sync that writes or removes
-  CLAUDE.md, the contract or a skill closes its report with a line ending
-  the run in progress, and the next run carries on under the new
-  instructions; the line lives only in
-  the sync-report surface, because the report is the one text from the
-  new release a first run reads. The shim reads
+  loads its instructions before it syncs, so when the sync writes or
+  removes CLAUDE.md, the contract or a skill, `dex-run`'s report opens with
+  the files to read again and the run goes on under them. `dex-sync` run
+  by itself closes its report with a line ending the run in progress, and
+  the next run carries on under the new instructions: that is what ends a
+  run started by instructions older than `dex-run`, and the line lives only
+  in the sync-report surface, because the report is the one text from the
+  new release such a run reads. The shim reads
   the pin beside itself, never from the working directory, and launches by
   the commit: uv never re-resolves a full commit, so a launch skips the
   release lookup a tag costs every time. Nothing is ever fixed by
@@ -285,12 +314,19 @@ the engine stays unaware of which ones exist.
 machine as you work, and in front of the release tag:
 
 ```
-uv run pytest -m "not live"     # the default suite (`uv run pytest` is the same:
-                                #  -m 'not live' is in pyproject's addopts)
+uv run pytest -m "not live" -n 6 --dist worksteal   # the default suite
 uv run ruff check
 uv run ty check
 uv run ruff format --check .
 ```
+
+**The suite runs six tests at a time.** The run command's tests drive real
+git, about a second each, and one after another the suite takes most of half
+an hour. `--dist worksteal` keeps the last worker from being left with all
+the slow ones. Both are on the command and not in pyproject's addopts,
+because mutmut runs pytest in its own process, where workers would hide the
+mutant. A test therefore never shares a port, a launchd label or a path
+outside its `tmp_path` with another.
 
 **Formatting gates because the tree is format-clean.** `ruff format` reaches
 only shipped code: pyproject's `extend-exclude` keeps it away from markdown
@@ -469,6 +505,12 @@ person asks you to.
   entry points, the `instance/dex` usage line, the README command table, and
   `KNOWN_VERBS` in `pipeline/observed.py` together — a test pins that tuple
   to pyproject's scripts, so the fourth place fails loudly if forgotten.
+- **The run's flow, or a kind of job**: `src/dex_engine/run/`, the
+  `run-report` surface, `instance/skills/dex-run/` (SKILL.md + `gates.md`,
+  whose headings are the surface's own, and `ingest-item.md`),
+  `instance/skills/dex-lint/` and the contract's run entry describe one
+  design — change them together. A quiet run reads SKILL.md and nothing
+  else, so what only a job needs goes in the reference its section names.
 - **Capture format or flow**: `docs/capture.md`, `docs/shortcut.md`,
   `instance/skills/dex-capture/`, `instance/skills/dex-run/` (SKILL.md +
   references), and `src/dex_engine/inbox.py` describe one design — change

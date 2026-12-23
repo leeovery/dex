@@ -36,6 +36,7 @@ are staged assets to move (or for ``ensure``).
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -45,7 +46,7 @@ import sys
 import urllib.error
 import urllib.request
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Protocol
 
@@ -62,6 +63,8 @@ from .pipeline.types import Instance
 
 __all__ = [
     "GithubSeams",
+    "InboxFailure",
+    "InboxResult",
     "build_parser",
     "default_seams",
     "ensure",
@@ -74,7 +77,7 @@ API = "https://api.github.com"
 TAG = "inbox"
 UA = "dex-engine-inbox"
 
-_ASSET_URL_RE = re.compile(r"https://api\.github\.com/repos/[^/]+/[^/]+/releases/assets/(\d+)")
+_ASSET_URL_RE = re.compile(r"https://api\.github\.com/repos/([^/]+/[^/]+)/releases/assets/(\d+)")
 
 
 class ApiCall(Protocol):
@@ -101,6 +104,62 @@ class GithubSeams:
     git: Callable[[list[str]], tuple[int, str]]
     token: Callable[[], str | None]
     echo: Callable[[str], None] = print
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class InboxFailure:
+    """One thing a reconcile could not do, and why.
+
+    ``capture`` is the capture file's name, or ``None`` when no one capture
+    is at fault: no GitHub auth for the staged ones, the standing release,
+    or an error that cut the reconcile short. ``lost`` says no later
+    reconcile can do better: the capture names no file at all. ``missing``
+    says the file is neither on the inbox release, which the same token can
+    read, nor here, though another machine may yet push it.
+    """
+
+    capture: str | None
+    why: str
+    lost: bool = False
+    missing: bool = False
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class InboxResult:
+    """What one reconcile found and did.
+
+    Attributes:
+        materialized: How many staged captures now point at a file in the
+            repo: those whose asset it brought in, and those whose asset was
+            already gone and file already here, so only the pointer moved.
+        written: The root-relative paths that need committing, each once:
+            every media file that staged as an LFS pointer, whether this
+            run or an interrupted one fetched it, every one already here
+            whose asset is gone, and every capture repointed. This, never
+            ``materialized``, says whether there is something to commit: a
+            capture can fail after its asset is deleted, leaving a media
+            file that is the only copy and a count of 0. A file that did
+            not stage as an LFS pointer is absent, and gone from the disk
+            and the index too, because committing it would put the binary
+            in git history while its asset still stands.
+        captures: How many capture files the inbox holds.
+        failures: What failed, in the order it was met.
+        notes: What the owner may want to act on and failed nothing: a
+            release asset that would not delete, stray assets, and the
+            release checks it had to skip.
+        exit_code: The process exit code, 1 when anything failed.
+        interruption: The error that cut the release checks short, also
+            among ``failures``. Carried here rather than raised, so the
+            paths above still reach a caller that must commit them.
+    """
+
+    materialized: int = 0
+    written: tuple[str, ...] = ()
+    captures: int = 0
+    failures: tuple[InboxFailure, ...] = ()
+    notes: tuple[str, ...] = ()
+    exit_code: int = 0
+    interruption: Exception | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -260,47 +319,88 @@ class _Reconcile:
 
     instance: Instance
     seams: GithubSeams
+    failures: list[InboxFailure] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    written: list[str] = field(default_factory=list)
+
+    def fail_capture(
+        self, path: Path, why: str, *, lost: bool = False, missing: bool = False
+    ) -> bool:
+        """Say and record why one capture failed; False, for the caller to return."""
+        self.seams.echo(f"  FAIL {path.name}: {why}")
+        self.failures.append(InboxFailure(capture=path.name, why=why, lost=lost, missing=missing))
+        return False
+
+    def fail_release(self, why: str) -> None:
+        """Say and record why the standing release could not be checked or made."""
+        self.seams.echo(f"FAIL: {why}")
+        self.failures.append(InboxFailure(capture=None, why=why))
 
     def materialize(self, path: Path, frontmatter: dict[str, str], body: str, token: str) -> bool:
-        echo = self.seams.echo
         asset_url = frontmatter["asset"]
         asset = _ASSET_URL_RE.fullmatch(asset_url)
         if asset is None:
-            echo(
-                f"  FAIL {path.name}: malformed asset URL {asset_url!r} — the capture "
-                f"client's upload step likely failed; the binary may be lost"
+            return self.fail_capture(
+                path,
+                f"malformed asset URL {asset_url!r} — the capture "
+                f"client's upload step likely failed; the binary may be lost",
+                lost=True,
             )
-            return False
         status, meta = self.seams.api(asset_url, token)
         name = frontmatter.get("name") or (str(meta["name"]) if meta else "")
         if not name:
-            echo(f"  FAIL {path.name}: pointer has no name and asset lookup returned {status}")
-            return False
-        rel = _media_path(asset.group(1), name)
+            return self.fail_capture(
+                path,
+                f"pointer has no name and asset lookup returned {status}",
+                missing=status == 404 and self._off_the_release(asset, token),  # noqa: PLR2004 — HTTP status codes are self-naming
+            )
+        rel = _media_path(asset[2], name)
         dest = self.instance.root / rel
 
         if status == 404:  # noqa: PLR2004 — HTTP status codes are self-naming
-            return self._already_gone(path, frontmatter, rel, dest, body)
+            return self._already_gone(path, frontmatter, rel, body, asset, token)
         if status != 200 or meta is None:  # noqa: PLR2004 — HTTP status codes are self-naming
-            echo(f"  FAIL {path.name}: asset lookup returned {status}")
-            return False
+            return self.fail_capture(path, f"asset lookup returned {status}")
         if not self._fetched(path, asset_url, token, dest, int(str(meta["size"]))):
             return False
         return self._promote(path, frontmatter, rel, dest, body, asset_url, token)
 
-    def _already_gone(
-        self, path: Path, frontmatter: dict[str, str], rel: str, dest: Path, body: str
+    def _already_gone(  # noqa: PLR0913, PLR0917 — says where the file went, by all that names it
+        self,
+        path: Path,
+        frontmatter: dict[str, str],
+        rel: str,
+        body: str,
+        asset: re.Match[str],
+        token: str,
     ) -> bool:
         """A 404'd asset: fine if the file already landed, loud otherwise."""
-        if dest.exists():
-            _rewrite_pointer(path, frontmatter, rel, body)
+        if (self.instance.root / rel).exists():
+            self.written.append(rel)
+            self._repoint(path, frontmatter, rel, body)
             self.seams.echo(f"  ok {path.name}: asset already ingested; pointer updated")
             return True
-        self.seams.echo(
-            f"  FAIL {path.name}: asset is gone and {rel} doesn't exist locally "
-            f"— did a prior ingest on another machine push this? git pull first."
+        return self.fail_capture(
+            path,
+            f"asset is gone and {rel} doesn't exist locally "
+            f"— did a prior ingest on another machine push this? git pull first.",
+            missing=self._off_the_release(asset, token),
         )
-        return False
+
+    def _off_the_release(self, asset: re.Match[str], token: str) -> bool:
+        """Whether an asset that answered 404 is gone, and not only out of this token's sight.
+
+        GitHub answers 404 for anything in a private repository the token
+        may not see, so its word on one asset proves nothing until the same
+        token has read the release the asset was on.
+        """
+        repo, asset_id = asset.groups()
+        status, release = self.seams.api(f"/repos/{repo}/releases/tags/{TAG}", token)
+        if status != 200 or release is None:  # noqa: PLR2004 — HTTP status codes are self-naming
+            return False
+        assets = release.get("assets")
+        listed = assets if isinstance(assets, list) else []
+        return not any(isinstance(a, dict) and str(a.get("id")) == asset_id for a in listed)
 
     def _fetched(self, path: Path, asset_url: str, token: str, dest: Path, size: int) -> bool:
         """Ensure the asset's bytes are on disk, size-verified.
@@ -313,8 +413,7 @@ class _Reconcile:
             return True
         data = self.seams.download(asset_url, token)
         if len(data) != size:
-            self.seams.echo(f"  FAIL {path.name}: downloaded {len(data)} bytes, expected {size}")
-            return False
+            return self.fail_capture(path, f"downloaded {len(data)} bytes, expected {size}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         atomic.write_bytes(dest, data)
         return True
@@ -336,22 +435,44 @@ class _Reconcile:
         """
         echo = self.seams.echo
         if not self._lfs_staged(rel):
-            echo(
-                f"  FAIL {path.name}: {rel} did not stage as an LFS pointer — check "
+            self._undo_download(rel, dest)
+            return self.fail_capture(
+                path,
+                f"{rel} did not stage as an LFS pointer — check "
                 f".gitattributes covers media/** and `git lfs install` has run. "
-                f"Asset NOT deleted."
+                f"Asset NOT deleted.",
             )
-            return False
+        # Before the delete: whatever fails from here on, this may be the only copy.
+        self.written.append(rel)
         status, _ = self.seams.api(asset_url, token, method="DELETE")
         if status not in (204, 404):
-            echo(
-                f"  warn {path.name}: asset delete returned {status} — remove it from "
+            note = (
+                f"{path.name}: asset delete returned {status} — remove it from "
                 f"the inbox release by hand"
             )
-        _rewrite_pointer(path, frontmatter, rel, body)
+            echo(f"  warn {note}")
+            self.notes.append(note)
+        self._repoint(path, frontmatter, rel, body)
         echo(f"  ok {path.name} -> {rel}")
         _note_document_format(dest, echo=echo)
         return True
+
+    def _undo_download(self, rel: str, dest: Path) -> None:
+        """Take a download that is no LFS pointer off the disk and out of the index.
+
+        Left there, whoever commits the tree next puts the raw binary into
+        git history. Its asset still stands, so the next reconcile fetches
+        it again. A file already committed at that path comes back as it was.
+        """
+        self.seams.git(["reset", "--quiet", "--", rel])
+        dest.unlink(missing_ok=True)
+        self.seams.git(["checkout", "--quiet", "--", rel])
+        with contextlib.suppress(OSError):
+            dest.parent.rmdir()
+
+    def _repoint(self, path: Path, frontmatter: dict[str, str], rel: str, body: str) -> None:
+        _rewrite_pointer(path, frontmatter, rel, body)
+        self.written.append(str(path.relative_to(self.instance.root)))
 
     def _lfs_staged(self, rel: str) -> bool:
         code, attr = self.seams.git(["check-attr", "filter", "--", rel])
@@ -409,7 +530,7 @@ def _ensure_release(
             echo(f"inbox release present on {repo}")
         return release
     if status != 404:  # noqa: PLR2004 — HTTP status codes are self-naming
-        echo(f"FAIL: release lookup on {repo} returned {status}")
+        reconciler.fail_release(f"release lookup on {repo} returned {status}")
         return None
     status, release = reconciler.seams.api(
         f"/repos/{repo}/releases",
@@ -426,7 +547,7 @@ def _ensure_release(
     if status == 201:  # noqa: PLR2004 — HTTP status codes are self-naming
         echo(f"created inbox release on {repo}")
         return release
-    echo(f"FAIL: creating inbox release on {repo} returned {status}")
+    reconciler.fail_release(f"creating inbox release on {repo} returned {status}")
     return None
 
 
@@ -452,12 +573,18 @@ def _report_orphans(reconciler: _Reconcile, repo: str, token: str) -> None:
             referenced.add(int(match.group(1)))
     stray = [a for a in assets if isinstance(a, dict) and a.get("id") not in referenced]
     if stray:
-        echo(
-            f"note: {len(stray)} asset(s) on the inbox release have no capture "
+        found = (
+            f"{len(stray)} asset(s) on the inbox release have no capture "
             f"pointer (a capture may have failed after upload, or is in flight):"
         )
-        for asset in stray:
-            echo(f"  {asset.get('name')} ({asset.get('size')} bytes) — {asset.get('url')}")
+        named = [
+            f"{asset.get('name')} ({asset.get('size')} bytes) — {asset.get('url')}"
+            for asset in stray
+        ]
+        echo(f"note: {found}")
+        for line in named:
+            echo(f"  {line}")
+        reconciler.notes.append(f"{found} {'; '.join(named)}")
 
 
 # ---------------------------------------------------------------------------
@@ -486,7 +613,7 @@ def ensure(instance: Instance, seams: GithubSeams) -> int:
     return 0 if _ensure_release(reconciler, repo, token) else 1
 
 
-def reconcile(instance: Instance, seams: GithubSeams) -> int:
+def reconcile(instance: Instance, seams: GithubSeams) -> InboxResult:
     """Reconcile the inbox: materialize every staged capture (the sequence above).
 
     Args:
@@ -494,38 +621,41 @@ def reconcile(instance: Instance, seams: GithubSeams) -> int:
         seams: The GitHub/git seams.
 
     Returns:
-        The process exit code (1 when anything failed).
+        What it did and what failed. Its progress goes out through
+        ``seams.echo`` as it happens. An error in the release checks, which
+        run once files are in and their assets deleted, comes back as the
+        result's ``interruption``; the CLI raises it.
     """
     echo = seams.echo
     inbox_dir = instance.inbox_dir
     if not inbox_dir.is_dir():
         echo("no inbox/ here — run from an instance root.")
-        return 0
+        return InboxResult()
     reconciler = _Reconcile(instance=instance, seams=seams)
     captures = sorted(inbox_dir.glob("*.md"))
     staged: list[tuple[Path, dict[str, str], str]] = []
-    unreadable = 0
     for path in captures:
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as e:
             # A capture that cannot even be read (raw bytes saved as .md,
             # a permissions accident) fails alone — never the reconcile.
-            echo(f"  FAIL {path.name}: unreadable capture ({e})")
-            unreadable += 1
+            reconciler.fail_capture(path, f"unreadable capture ({e})")
             continue
         frontmatter, body = parse_capture(text)
         if "asset" in frontmatter:
             staged.append((path, frontmatter, body))
+    unreadable = len(reconciler.failures)
     token = seams.token()
     repo = reconciler.repo()
 
     if staged and (not token or not repo):
-        echo("staged assets need GitHub auth: install gh and `gh auth login`, or set GITHUB_TOKEN")
-        return 1
+        why = "staged assets need GitHub auth: install gh and `gh auth login`, or set GITHUB_TOKEN"
+        echo(why)
+        reconciler.failures.append(InboxFailure(capture=None, why=why))
+        return _result(reconciler, captures=len(captures), clean=False)
 
-    materialized, failures = _materialize_all(reconciler, staged, token or "")
-    failures += unreadable
+    materialized = _materialize_all(reconciler, staged, token or "")
     if staged:
         echo(
             f"inbox: {materialized}/{len(staged)} staged asset(s) materialized; "
@@ -541,47 +671,79 @@ def reconcile(instance: Instance, seams: GithubSeams) -> int:
             "commit and push the materialized media now — the release assets are "
             "deleted, so the repo copy is the only copy until it is pushed."
         )
-    failures += _release_checks(reconciler, repo, token)
-    return 1 if failures else 0
+    interruption: Exception | None = None
+    try:
+        checked = _release_checks(reconciler, repo, token)
+    except (OSError, ValueError, RuntimeError) as e:
+        checked = False
+        interruption = e
+        why = str(e) or type(e).__name__
+        reconciler.failures.append(InboxFailure(capture=None, why=why))
+    return _result(
+        reconciler,
+        materialized=materialized,
+        captures=len(captures),
+        clean=checked and not reconciler.failures,
+        interruption=interruption,
+    )
+
+
+def _result(
+    reconciler: _Reconcile,
+    *,
+    captures: int,
+    clean: bool,
+    materialized: int = 0,
+    interruption: Exception | None = None,
+) -> InboxResult:
+    return InboxResult(
+        materialized=materialized,
+        written=tuple(dict.fromkeys(reconciler.written)),
+        captures=captures,
+        failures=tuple(reconciler.failures),
+        notes=tuple(reconciler.notes),
+        exit_code=0 if clean else 1,
+        interruption=interruption,
+    )
 
 
 def _materialize_all(
     reconciler: _Reconcile,
     staged: list[tuple[Path, dict[str, str], str]],
     token: str,
-) -> tuple[int, int]:
+) -> int:
     """Materialize every staged capture; one bad capture never aborts the loop."""
-    materialized = failures = 0
+    materialized = 0
     for path, frontmatter, body in staged:
         try:
             ok = reconciler.materialize(path, frontmatter, body, token)
         except (OSError, ValueError, KeyError) as e:
-            reconciler.seams.echo(f"  FAIL {path.name}: {e}")
-            ok = False
+            ok = reconciler.fail_capture(path, str(e))
         if ok:
             materialized += 1
-        else:
-            failures += 1
-    return materialized, failures
+    return materialized
 
 
-def _release_checks(reconciler: _Reconcile, repo: str | None, token: str | None) -> int:
-    """Self-heal the standing release and report orphaned assets, when possible."""
+def _release_checks(reconciler: _Reconcile, repo: str | None, token: str | None) -> bool:
+    """Self-heal the standing release and report orphaned assets, when possible.
+
+    Skipping the checks is no failure; a release neither found nor made is.
+    """
     if token and repo:
         if _ensure_release(reconciler, repo, token, quiet_if_present=True) is None:
-            return 1
+            return False
         _report_orphans(reconciler, repo, token)
-        return 0
+        return True
     # Two distinct causes, named apart — a misdiagnosis here sends the owner
     # to `gh auth login` when the fix is `git remote add origin`.
     if not token:
         why = "no GitHub auth here"
     else:
         why = "no origin remote on github.com — the release checks need one"
-    reconciler.seams.echo(
-        f"note: {why} — the inbox-release and orphaned-asset checks were skipped, not passed."
-    )
-    return 0
+    note = f"{why} — the inbox-release and orphaned-asset checks were skipped, not passed."
+    reconciler.seams.echo(f"note: {note}")
+    reconciler.notes.append(note)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -607,6 +769,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _exit_code(result: InboxResult) -> int:
+    """The reconcile's exit code, raising what cut it short."""
+    if result.interruption is not None:
+        raise result.interruption
+    return result.exit_code
+
+
 def main(argv: list[str] | None = None) -> None:
     """Parse, build the Instance and seams, reconcile (or ensure)."""
     args = build_parser().parse_args(argv)
@@ -614,7 +783,11 @@ def main(argv: list[str] | None = None) -> None:
     seams = default_seams()
     try:
         refuse_while_pending(instance.root)
-        code = ensure(instance, seams) if args.command == "ensure" else reconcile(instance, seams)
+        code = (
+            ensure(instance, seams)
+            if args.command == "ensure"
+            else _exit_code(reconcile(instance, seams))
+        )
     except (OSError, ValueError, RuntimeError) as e:
         sys.exit(f"dex-inbox: {e}")
     if code:

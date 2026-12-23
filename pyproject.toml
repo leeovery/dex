@@ -47,6 +47,7 @@ dependencies = [
 ]
 
 [project.scripts]
+dex-run = "dex_engine.run.cli:main"
 dex-normalize = "dex_engine.normalize:main"
 dex-enrich = "dex_engine.enrich:main"
 dex-lint = "dex_engine.lint:main"
@@ -88,6 +89,7 @@ test = [
     "hypothesis>=6.165.10",
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
+    "pytest-xdist>=3.8",
 ]
 
 [tool.ruff]

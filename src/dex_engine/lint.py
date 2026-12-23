@@ -82,6 +82,7 @@ import re
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum, unique
 from importlib.resources.abc import Traversable
 from pathlib import Path
 
@@ -107,7 +108,15 @@ from .pipeline.types import Config, Format, Instance, LedgerEntry, Need, Status
 from .render import surfaces
 from .template import bundled_template
 
-__all__ = ["LintOutcome", "build_parser", "main", "run_lint"]
+__all__ = [
+    "LintFailure",
+    "LintFault",
+    "LintOutcome",
+    "build_parser",
+    "digest_fault",
+    "main",
+    "run_lint",
+]
 
 # The strict id grammar is classify's ITEM_ID_PATTERN — one spelling,
 # shared with the scrubber and the observed-report rejectors; this regex
@@ -140,11 +149,57 @@ IsCognitive = Callable[[Need, Format | None], bool]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class _FileFault:
+    """A state file's fault: as the report words it, and as a failure identifies it."""
+
+    error: str
+    text: str
+
+
+@unique
+class LintFault(StrEnum):
+    """What a failing finding is about: the kinds that set the exit code."""
+
+    BROKEN_LINK = "broken-link"
+    BAD_CITATION = "bad-citation"
+    LEDGER = "ledger"
+    PASSES = "passes"
+    TAXONOMY = "taxonomy"
+    NO_TAXONOMY = "no-taxonomy"
+    ENTITY_MEMBERS = "entity-members"
+    DIGEST = "digest"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LintFailure:
+    """One failing finding.
+
+    ``text`` identifies the fault, so it reads the same at every check
+    until the fault itself changes. A broken file's quotes the line at
+    fault, so another broken line reads as another fault, and never a line
+    number or offset, which move when something else in the file does.
+    """
+
+    kind: LintFault
+    text: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class LintOutcome:
-    """One lint run: the rendered report and the process exit code."""
+    """One lint run.
+
+    Attributes:
+        report: The rendered health-report.
+        exit_code: The process exit code, 1 exactly when something failed.
+        failures: What failed.
+        reconciled: The pages ``--write`` rewrote, as paths relative to the
+            instance root.
+    """
 
     report: str
     exit_code: int
+    failures: tuple[LintFailure, ...] = ()
+    reconciled: tuple[str, ...] = ()
 
 
 @dataclass(slots=True, kw_only=True)
@@ -160,6 +215,7 @@ class _WikiScan:
     count_drift: list[dict[str, object]] = field(default_factory=list)
     restated: list[dict[str, str]] = field(default_factory=list)
     reconciled: list[str] = field(default_factory=list)
+    rewritten: list[Path] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
 
@@ -203,7 +259,7 @@ def run_lint(
             # items list), and the entity-members read above already checks
             # the compiler's whole shape — so the residual refusals are all
             # the taxonomy's, and the message names the file and the spot.
-            taxonomy_error = refusal
+            taxonomy_error = _FileFault(error=refusal, text=refusal)
     corpus_ids = {path.stem for path in instance.corpus_dir.glob("*/*.md")}
     pages = _pages(instance)
     scan = _scan_wiki(pages, taxonomy, entity_members, corpus_ids, write=write, today=today)
@@ -249,10 +305,10 @@ def run_lint(
     if lens_note is not None:
         payload["lens_note"] = lens_note
     if taxonomy_error is not None:
-        payload["taxonomy_error"] = taxonomy_error
+        payload["taxonomy_error"] = taxonomy_error.error
     if entity_members_error is not None:
-        payload["entity_members_error"] = entity_members_error
-    ledger_error = _state_checks(instance, payload, is_cognitive, corpus_ids, notes=scan.notes)
+        payload["entity_members_error"] = entity_members_error.error
+    state_failures = _state_checks(instance, payload, is_cognitive, corpus_ids, notes=scan.notes)
     digests = _digest_checks(instance, _topic_members(taxonomy))
     payload["digests"] = digests.count
     payload["digest_errors"] = digests.errors
@@ -267,22 +323,60 @@ def run_lint(
     if scan.notes:
         payload["notes"] = scan.notes
 
-    failed = bool(
-        scan.broken_links
-        or scan.bad_citations
-        or ledger_error
-        or taxonomy_error
-        or entity_members_error
-        or "passes_error" in payload
-        or digests.errors
-    )
+    failures = [
+        *_wiki_failures(scan),
+        *_judgment_file_failures(taxonomy_error, entity_members_error),
+        *state_failures,
+        *(
+            LintFailure(kind=LintFault.DIGEST, text=f"{row['item']}: {row['why']}")
+            for row in digests.errors
+        ),
+    ]
     return LintOutcome(
         report=surfaces.render("health-report", payload),
-        exit_code=1 if failed else 0,
+        exit_code=1 if failures else 0,
+        failures=tuple(failures),
+        reconciled=tuple(str(path.relative_to(instance.root)) for path in scan.rewritten),
     )
 
 
-def _load_taxonomy(instance: Instance) -> tuple[dict[str, object], str | None]:
+def _wiki_failures(scan: _WikiScan) -> list[LintFailure]:
+    links = [
+        LintFailure(kind=LintFault.BROKEN_LINK, text=f"{row['page']} -> [[{row['target']}]]")
+        for row in scan.broken_links
+    ]
+    citations = [
+        LintFailure(kind=LintFault.BAD_CITATION, text=f"{row['page']} -> {row['id']}")
+        for row in scan.bad_citations
+    ]
+    return links + citations
+
+
+def _judgment_file_failures(
+    taxonomy_error: _FileFault | None, entity_members_error: _FileFault | None
+) -> list[LintFailure]:
+    found = (
+        (LintFault.TAXONOMY, taxonomy_error),
+        (LintFault.ENTITY_MEMBERS, entity_members_error),
+    )
+    return [LintFailure(kind=kind, text=fault.text) for kind, fault in found if fault is not None]
+
+
+def _invalid_json(path: Path, e: json.JSONDecodeError) -> _FileFault:
+    """A judgment file that is not JSON, identified by the line the decoder stopped on."""
+    line = e.doc.split("\n")[e.lineno - 1].strip()
+    return _FileFault(
+        error=f"{path.name}: invalid JSON ({' '.join(str(e).split())})",
+        text=f"{path.name}: invalid JSON ({e.msg}): {line!r}",
+    )
+
+
+def _misshapen(why: str) -> _FileFault:
+    """A judgment file of the wrong shape, whose finding names the spot and no position."""
+    return _FileFault(error=why, text=why)
+
+
+def _load_taxonomy(instance: Instance) -> tuple[dict[str, object], _FileFault | None]:
     """The parsed taxonomy, or an empty one plus the finding when it is broken.
 
     Lint's job is reporting broken state files, so a malformed
@@ -293,9 +387,9 @@ def _load_taxonomy(instance: Instance) -> tuple[dict[str, object], str | None]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
-        return {}, f"{path.name}: invalid JSON ({' '.join(str(e).split())})"
+        return {}, _invalid_json(path, e)
     if not isinstance(raw, dict):
-        return {}, f"{path.name}: expected a JSON object, got {type(raw).__name__}"
+        return {}, _misshapen(f"{path.name}: expected a JSON object, got {type(raw).__name__}")
     return raw, None
 
 
@@ -389,6 +483,13 @@ def _topic_members(taxonomy: dict[str, object]) -> dict[str, set[str]]:
     return members
 
 
+# One finding however many items are stranded: the fault is the missing file,
+# and the count changes with every item added.
+_NO_TAXONOMY = LintFailure(
+    kind=LintFault.NO_TAXONOMY, text="corpus items but no state/taxonomy.json"
+)
+
+
 def _pre_taxonomy_outcome(instance: Instance, lens_note: str | None) -> LintOutcome | None:
     """The two pre-taxonomy states: fresh instance, or broken mid-ingest.
 
@@ -405,6 +506,7 @@ def _pre_taxonomy_outcome(instance: Instance, lens_note: str | None) -> LintOutc
     return LintOutcome(
         report=surfaces.render("health-report", payload),
         exit_code=1 if stranded else 0,
+        failures=(_NO_TAXONOMY,) if stranded else (),
     )
 
 
@@ -421,7 +523,7 @@ def _pages(instance: Instance) -> dict[str, Path]:
 # ---------------------------------------------------------------------------
 
 
-def _entity_members(instance: Instance) -> tuple[dict[str, list[str]], str | None]:
+def _entity_members(instance: Instance) -> tuple[dict[str, list[str]], _FileFault | None]:
     """The entity-members map, or an empty one plus the finding when it is broken.
 
     The taxonomy's treatment (:func:`_load_taxonomy`), applied to the
@@ -443,20 +545,20 @@ def _entity_members(instance: Instance) -> tuple[dict[str, list[str]], str | Non
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
-        return {}, f"{path.name}: invalid JSON ({' '.join(str(e).split())})"
+        return {}, _invalid_json(path, e)
     if not isinstance(raw, dict):
-        return {}, (
+        return {}, _misshapen(
             f"{path.name}: expected an object of entity -> item list, got {type(raw).__name__}"
         )
     for name, members in raw.items():
         if not isinstance(members, list):
-            return {}, (
+            return {}, _misshapen(
                 f"{path.name}: entity {name!r} must map to a list of item ids, "
                 f"got {type(members).__name__}"
             )
         bad = [m for m in members if not isinstance(m, str)]
         if bad:
-            return {}, (
+            return {}, _misshapen(
                 f"{path.name}: entity {name!r} holds a non-string member "
                 f"({type(bad[0]).__name__}: {bad[0]!r}) — members are item-id strings"
             )
@@ -625,6 +727,7 @@ def _scan_counts(  # noqa: PLR0913 — the reconcile touches scan, page identity
         fence_end = text.find("\n---\n", 3)
         text = "---\n" + updated + text[fence_end:]
         path.write_text(text, encoding="utf-8")
+        scan.rewritten.append(path)
     return text
 
 
@@ -706,11 +809,7 @@ def _map_freshness(instance: Instance) -> tuple[list[dict[str, str]], str | None
     except ValueError as e:
         return [], " ".join(str(e).split())
     rows: list[dict[str, str]] = []
-    artifacts = (
-        (instance.map_path, instance_map.serialize_map(compiled.payload)),
-        (instance.index_path, compiled.index),
-    )
-    for path, rendered in artifacts:
+    for path, rendered in instance_map.rendered_artifacts(instance, compiled):
         if not path.exists():
             rows.append({"artifact": str(path.relative_to(instance.root)), "why": "missing"})
         elif path.read_bytes() != rendered.encode("utf-8"):
@@ -730,16 +829,23 @@ def _state_checks(
     corpus_ids: set[str],
     *,
     notes: list[str],
-) -> bool:
-    """Fill the payload's state sections; True when the ledger failed to load.
+) -> list[LintFailure]:
+    """Fill the payload's state sections; what failed among them.
 
     ``notes`` is the report's shared note list — the state checks append
     what has no row of its own.
     """
+    failures: list[LintFailure] = []
     try:
         entries = ledger.load(instance.ledger_path)
     except ledger.LedgerSchemaError as e:
         payload["ledger_error"] = " ".join(str(e).split())
+        failures.append(
+            LintFailure(
+                kind=LintFault.LEDGER,
+                text=f"{instance.ledger_path.name}: nonconforming line: {e.line.strip()!r}",
+            )
+        )
         entries = None
     if entries is not None:
         payload["ledger_entries"] = len(entries)
@@ -776,14 +882,15 @@ def _state_checks(
         payload["misfiled_outputs"] = integrity.misfiled
         payload["capped"] = _cap_fires(entries)
     payload["never_harvested"] = never_harvested(instance)
-    payload["stale_passes"], passes_error = _stale_passes(instance)
-    if passes_error is not None:
-        payload["passes_error"] = passes_error
+    payload["stale_passes"], faults = _stale_passes(instance)
+    if faults:
+        payload["passes_error"] = faults[0].error
+    failures += [LintFailure(kind=LintFault.PASSES, text=fault.text) for fault in faults]
     threads = _incomplete_threads(instance)
     payload["incomplete_threads"] = threads.rows
     notes += threads.notes
     payload["digest_orphans"] = digest_orphans(instance)
-    return entries is None
+    return failures
 
 
 def _exempt_parked_orphans(
@@ -988,8 +1095,8 @@ def _excluded_items(instance: Instance) -> set[str]:
     }
 
 
-def _stale_passes(instance: Instance) -> tuple[list[dict[str, object]], str | None]:
-    """Items whose latest harvest pass predates the current rules, and the file's fault.
+def _stale_passes(instance: Instance) -> tuple[list[dict[str, object]], list[_FileFault]]:
+    """Items whose latest harvest pass predates the current rules, and each line at fault.
 
     A record no reader can parse — the torn line an interrupted append
     leaves, trailing at first but relocatable mid-file by later appends
@@ -997,14 +1104,14 @@ def _stale_passes(instance: Instance) -> tuple[list[dict[str, object]], str | No
     report gets a failure row naming ``state/passes.jsonl`` and the line,
     with the sanctioned repair (delete the named torn line — a
     half-written line is not a record). The stale readings computed from
-    the parseable records still render; the first broken line is the one
-    named.
+    the parseable records still render. Every broken line is its own fault,
+    and the report names the first.
     """
     path = instance.passes_path
     if not path.exists():
-        return [], None
+        return [], []
     latest: dict[str, int] = {}
-    error: str | None = None
+    faults: list[_FileFault] = []
     for lineno, line in enumerate(path.read_text(encoding="utf-8").split("\n"), start=1):
         if not line.strip():
             continue
@@ -1012,10 +1119,20 @@ def _stale_passes(instance: Instance) -> tuple[list[dict[str, object]], str | No
             record = json.loads(line)
         except json.JSONDecodeError as e:
             detail = " ".join(str(e).split())
-            error = error or f"{path.name}:{lineno}: unparseable pass record ({detail})"
+            faults.append(
+                _FileFault(
+                    error=f"{path.name}:{lineno}: unparseable pass record ({detail})",
+                    text=f"{path.name}: unparseable pass record: {line.strip()!r}",
+                )
+            )
             continue
         if not isinstance(record, dict):
-            error = error or f"{path.name}:{lineno}: pass record must be an object: {line!r}"
+            faults.append(
+                _FileFault(
+                    error=f"{path.name}:{lineno}: pass record must be an object: {line!r}",
+                    text=f"{path.name}: pass record must be an object: {line.strip()!r}",
+                )
+            )
             continue
         if record.get("stage") != "harvest":
             continue
@@ -1028,7 +1145,7 @@ def _stale_passes(instance: Instance) -> tuple[list[dict[str, object]], str | No
         for item, rules in sorted(latest.items())
         if rules < HARVEST_RULES_VERSION
     ]
-    return stale, error
+    return stale, faults
 
 
 # ---------------------------------------------------------------------------
@@ -1181,16 +1298,7 @@ def _digest_checks(instance: Instance, topic_members: dict[str, set[str]]) -> _D
     for path in sorted(instance.digests_dir.glob("*.md")):
         scan.count += 1
         item = path.stem or path.name
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as e:
-            scan.errors.append({"item": item, "why": f"unreadable ({e.__class__.__name__})"})
-            continue
-        fields, body = _digest_parts(text)
-        if fields is None:
-            scan.errors.append({"item": item, "why": "no complete frontmatter fence"})
-            continue
-        why = _digest_frontmatter_fault(item, fields) or _digest_body_fault(body)
+        fields, why = _read_digest(path)
         if why is not None:
             scan.errors.append({"item": item, "why": why})
             continue
@@ -1198,6 +1306,24 @@ def _digest_checks(instance: Instance, topic_members: dict[str, set[str]]) -> _D
             scan.media_drift.append(item)
         scan.unrecorded += _unrecorded_topics(item, fields, topic_members)
     return scan
+
+
+def digest_fault(path: Path) -> str | None:
+    """What is wrong with the digest at ``path``, or ``None`` when it conforms."""
+    return _read_digest(path)[1]
+
+
+def _read_digest(path: Path) -> tuple[dict[str, str | list[str]], str | None]:
+    """A digest's frontmatter fields, and the first way it breaks the contract."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        return {}, f"unreadable ({e.__class__.__name__})"
+    fields, body = _digest_parts(text)
+    if fields is None:
+        return {}, "no complete frontmatter fence"
+    item = path.stem or path.name
+    return fields, _digest_frontmatter_fault(item, fields) or _digest_body_fault(body)
 
 
 def _unrecorded_topics(

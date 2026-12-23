@@ -1,5 +1,6 @@
 """Tests for lint.py: the mechanical health check."""
 
+import dataclasses
 import datetime
 import json
 from pathlib import Path
@@ -8,7 +9,14 @@ import pytest
 
 from dex_engine.drivers.x import MAX_HOPS
 from dex_engine.instance_map import write_map
-from dex_engine.lint import LintOutcome, build_parser, main, run_lint
+from dex_engine.lint import (
+    LintFailure,
+    LintFault,
+    LintOutcome,
+    build_parser,
+    main,
+    run_lint,
+)
 from dex_engine.pipeline import ledger
 from dex_engine.pipeline.ownership import work_identity
 from dex_engine.pipeline.registry import default_drivers
@@ -707,6 +715,22 @@ class TestWrite:
         # A second run is clean — the reconcile converged.
         assert "item-count drift (frontmatter `items:` vs members) — none" in lint(instance).report
 
+    @pytest.mark.parametrize(
+        ("before", "after"), [({"items": 3}, {"items": 1}), ({"generated": None}, {})]
+    )
+    def test_write_leaves_the_rest_of_the_page_as_it_was(self, instance, before, after):
+        write_corpus_stub(instance)
+        write_taxonomy(instance, topics={"brewing": {"items": [ITEM]}})
+        body = f"cite `{ITEM}`\n\n---\nitems: 3\n---\n\nThe page's last line.\n"
+        write_page(instance, "brewing", page_text(**before, body=body))
+        write_index(instance, "[[brewing]]\n")
+        lint(instance, write=True)
+        page = instance.root / "wiki" / "topics" / "brewing.md"
+        head, _, rest = page.read_text().partition("\n---\n")
+        assert rest == body
+        assert head.startswith("---\ntopic: brewing\n")
+        assert f"items: {after.get('items', 1)}" in head
+
     def test_missing_closing_fence_is_a_note_never_a_claimed_repair(self, instance):
         write_corpus_stub(instance)
         write_taxonomy(instance, topics={"brewing": {"items": [ITEM]}})
@@ -840,6 +864,21 @@ class TestStateChecks:
         assert "waiting on a capability — `transcribe` 1" in outcome.report
         assert outcome.exit_code == 0
 
+    def test_every_waiting_unit_is_counted_and_no_other(self, instance):
+        self._bare_wiki(instance)
+        for entry in (
+            dataclasses.replace(
+                waiting_entry(Need.TRANSCRIBE, "0000000000"),
+                status=Status.MANUAL,
+                needs=None,
+                reason="login required",
+            ),
+            waiting_entry(Need.TRANSCRIBE, "1111111111"),
+            waiting_entry(Need.TRANSCRIBE, "2222222222"),
+        ):
+            ledger.append(instance.ledger_path, stamped(entry))
+        assert "waiting on a capability — `transcribe` 2" in lint(instance).report
+
     def test_schema_failure_is_loud_and_fails(self, instance):
         self._bare_wiki(instance)
         instance.ledger_path.parent.mkdir(parents=True, exist_ok=True)
@@ -889,6 +928,17 @@ class TestStateChecks:
         outcome = lint(instance)
         assert "harvest passes under old rules (re-judge) — **1**" in outcome.report
         assert f"**{ITEM}** — rules v0" in outcome.report
+
+    def test_a_pass_is_read_whatever_stands_before_it(self, instance):
+        self._bare_wiki(instance)
+        stale = {"stage": "harvest", "item": ITEM, "rules": 0, "date": "2026-08-01"}
+        other = {"stage": "digest", "item": ITEM, "date": "2026-08-01"}
+        instance.passes_path.write_text(
+            "\n".join(
+                ["", '{"stage": "digest", "item"', "[1]", json.dumps(other), json.dumps(stale)]
+            )
+        )
+        assert f"**{ITEM}** — rules v0" in lint(instance).report
 
     def test_latest_pass_supersedes_older_ones(self, instance):
         self._bare_wiki(instance)
@@ -2229,3 +2279,188 @@ class TestCli:
             main([])
         assert excinfo.value.code == 1
         assert "broken mid-ingest" in capsys.readouterr().out
+
+
+class TestFailures:
+    """Each thing that set the exit code, worded the same until the fault changes."""
+
+    @staticmethod
+    def failures(instance: Instance) -> tuple[LintFailure, ...]:
+        outcome = lint(instance)
+        assert outcome.exit_code == (1 if outcome.failures else 0)
+        return outcome.failures
+
+    @staticmethod
+    def of(kind: LintFault, text: str) -> LintFailure:
+        return LintFailure(kind=kind, text=text)
+
+    def test_a_clean_check_has_none(self, instance):
+        write_taxonomy(instance)
+        assert self.failures(instance) == ()
+
+    def test_findings_that_never_fail_the_check_are_not_among_them(self, instance):
+        # An orphan, a stale map, a count that drifted, a shortid citation.
+        write_taxonomy(instance, topics={"brewing": {"description": "d", "items": []}})
+        write_corpus_stub(instance)
+        write_page(instance, "brewing", page_text(items=7, body="Bloom first `abc123`.\n"))
+        assert "shortid-shaped citations (citations are full item ids, always) — **1**" in (
+            lint(instance).report
+        )
+        assert self.failures(instance) == ()
+
+    def test_each_broken_link_and_bad_citation_is_one(self, instance):
+        write_taxonomy(instance, topics={"brewing": {"description": "d", "items": []}})
+        body = f"See [[nowhere]] and [[lost]], after `{ITEM}`.\n"
+        write_page(instance, "brewing", page_text(items=0, body=body))
+        assert self.failures(instance) == (
+            self.of(LintFault.BROKEN_LINK, "brewing -> [[lost]]"),
+            self.of(LintFault.BROKEN_LINK, "brewing -> [[nowhere]]"),
+            self.of(LintFault.BAD_CITATION, f"brewing -> {ITEM}"),
+        )
+
+    def test_a_malformed_digest_is_one(self, instance):
+        write_taxonomy(instance)
+        write_digest(instance, ITEM, "no fence\n")
+        assert self.failures(instance) == (
+            self.of(LintFault.DIGEST, f"{ITEM}: no complete frontmatter fence"),
+        )
+
+    def test_a_missing_taxonomy_is_one_however_many_items_are_stranded(self, instance):
+        write_corpus_stub(instance)
+        one = self.failures(instance)
+        write_corpus_stub(instance, "2026-08-20-another-66ad7b")
+        assert self.failures(instance) == one
+        assert [failure.kind for failure in one] == [LintFault.NO_TAXONOMY]
+
+    @pytest.mark.parametrize(
+        ("name", "kind"),
+        [
+            pytest.param("taxonomy.json", LintFault.TAXONOMY, id="taxonomy"),
+            pytest.param("entity-members.json", LintFault.ENTITY_MEMBERS, id="entity members"),
+        ],
+    )
+    def test_a_broken_judgment_file_reads_the_same_wherever_the_fault_moves(
+        self, instance, name, kind
+    ):
+        write_taxonomy(instance)
+        path = instance.state_dir / name
+        path.write_text('{\n  "a": oops\n}')
+        first = self.failures(instance)
+        path.write_text('{\n  "b": [],\n\n    "a": oops\n}')
+        assert self.failures(instance) == first
+        assert first == (self.of(kind, f"{name}: invalid JSON (Expecting value): '\"a\": oops'"),)
+
+    @pytest.mark.parametrize(
+        ("name", "kind"),
+        [
+            pytest.param("taxonomy.json", LintFault.TAXONOMY, id="taxonomy"),
+            pytest.param("entity-members.json", LintFault.ENTITY_MEMBERS, id="entity members"),
+        ],
+    )
+    def test_two_faults_in_a_judgment_file_are_told_apart(self, instance, name, kind):
+        write_taxonomy(instance)
+        path = instance.state_dir / name
+        path.write_text('{"topics": {"brewing": }}')
+        [first] = self.failures(instance)
+        path.write_text('{"topics": {}, "entities": {"acme": oops}}')
+        [second] = self.failures(instance)
+        assert first.kind is second.kind is kind
+        assert first.text != second.text
+
+    def test_a_shape_the_compiler_refuses_names_the_spot(self, instance):
+        write_taxonomy(instance, topics={"brewing": "a string"})
+        assert self.failures(instance) == (
+            self.of(
+                LintFault.TAXONOMY, "taxonomy.json: topic 'brewing' must be an object, got str"
+            ),
+        )
+
+    def test_a_torn_ledger_line_reads_the_same_wherever_it_moves(self, instance):
+        write_taxonomy(instance)
+        instance.ledger_path.write_text('{"hash": "ab\n')
+        first = self.failures(instance)
+        instance.ledger_path.write_text('\n\n{"hash": "ab\n')
+        assert self.failures(instance) == first
+        [failure] = first
+        assert failure == self.of(
+            LintFault.LEDGER, 'enrichment-ledger.jsonl: nonconforming line: \'{"hash": "ab\''
+        )
+
+    @pytest.mark.parametrize("field", ["status", "kind"])
+    def test_two_ledger_lines_with_one_bad_value_are_told_apart(self, instance, field):
+        # Neither message quotes the line it refuses.
+        write_taxonomy(instance)
+        record = {
+            "hash": work_identity("https://example.test/a", DRIVERS),
+            "url": "https://example.test/a",
+            "item": ITEM,
+            "kind": "web",
+            "status": "queued",
+            "engine": "0.1.0",
+            "date": "2026-08-19",
+        } | {field: "nonsense"}
+        instance.ledger_path.write_text(json.dumps(record) + "\n")
+        [first] = self.failures(instance)
+        other = record | {"item": "2026-08-20-another-66ad7b"}
+        instance.ledger_path.write_text(json.dumps(other) + "\n")
+        [second] = self.failures(instance)
+        assert first.kind is second.kind is LintFault.LEDGER
+        assert first.text != second.text
+
+    @pytest.mark.parametrize(
+        ("line", "why"),
+        [
+            pytest.param('{"stage": "har', "unparseable pass record", id="torn"),
+            pytest.param("[1]", "pass record must be an object", id="not an object"),
+        ],
+    )
+    def test_a_broken_pass_record_reads_the_same_wherever_it_moves(self, instance, line, why):
+        write_taxonomy(instance)
+        intact = '{"stage": "digest", "item": "x"}\n'
+        instance.passes_path.write_text(f"{line}\n")
+        first = self.failures(instance)
+        instance.passes_path.write_text(f"{intact}{intact}{line}\n")
+        assert self.failures(instance) == first
+        assert first == (self.of(LintFault.PASSES, f"passes.jsonl: {why}: {line!r}"),)
+
+    def test_another_torn_pass_record_is_another_fault(self, instance):
+        write_taxonomy(instance)
+        instance.passes_path.write_text('{"stage": "har\n')
+        first = self.failures(instance)
+        instance.passes_path.write_text('{"stage": "dig\n')
+        assert self.failures(instance) != first
+
+    def test_every_broken_pass_record_is_one_and_the_report_names_the_first(self, instance):
+        write_taxonomy(instance)
+        instance.passes_path.write_text('{"stage": "har\n[1]\n')
+        assert self.failures(instance) == (
+            self.of(LintFault.PASSES, 'passes.jsonl: unparseable pass record: \'{"stage": "har\''),
+            self.of(LintFault.PASSES, "passes.jsonl: pass record must be an object: '[1]'"),
+        )
+        report = lint(instance).report
+        assert "passes.jsonl:1" in report
+        assert "passes.jsonl:2" not in report
+
+
+class TestReconciledPages:
+    """The pages ``--write`` rewrote, as the paths a commit names."""
+
+    @pytest.fixture
+    def drifted(self, instance: Instance) -> Instance:
+        """One page wrong twice over, count and date, beside one already right."""
+        write_taxonomy(instance, topics={"brewing": {"description": "d", "items": [ITEM]}})
+        write_corpus_stub(instance)
+        body = f"Bloom first `{ITEM}`.\n"
+        write_page(instance, "brewing", page_text(items=7, generated=None, body=body))
+        write_page(instance, "steeping", page_text(items=1, body=body))
+        return instance
+
+    def test_a_rewritten_page_is_named_once_by_its_path(self, drifted):
+        assert lint(drifted, write=True).reconciled == ("wiki/topics/brewing.md",)
+
+    def test_a_check_without_write_names_none(self, drifted):
+        assert lint(drifted).reconciled == ()
+
+    def test_a_second_write_finds_nothing_to_rewrite(self, drifted):
+        lint(drifted, write=True)
+        assert lint(drifted, write=True).reconciled == ()

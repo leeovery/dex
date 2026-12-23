@@ -9,7 +9,7 @@ from dex_engine import corpus
 from dex_engine.pipeline.digest import DigestPayloadError, item_digest
 from dex_engine.pipeline.run import digest_orphans
 from tests.conftest import FakeDriver
-from tests.pipeline.test_run import make_ctx
+from tests.pipeline.test_run import NOW, make_ctx
 from tests.test_lint import FILLED_LENS, lint, write_index, write_taxonomy
 
 ITEM = "2026-08-19-example-55ad7b"
@@ -217,7 +217,7 @@ class TestPassRecording:
         write_item(instance)
         digest(instance)
         assert self._pass_records(instance) == [
-            {"stage": "digest", "item": ITEM, "date": "2026-08-20"}
+            {"stage": "digest", "item": ITEM, "date": "2026-08-20", "at": NOW.isoformat()}
         ]
 
     def test_a_rewrite_records_a_fresh_pass(self, instance):

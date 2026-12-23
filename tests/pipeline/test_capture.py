@@ -7,7 +7,13 @@ import re
 import pytest
 
 from dex_engine import corpus, inbox
-from dex_engine.pipeline.capture import item_new, parse_capture, write_capture
+from dex_engine.pipeline.capture import (
+    create_item,
+    item_new,
+    item_path,
+    parse_capture,
+    write_capture,
+)
 from dex_engine.pipeline.registry import default_drivers
 from tests.capabilities.conftest import fixture_bytes
 
@@ -130,8 +136,7 @@ class TestNoteOnly:
         )
         out = new(instance, path)
         # Nothing to fetch — the confirmation must not promise a fetch.
-        assert "fetches its sources" not in out
-        assert "describe/digest" in out
+        assert out.endswith(" — `bin/dex run --done` commits it and lists it for writing up")
         item = only_item(instance)
         assert item.kinds == ["text"]
         assert item.urls == []
@@ -193,8 +198,11 @@ class TestMediaPath:
             "20260818-101530.md",
             "---\nmedia: somewhere/else.jpg\n---\n\nnote\n",
         )
-        with pytest.raises(ValueError, match="dex inbox"):
+        with pytest.raises(ValueError, match="must name the file where media/ holds it") as refused:
             new(instance, path)
+        assert "names 'somewhere/else.jpg'" in str(refused.value)
+        # The inbox has nothing to bring in for it.
+        assert "dex inbox" not in str(refused.value)
 
     def test_a_still_staged_asset_is_refused_never_silently_dropped(self, instance):
         # asset:/name: frontmatter means `dex inbox` has not run yet.
@@ -213,22 +221,37 @@ class TestMediaPath:
         path = stage_capture(
             instance, "20260818-101530.md", "---\nname: 20260818-101530.jpg\n---\n\nnote\n"
         )
-        with pytest.raises(ValueError, match="dex inbox"):
+        with pytest.raises(ValueError, match="has no `asset:` line") as refused:
             new(instance, path)
+        # Which would find nothing to fetch, and leave it as it is.
+        assert "dex inbox" not in str(refused.value)
+        assert "'20260818-101530.jpg'" in str(refused.value)
 
 
 class TestGuards:
-    def test_existing_item_is_refused(self, instance):
+    def test_a_link_shared_again_that_day_is_refused_for_the_item_that_stands(self, instance):
         path = stage_capture(instance, "20260818-101530.md", "https://example.test/p\n")
         new(instance, path)
-        with pytest.raises(ValueError, match="already exists"):
+        path = stage_capture(instance, "20260818-171530.md", "https://example.test/p\n")
+        with pytest.raises(ValueError, match="already stands") as refused:
             new(instance, path)
+        said = str(refused.value)
+        assert f"at corpus/2026/{only_item(instance).id}.md — " in said
+        assert str(instance.root) not in said
+        assert "compare this capture with it" in said
 
     def test_created_item_round_trips_through_corpus(self, instance):
         path = stage_capture(instance, "20260818-101530.md", "https://example.test/p\n\nnote\n")
         new(instance, path)
         item = only_item(instance)  # read_item validates the schema
         assert item.enrichment == []
+
+
+def test_create_item_gives_the_item_it_wrote_and_leaves_the_capture(instance):
+    path = stage_capture(instance, "20260818-101530.md", "Renewals slip.\n")
+    item = create_item(path, instance=instance, drivers=DRIVERS, today=lambda: TODAY)
+    assert corpus.read_item(item_path(instance, item.id)) == item
+    assert path.exists()
 
 
 class TestParseCapture:
@@ -338,7 +361,7 @@ class TestWriteCapture:
     def test_a_note_only_capture_round_trips_as_a_text_item(self, instance):
         path = write_capture(instance, url="", note="a standalone observation", now=NOW)
         out = new(instance, path)
-        assert "describe/digest" in out
+        assert "commits it and lists it" in out
         item = only_item(instance)
         assert item.kinds == ["text"]
         assert item.urls == []

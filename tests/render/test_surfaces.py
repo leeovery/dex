@@ -71,7 +71,7 @@ def assert_whole(text: str, *values: str) -> None:
 class TestRenderDispatch:
     def test_unknown_surface_is_loud_and_names_the_known_ones(self):
         with pytest.raises(PayloadError, match="enrich-report"):
-            render("run-report", {})
+            render("run-sheet", {})
 
     def test_every_registered_surface_is_reachable(self):
         assert set(SURFACES) == {
@@ -80,6 +80,7 @@ class TestRenderDispatch:
             "item-status",
             "capability-report",
             "sync-report",
+            "run-report",
             "ingest-receipt",
             "health-report",
         }
@@ -188,6 +189,15 @@ class TestEnrichReport:
         assert "a provider is active — drains on the next run" in out
         assert "retries when a provider appears" not in out
 
+    def test_a_waiting_rows_need_is_checked_and_never_printed(self):
+        row = {"item": "i", "url": "u", "status": "waiting", "reason": "r", "cognitive": True}
+        plain = render("enrich-report", {"counts": {}, "items": [], "parked": [row]})
+        stated = {"counts": {}, "items": [], "parked": [row | {"need": "ocr"}]}
+        assert render("enrich-report", stated) == plain
+        unknown = {"counts": {}, "items": [], "parked": [row | {"need": "smell"}]}
+        with pytest.raises(PayloadError, match="need"):
+            render("enrich-report", unknown)
+
     def test_a_drainable_value_other_than_true_is_loud(self):
         parked = [{"item": "i", "url": "u", "status": "waiting", "reason": "r", "drainable": 1}]
         with pytest.raises(PayloadError, match="drainable"):
@@ -249,6 +259,15 @@ class TestEnrichReport:
         ]
         with pytest.raises(PayloadError, match="exclusive"):
             render("status", {"counts": {}, "parked": parked})
+
+    @pytest.mark.parametrize(
+        ("attempts", "title"),
+        [(4, "Waiting on the engine — 1 entry"), (5, "Needs you — 1 entry only you can move")],
+    )
+    def test_a_blocked_entry_is_the_owners_once_its_last_try_is_spent(self, attempts, title):
+        row = {"item": "i", "url": "u", "status": "blocked", "reason": "r"}
+        parked = [{**row, "attempts": attempts, "attempt_cap": 5}]
+        assert title in render("status", {"counts": {"blocked": 1}, "parked": parked})
 
     def test_attempt_cap_without_attempts_is_loud(self):
         parked = [{"item": "a", "url": "u", "status": "blocked", "reason": "r", "attempt_cap": 5}]
@@ -1681,6 +1700,243 @@ class TestIdentityIsNeverTruncated:
         assert_whole(out, title, LONG_ID)
 
 
+RUN_PAYLOAD = {
+    "reread": ["CLAUDE.md"],
+    "jobs": [
+        {"kind": "write-up", "rows": [{"name": LONG_ID, "details": ["1 new enrichment file"]}]},
+        {
+            "kind": "parked",
+            "rows": [{"name": LONG_ID, "tags": ["`manual`"], "details": ["a paywall", LONG_URL]}],
+        },
+    ],
+    "did": ["pushed 2 commits"],
+    "waiting": [
+        {"on": "the engine's own retries", "count": 1},
+        {"on": "a newer engine release", "count": 2},
+    ],
+    "closed": [
+        {"kind": "write-up", "names": [LONG_ID]},
+        {"kind": "leftovers", "names": ["uncommitted files"]},
+    ],
+    "left": [{"kind": "parked", "count": 2}, {"kind": "check", "count": 1}],
+    "set_aside": [
+        {"kind": "write-up", "name": LONG_ID, "missing": ["a digest", "a wiki pass"]},
+    ],
+    "unchecked": [{"kind": "parked", "name": LONG_URL}],
+    "switch": {"result": "reloaded"},
+    "lens": "`lens.md` still holds the seed's placeholder lines",
+    "connect": [{"client": "code", "gap": "unlisted"}],
+    "owner": ["1 asset(s) on the inbox release have no capture pointer"],
+    "wrong": ["the release check failed"],
+    "failed": True,
+}
+
+
+class TestRunReport:
+    def test_everything_at_once(self):
+        assert render("run-report", RUN_PAYLOAD) == (
+            "## Run — failed, 2 jobs for you\n"
+            "\n"
+            "### Sync replaced these: read again any you have read\n"
+            "\n"
+            "- CLAUDE.md\n"
+            "\n"
+            "### Write these up — 1 item\n"
+            "\n"
+            "**How** — each step is in `.claude/skills/dex-run/references/ingest-item.md`.\n"
+            "\n"
+            f"- **{LONG_ID}**\n"
+            "  ↳ 1 new enrichment file\n"
+            "\n"
+            "### Judge what is parked — 1 source\n"
+            "\n"
+            "**How** — the engine has given up on each; the heal procedure is in "
+            "`.claude/skills/dex-run/references/ingest-item.md`.\n"
+            "\n"
+            f"- **{LONG_ID}** · `manual`\n"
+            "  ↳ a paywall\n"
+            f"  ↳ {LONG_URL}\n"
+            "\n"
+            "### What the pass did\n"
+            "\n"
+            f"- closed 1 write-up: `{LONG_ID}`\n"
+            "- the files left uncommitted were settled\n"
+            "- pushed 2 commits\n"
+            "- **Shared server** — the shared dex server's launchd job was not loaded, so sync "
+            "loaded it again.\n"
+            "- 1 source waits on the engine's own retries, 2 on a newer engine release\n"
+            "- 2 parked sources, 1 health check finding looked at and left\n"
+            "\n"
+            "### Set aside after three tries, until something about them changes or a new "
+            "engine release comes\n"
+            "\n"
+            f"- write-up `{LONG_ID}`, still missing: a digest, a wiki pass\n"
+            "\n"
+            "### Not checked: handed out before, and this pass ended too early to tell\n"
+            "\n"
+            f"- parked source `{LONG_URL}`\n"
+            "\n"
+            "### For the owner\n"
+            "\n"
+            "- **Lens note** — `lens.md` still holds the seed's placeholder lines; the owner fills "
+            "in or deletes `lens.md`, and a session writes it only when the owner asks or a "
+            "directive's instructions name it\n"
+            "- **Chat connection** — Claude Code sessions on this machine: the connected dex "
+            "serves other instances but not this one — ask the owner whether they want this dex "
+            "there too, and on yes read "
+            "https://raw.githubusercontent.com/leeovery/dex/main/docs/connect.md and do the setup "
+            "yourself\n"
+            "- 1 asset(s) on the inbox release have no capture pointer\n"
+            "\n"
+            "### What went wrong\n"
+            "\n"
+            "- the release check failed\n"
+            "\n"
+            "**Next** — do the jobs above, then run `bin/dex run --done`.\n"
+        )
+
+    @pytest.mark.parametrize(
+        ("waiting", "line"),
+        [
+            ({}, "Nothing left to do.\n"),
+            ({"a release": 1}, "Nothing left to do; 1 source waits on a release.\n"),
+            (
+                {"a release": 3, "their turn": 1},
+                "Nothing left to do; 3 sources wait on a release, 1 on their turn.\n",
+            ),
+        ],
+    )
+    def test_nothing_to_say_is_one_line(self, waiting, line):
+        empty = {"jobs": [], "did": [], "reread": [], "owner": [], "wrong": [], "connect": []}
+        rows = [{"on": on, "count": count} for on, count in waiting.items()]
+        assert render("run-report", {**empty, "waiting": rows}) == line
+
+    def test_what_was_left_and_set_aside_keep_it_to_the_line_and_are_named_in_it(self):
+        out = render(
+            "run-report",
+            {
+                "waiting": [{"on": "a release", "count": 1}],
+                "left": [{"kind": "parked", "count": 1}],
+                "set_aside": [
+                    {"kind": "repair", "name": "git-lfs", "missing": ["git-lfs"]},
+                    {"kind": "capture", "name": "inbox/a.md", "missing": ["an item"]},
+                ],
+            },
+        )
+        assert out == (
+            "Nothing left to do; 1 source waits on a release; 1 parked source looked at and left; "
+            "set aside after three tries: repair `git-lfs`, capture `inbox/a.md`.\n"
+        )
+
+    def test_an_item_with_nothing_to_write_from_is_named_with_its_sources_in_both(self):
+        """Nobody would write it up otherwise, with nothing ever saying so."""
+        unread = [
+            {"item": "2026-12-20-a-ab12cd", "sources": ["https://a.example.test"]},
+            {
+                "item": "2026-12-21-b-cd34ef",
+                "sources": ["https://b.example.test", "https://c.test"],
+            },
+        ]
+        named = (
+            "not written up, because nothing of it could be read: "
+            "`2026-12-20-a-ab12cd` (https://a.example.test), "
+            "`2026-12-21-b-cd34ef` (https://b.example.test, https://c.test)"
+        )
+        assert render("run-report", {"unread": unread}) == f"Nothing left to do; {named}.\n"
+        out = render("run-report", {"unread": unread, "did": ["pushed 1 commit"]})
+        assert f"- pushed 1 commit\n- {named}\n" in out
+
+    def test_jobs_only_just_tried_end_the_run(self):
+        jobs = [{"kind": "directive", "rows": [{"name": "directive 3"}]}]
+        out = render("run-report", {"jobs": jobs, "end": True})
+        assert "**Next** — nothing above has changed since it was last listed" in out
+        assert "End the run here, and say so in the closing report: a later run takes it up" in out
+        assert "--done" not in out
+
+    def test_a_pass_that_only_did_things_says_nothing_is_left(self):
+        out = render("run-report", {"did": ["pushed 1 commit"]})
+        assert out.startswith("## Run — nothing left to do\n")
+        assert out.endswith("\nNothing left to do.\n")
+
+    def test_a_failed_pass_with_no_job_says_what_the_next_one_does(self):
+        out = render("run-report", {"failed": True, "wrong": ["no network"]})
+        assert out.startswith("## Run — failed\n")
+        assert "**Next** — no job is listed. What the pass did is committed" in out
+        # What failed may well fail the next one too.
+        assert "tries the rest again" not in out
+        assert "until what went wrong has passed or been put right" in out
+
+    @pytest.mark.parametrize(
+        ("kind", "jobs"),
+        [
+            ("branch", 1),
+            ("leftovers", 1),
+            ("conflict", 1),
+            ("repair", 2),
+            ("write-up", 2),
+            ("anomaly", 2),
+        ],
+    )
+    def test_the_heading_counts_jobs_not_the_files_one_covers(self, kind, jobs):
+        rows = [{"name": "one"}, {"name": "two"}]
+        out = render("run-report", {"jobs": [{"kind": kind, "rows": rows}]})
+        assert out.startswith(f"## Run — {jobs} job{'s' if jobs > 1 else ''} for you\n")
+
+    def test_a_jobs_notes_stand_before_its_rows_and_its_report_after(self):
+        job = {
+            "kind": "check",
+            "notes": ["a note"],
+            "rows": [{"name": "health check"}],
+            "report": "## Health check\n\nBroken link.\n",
+        }
+        out = render("run-report", {"jobs": [job]})
+        assert "\n- a note\n\n- **health check**\n\n## Health check\n\nBroken link.\n" in out
+
+    @pytest.mark.parametrize(
+        ("holder", "line"),
+        [
+            (
+                {"since": "2026-12-22 05:41 UTC", "doing": "Pulling"},
+                (
+                    "Another run is already working in this instance, since 2026-12-22 05:41 UTC "
+                    "(Pulling), so this one did nothing.\n"
+                ),
+            ),
+            ({}, "Another run is already working in this instance, so this one did nothing.\n"),
+            (
+                {"done": True},
+                (
+                    "Another run is already working in this instance, so this one did nothing. Run "
+                    "`bin/dex run --done` again once it has finished.\n"
+                ),
+            ),
+        ],
+    )
+    def test_a_second_pass_says_who_is_working(self, holder, line):
+        assert render("run-report", {"busy": holder}) == line
+
+    @pytest.mark.parametrize(
+        ("payload", "says"),
+        [
+            ({"busy": {}, "did": ["x"]}, "the only key"),
+            ({"jobs": [{"kind": "errand", "rows": [{"name": "x"}]}]}, r"jobs\[0\].kind"),
+            ({"jobs": [{"kind": "read", "rows": []}]}, "at least one source"),
+            ({"jobs": [{"kind": "check", "rows": [{"name": "x"}], "report": " "}]}, "report"),
+            ({"failed": False}, "failed can only be true"),
+            ({"waiting": [{"on": "a release"}]}, "missing"),
+            ({"end": False}, "end can only be true"),
+            ({"left": [{"kind": "errand", "count": 1}]}, r"left\[0\].kind"),
+            ({"closed": [{"kind": "read"}]}, "missing"),
+            ({"set_aside": [{"kind": "read", "name": "x"}]}, "missing"),
+            ({"unchecked": [{"kind": "read", "name": "x", "why": "y"}]}, "unknown key"),
+            ({"extra": 1}, "unknown key"),
+        ],
+    )
+    def test_a_misshapen_payload_is_refused(self, payload, says):
+        with pytest.raises(PayloadError, match=says):
+            render("run-report", {"did": ["x"], **payload})
+
+
 SURFACE_PAYLOADS = {
     "enrich-report": ENRICH_PAYLOAD,
     "status": {"counts": {"done": 4}, "waiting": {"ocr": 1}, "orphans": [LONG_ID]},
@@ -1696,6 +1952,7 @@ SURFACE_PAYLOADS = {
         "instructions_changed": True,
         "switch": {"result": "failed", "reason": "crashed", "error": "RuntimeError"},
     },
+    "run-report": RUN_PAYLOAD,
     "ingest-receipt": {"item": LONG_ID, "fetched": 2},
     "health-report": HEALTH_PAYLOAD,
 }
