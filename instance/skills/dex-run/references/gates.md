@@ -111,8 +111,9 @@ is in conflict. Per kind of file:
   `bin/dex enrich item digest --file cache/digest.json`.
 - `wiki/*` is a build artifact: write each conflicted page whole from the
   merged digests and taxonomy, never around the markers. `wiki/index.md` and
-  `state/map.json` are compiled, so once everything else is settled,
-  `bin/dex map` writes both. The next two are not built from anything.
+  `state/map.json` are compiled, never merged: `--done` writes both once
+  everything else is settled, and `bin/dex map` does in a merge you made
+  yourself. The next two are not built from anything.
 - `wiki/log.md` merges as a union by itself, like the state logs. If it holds
   markers, keep both sides' lines, in date order.
 - `wiki/pins.md` holds the owner's corrections, which exist nowhere else: keep
