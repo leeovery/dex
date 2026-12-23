@@ -434,7 +434,7 @@ class TestLeftovers:
         dex.write(PAGE, "Half a page.\n")
         report = dex.run().report
         assert "- directive 4 is pending: rehome the scope" in report
-        assert "- a list given at 2026-12-22 02:41 UTC never came back: write-up an-item" in report
+        assert "- a list given at 2026-12-22 02:41 UTC was not finished: write-up an-item" in report
 
 
 class TestTheCheckout:

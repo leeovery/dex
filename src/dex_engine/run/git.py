@@ -13,7 +13,6 @@ instance's content, and is neither listed nor committed.
 """
 
 import contextlib
-import copy
 import datetime
 import hashlib
 import os
@@ -30,7 +29,6 @@ from enum import StrEnum
 from functools import cache, partial
 from pathlib import Path, PurePosixPath
 from types import FrameType
-from typing import Self
 
 from dex_engine.origin import origin_url
 
@@ -81,7 +79,7 @@ class Change:
 
 
 class Lfs(StrEnum):
-    """Whether git-lfs takes in the files this clone gives it."""
+    """Whether git-lfs takes in the files this clone gives it, and sends them with a push."""
 
     SET_UP = "set up"
     UNSET = "on the machine, and not set up in the clone"
@@ -228,19 +226,12 @@ _IDENTITY = re.compile(r"(.*) <(.*)> (\d+ [+-]\d+)")
 
 _UNMERGED = "still unmerged"
 _MARKED = "still holds conflict markers"
-_WHOLE = "for git-lfs, which is not set up here to take it in"
 _CONFLICT_BLOCK = re.compile(
     rb"^<{7}(?=[ \r\n]).*?^>{7}(?=[ \r\n]|\Z)[^\n]*", re.MULTILINE | re.DOTALL
 )
 _LFS_POINTER = b"version https://git-lfs"
-# As if no filter were set for the files git-lfs holds. One that names a
-# program that is not there fails whatever git command meets such a file.
-_NO_LFS_FILTER = {
-    "filter.lfs.clean": "",
-    "filter.lfs.smudge": "",
-    "filter.lfs.process": "",
-    "filter.lfs.required": "false",
-}
+# What a pre-push hook runs to send the files its pointers stand for, whoever wrote it.
+_SENDS_LFS = re.compile(rb"^(?![ \t]*#).*\bgit[ -]lfs +pre-push\b", re.MULTILINE)
 # How much of a file git reads to call it binary.
 _BINARY_PROBE = 8000
 
@@ -270,7 +261,6 @@ class Git:
         self._now = now
         # The stop signals recorded so far, while a merge holds them back.
         self._held: list[int] | None = None
-        self._without_lfs = False
 
     # -- what is uncommitted -------------------------------------------------
 
@@ -323,57 +313,60 @@ class Git:
     # -- git-lfs -------------------------------------------------------------
 
     def lfs(self) -> Lfs:
-        """Whether git-lfs would take in a file committed now."""
-        if self._without_lfs or self._git(["lfs", "version"]).code != 0:
+        """Whether a file git-lfs is to hold goes in as its pointer, and is sent with the push."""
+        if self._git(["lfs", "version"]).code != 0:
             return Lfs.ABSENT
         # A filter git is not told to require is one it does without when it fails.
         required = self._query(["config", "--type=bool", "--get", "filter.lfs.required"])
         filtered = self._config("filter.lfs.clean") and (required or "").strip() == "true"
-        return Lfs.SET_UP if filtered else Lfs.UNSET
+        return Lfs.SET_UP if filtered and self._sends_lfs() else Lfs.UNSET
 
-    def set_up_lfs(self) -> None:
-        """Set git-lfs up in this clone alone.
+    def _sends_lfs(self) -> bool:
+        """Whether the hook git runs before a push has git-lfs send its files.
+
+        Without that the origin is given a pointer to nothing, and no one is told.
+        """
+        hook = self._root / self._must(["rev-parse", "--git-path", "hooks/pre-push"]).strip()
+        return os.access(hook, os.X_OK) and _SENDS_LFS.search(_text(hook)) is not None
+
+    def set_up_lfs(self) -> str:
+        """Have git-lfs set itself up in this clone alone, and return what it said.
+
+        Only :meth:`lfs` tells whether it did: with a hook of the owner's own
+        in its place it says it failed every time, whatever that hook runs.
+        """
+        return self._git(["lfs", "install", "--local"]).said
+
+    def pull_lfs(self) -> None:
+        """Put the file behind each pointer on disk, as a clone git-lfs was set up in has them.
 
         Raises:
-            GitError: It could not be, or not all of it.
+            GitError: Not every one could be had.
         """
-        self._must(["lfs", "install", "--local"])
+        # git-lfs would write a file back that is gone and not staged as deleted.
+        gone = [change.path for change in self.changes() if change.state is PathState.DELETED]
+        self._stage([], gone)
+        self._must(["lfs", "pull"])
 
-    def without_lfs(self) -> Self:
-        """This repository as a machine with no git-lfs can still work on it.
-
-        A clone git-lfs was once set up in has its filter in the config and
-        its hooks in place, and each fails there, whatever it is asked.
-        """
-        other = copy.copy(self)
-        other._without_lfs = True  # noqa: SLF001 — its own class
-        return other
-
-    def stored_whole(self, paths: Iterable[str]) -> frozenset[str]:
-        """Which of ``paths`` are git-lfs's to hold, and would be committed whole as things stand.
+    def _refuse_whole(self, paths: Iterable[str]) -> None:
+        """Refuse what git-lfs is to hold where it would go in as itself.
 
         A file that is a pointer already goes in as one, whatever is set up.
         """
-        whole = {path for path in self.for_lfs(paths) if _is_whole(self._root / path)}
-        return frozenset() if not whole or self.lfs() is Lfs.SET_UP else frozenset(whole)
+        whole = [path for path in self._for_lfs(paths) if _is_whole(self._root / path)]
+        if whole and self.lfs() is not Lfs.SET_UP:
+            raise GitError(
+                "commit",
+                f"for git-lfs, which is not set up here to take it in: {', '.join(sorted(whole))}",
+            )
 
-    def for_lfs(self, paths: Iterable[str]) -> list[str]:
+    def _for_lfs(self, paths: Iterable[str]) -> list[str]:
         """Those of ``paths`` the instance's attributes give git-lfs to hold."""
         asked = _nul_joined(paths)
         if not asked:
             return []
         fields = _nul_split(self._must(["check-attr", "-z", "--stdin", "filter"], stdin=asked))
         return [path for path, _, value in zip(*(iter(fields),) * 3, strict=True) if value == "lfs"]
-
-    def unstage(self, paths: Collection[str]) -> None:
-        """Put the index back to HEAD's version of ``paths``, each left as it is on disk."""
-        if paths:
-            self._must(["reset", "--quiet", *_FROM_STDIN], stdin=_literals(paths))
-
-    def _refuse_whole(self, paths: Iterable[str]) -> None:
-        whole = self.stored_whole(paths)
-        if whole:
-            raise GitError("commit", f"{_WHOLE}: {', '.join(sorted(whole))}")
 
     # -- committing ----------------------------------------------------------
 
@@ -394,8 +387,7 @@ class Git:
 
         Raises:
             GitError: A merge is in progress, a path is unmerged, one would be
-                committed whole that is for git-lfs (:meth:`stored_whole`), or
-                git or a hook refused.
+                committed whole that is for git-lfs, or git or a hook refused.
         """
         if self.merging():
             raise GitError("commit", "a merge is in progress, and is finished on its own")
@@ -413,7 +405,9 @@ class Git:
         return self._commit_only(message, {change.path for change in changes}, gone)
 
     def _commit_index(self, message: str) -> str | None:
-        self.unstage([path for path, mode in self._staged().items() if mode == _LINK_MODE])
+        links = [path for path, mode in self._staged().items() if mode == _LINK_MODE]
+        if links:
+            self._must(["reset", "--quiet", *_FROM_STDIN], stdin=_literals(links))
         return self._commit(message) if self._staged() else None
 
     def _commit_only(self, message: str, paths: set[str], gone: Collection[str]) -> str | None:
@@ -462,13 +456,13 @@ class Git:
         self._stage_as_pointers(present)
 
     def _stage_as_pointers(self, staged: Iterable[str]) -> None:
-        """Stage afresh those of ``staged`` that git-lfs holds, where it is set up.
+        """Stage afresh those of ``staged`` that git-lfs holds.
 
         Git keeps what it has staged of a file unchanged on disk since, so
         one staged before git-lfs was set up would go in whole.
         """
-        for_lfs = self.for_lfs(staged)
-        if for_lfs and self.lfs() is Lfs.SET_UP:
+        for_lfs = self._for_lfs(staged)
+        if for_lfs:
             self._must(["add", "--renormalize", *_FROM_STDIN], stdin=_literals(for_lfs))
 
     def _staged(self) -> dict[str, str]:
@@ -518,8 +512,7 @@ class Git:
     def finish_merge(self, message: str, resolved: Iterable[str]) -> str:
         """Commit the merge in progress, with the ``resolved`` paths as they are on disk.
 
-        Git commits a merge whole, so whatever else is staged goes with it,
-        but for a file that would go in whole and is for git-lfs.
+        Git commits a merge whole, so whatever else is staged goes with it.
 
         Args:
             message: The commit message.
@@ -531,24 +524,24 @@ class Git:
             The merge commit.
 
         Raises:
-            GitError: No merge is in progress, a path is still unmerged, still
-                holds conflict markers or would be committed whole that is for
-                git-lfs, or a hook refused. Nothing in conflict was staged as
-                settled.
+            GitError: No merge is in progress, a path is still unmerged or
+                still holds conflict markers, one would be committed whole
+                that is for git-lfs, or a hook refused. Nothing in conflict
+                was staged as settled.
         """
         if not self.merging():
             raise GitError("commit", "no merge is in progress")
         settled = list(resolved)
         self._refuse_unsettled(settled)
         there = {path for path in settled if os.path.lexists(self._root / path)}
-        self._stage(there, [path for path in settled if path not in there])
-        added = [
+        beside = [
             path
             for path in self._staged_beside_the_merge()
             if path not in settled and os.path.lexists(self._root / path)
         ]
-        self.unstage(self.stored_whole(added))
-        self._stage_as_pointers(added)
+        self._refuse_whole([*there, *beside])
+        self._stage(there, [path for path in settled if path not in there])
+        self._stage_as_pointers(beside)
         return self._commit(message)
 
     def _staged_beside_the_merge(self) -> list[str]:
@@ -563,8 +556,7 @@ class Git:
         ``resolved`` are the paths settled on disk, as :meth:`finish_merge`
         takes them.
         """
-        found = dict.fromkeys(self.stored_whole(resolved), _WHOLE)
-        found |= {path: _UNMERGED for path in self.unmerged() if path not in resolved}
+        found = {path: _UNMERGED for path in self.unmerged() if path not in resolved}
         for path, quoted in self._quoted().items():
             content = _text(self._root / path) if path in resolved else self._blob(f":0:{path}")
             if not _blocks(content) <= quoted:
@@ -614,7 +606,7 @@ class Git:
         found = self.unsettled(settled)
         problems = [
             f"{problem}: {', '.join(path for path, why in found.items() if why == problem)}"
-            for problem in (_UNMERGED, _MARKED, _WHOLE)
+            for problem in (_UNMERGED, _MARKED)
             if problem in found.values()
         ]
         if problems:
@@ -970,11 +962,10 @@ class Git:
                 a rule on the branch.
         """
         upstream = self._upstream()
-        push = ["push", "--porcelain", "--no-follow-tags"]
-        if self._without_lfs and self._held_up_for_nothing(upstream.tracking):
-            push.append("--no-verify")
         try:
-            done = self._git([*push, upstream.remote, f"HEAD:{upstream.ref}"])
+            done = self._git(
+                ["push", "--porcelain", "--no-follow-tags", upstream.remote, f"HEAD:{upstream.ref}"]
+            )
         except _CutShortError as e:
             return Push(outcome=PushOutcome.UNREACHABLE, said=e.said)
         if done.code == 0:
@@ -986,21 +977,6 @@ class Git:
         if by == "rejected" or reason.startswith(_OVERTAKEN):
             return Push(outcome=PushOutcome.MOVED, said=done.said)
         raise GitError("push", done.said)
-
-    def _held_up_for_nothing(self, tracking: str) -> bool:
-        """Whether git-lfs's own hook would stop a push that holds nothing of git-lfs's.
-
-        The hook sends the files the pointers stand for, and fails with no
-        git-lfs to run. A commit that adds one must wait for it: the origin
-        would have a pointer to nothing.
-        """
-        hook = self._root / self._must(["rev-parse", "--git-path", "hooks/pre-push"]).strip()
-        if b"git lfs pre-push" not in _text(hook):
-            return False
-        since = [f"^{tracking}"] if self._commit_at(tracking) else []
-        adding = ["log", "-z", "--format=", "--name-only", "--no-renames", "--diff-filter=d"]
-        added = _nul_split(self._must([*adding, "HEAD", *since, "--"]))
-        return not self.for_lfs({path for path in added if path})
 
     def unpushed(self) -> bool:
         """Whether there are commits here the last fetch or push did not see on the origin.
@@ -1123,8 +1099,6 @@ class Git:
         """
         limit = _LONG_LIMIT if limit is None else limit
         env = {**os.environ, **_UNATTENDED, **(env or {})}
-        if self._without_lfs:
-            env |= _configured(_NO_LFS_FILTER, after=int(env.get("GIT_CONFIG_COUNT") or 0))
         run = partial(self._run, args, stdin=stdin, limit=limit, env=env, heed=heed)
         done = run()
         for _ in range(_LOCK_RETRIES):
@@ -1204,14 +1178,6 @@ _UNATTENDED = {
     # Git's messages are read here, in English.
     "LC_ALL": "C",
 }
-
-
-def _configured(config: Mapping[str, str], *, after: int) -> dict[str, str]:
-    """The environment that sets ``config`` for git, ``after`` as many settings as it has."""
-    env = {"GIT_CONFIG_COUNT": str(after + len(config))}
-    for place, (key, value) in enumerate(config.items(), start=after):
-        env |= {f"GIT_CONFIG_KEY_{place}": key, f"GIT_CONFIG_VALUE_{place}": value}
-    return env
 
 
 @contextlib.contextmanager

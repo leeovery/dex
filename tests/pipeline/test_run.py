@@ -5180,6 +5180,7 @@ class TestVerbs:
             "stage": "harvest",
             "item": ITEM,
             "date": "2026-08-20",
+            "at": NOW.isoformat(),
             "rules": run_mod.HARVEST_RULES_VERSION,
         }
         assert "rules" not in lines[1]
@@ -5463,6 +5464,47 @@ class TestStatusReport:
     def test_same_day_enrich_then_digest_is_not_stale(self, instance):
         day = datetime.date(2026, 8, 20)
         self._enriched_and_digested(instance, enriched=day, digested=day)
+        assert run_mod.digest_orphans(instance) == []
+
+    @pytest.mark.parametrize(("hours", "orphans"), [(-1, []), (0, []), (1, [ITEM])])
+    @pytest.mark.parametrize("by", ["mark", "fetch"])
+    def test_a_source_that_lands_after_the_digest_that_day_makes_it_stale(
+        self, instance, by, hours, orphans
+    ):
+        """An owner's evening is news to a digest drawn that morning."""
+        write_item(instance)
+        run_mod.run(make_ctx(instance, FakeDriver()))
+        self._second_unit(instance, Status.MANUAL)
+        digest_item(make_ctx(instance, FakeDriver()))
+        then = NOW + datetime.timedelta(hours=hours)
+        ctx = make_ctx(instance, FakeDriver(), now=lambda: then)
+        if by == "mark":
+            run_mod.mark(ctx, self.PARKED_URL, Status.DONE)
+        else:
+            run_mod.fetch_urls(ctx, ITEM, [self.PARKED_URL])
+        assert run_mod.digest_orphans(instance) == orphans
+
+    def test_a_digest_recorded_without_its_instant_covers_the_whole_of_its_day(self, instance):
+        """As every digest did before a pass was recorded with one."""
+        self._enriched_and_digested(instance, enriched=TODAY, digested=TODAY)
+        digested = instance.passes_path.read_text()
+        self._second_unit(instance, Status.MANUAL)
+        run_mod.mark(make_ctx(instance, FakeDriver()), self.PARKED_URL, Status.DONE)
+        assert '"at"' not in digested
+        assert run_mod.digest_orphans(instance) == []
+
+    def test_a_rerun_that_found_its_page_as_it_stood_is_no_news_to_the_digest(self, instance):
+        """Its line carries the day the page landed, and the instant it was looked at again."""
+        write_item(instance)
+        run_mod.run(make_ctx(instance, FakeDriver()))
+        digest_item(make_ctx(instance, FakeDriver()))
+        done = entry_for(make_ctx(instance, FakeDriver()))
+        queued = dataclasses.replace(done, status=Status.QUEUED, path=None, title=None, rerun=True)
+        ctx = on_day(instance, FakeDriver(), LATER)
+        ledger.append(instance.ledger_path, dataclasses.replace(queued, at=ctx.now()))
+        run_mod.run(ctx)
+        again = entry_for(ctx)
+        assert (again.status, again.date) == (Status.DONE, TODAY)
         assert run_mod.digest_orphans(instance) == []
 
     def test_a_digest_pass_after_the_enrichment_is_not_stale(self, instance):

@@ -132,10 +132,13 @@ class TestAListIsTriedWhole:
         kept = given(self.ONE, self.TWO, back=False)
         for _ in range(5):
             made, tally = all_there_is(kept, self.ONE, self.TWO)
-            assert [one.at for one in made.unanswered] == [NOW]
+            assert [one.at for one in made.unfinished] == [NOW]
             assert tally.kept == Memory()
             assert len(tally.owed) == 2
         assert listed(kept, self.ONE) == [["listed before; still missing: a digest"]]
+
+    def test_one_worked_to_its_end_was_finished_whoever_never_said_so(self):
+        assert all_there_is(given(self.ONE, back=False))[0].unfinished == ()
 
     @pytest.mark.parametrize(
         "found",
@@ -348,7 +351,7 @@ class TestTheCommitOfASessionsWork:
         assert self.said(
             job(subject="one"), job(subject="two"), job(JobKind.PARKED, "https://example.test/a")
         ) == (
-            "run: a session back from a list of 2 write-ups, 1 source to judge",
+            "run: work on 2 write-ups, 1 source to judge",
             ("one", "two", "https://example.test/a"),
         )
 
@@ -359,10 +362,10 @@ class TestTheCommitOfASessionsWork:
         )
         assert self.said(job(JobKind.DIRECTIVE, "4"))[0] == "directive 4"
 
-    def test_a_health_check_alone_is_its_repairs(self):
-        assert self.said(check("a")) == ("health check: repairs", ())
+    def test_a_health_check_alone_was_judged_whatever_was_repaired(self):
+        assert self.said(check("a")) == ("health check: judged", ())
         assert self.said(check("a"), job(JobKind.PARKED))[0] == (
-            "run: a session back from a list of 1 source to judge, a health check"
+            "run: work on 1 source to judge, the health check"
         )
 
     @pytest.mark.parametrize("kind", [JobKind.LEFTOVERS, JobKind.BRANCH])
@@ -370,8 +373,8 @@ class TestTheCommitOfASessionsWork:
         assert self.said(job(kind), job()) == ("recovered: files left by an earlier run", ())
 
     def test_with_nothing_given_it_is_what_a_session_left(self):
-        assert self.said() == ("run: the work a session left", ())
+        assert self.said() == ("run: a session's work", ())
 
     @pytest.mark.parametrize("kind", list(JobKind))
     def test_every_kind_has_words_for_it(self, kind):
-        assert self.said(job(kind))[0] != "run: the work a session left"
+        assert self.said(job(kind))[0] != "run: a session's work"

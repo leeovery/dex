@@ -63,7 +63,8 @@ class Reckoning:
         unchanged: What was handed out and stands as it did.
         listed: The kind and subject of all of the jobs handed out that this
             tells of, whatever became of them.
-        unanswered: The lists some of this was on that no session came back from.
+        unfinished: The lists no session came back from with some of this on
+            them still owed.
     """
 
     kept: Memory
@@ -73,7 +74,7 @@ class Reckoning:
     set_aside: Mapping[memory.Job, tuple[Missing, ...]] = dataclasses.field(default_factory=dict)
     unchanged: frozenset[memory.Job] = frozenset()
     listed: frozenset[tuple[str, str]] = frozenset()
-    unanswered: tuple[Handover, ...] = ()
+    unfinished: tuple[Handover, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -225,10 +226,10 @@ def reckon(
         set_aside={one: now.standing[one].missing for one in set_aside if one in now.standing},
         unchanged=frozenset(one for one in told if one in now.standing and one not in left),
         listed=frozenset(map(_name, told)),
-        unanswered=tuple(
+        unfinished=tuple(
             handover
             for handover in lists
-            if not handover.back and any(map(now.tells_of, handover.jobs))
+            if not handover.back and any(_name(one) in now.names for one in handover.jobs)
         ),
     )
 
@@ -376,7 +377,7 @@ _ALONE = {
     JobKind.BRANCH: _LEFT_BEHIND,
     JobKind.LEFTOVERS: _LEFT_BEHIND,
     JobKind.ANOMALY: "repair: what a migration left",
-    JobKind.CONFLICT: "merge: what else the conflict's settling changed",
+    JobKind.CONFLICT: "merge: other files changed while the conflict was settled",
 }
 # What one of each other kind is called, and more than one.
 _TOGETHER = {
@@ -414,11 +415,11 @@ def work_done(
     ]
     if JobKind.CHECK in counts:
         if not listed:
-            return "health check: repairs", ()
-        listed.append("a health check")
+            return "health check: judged", ()
+        listed.append("the health check")
     if not listed:
-        return "run: the work a session left", names
-    return f"run: a session back from a list of {', '.join(listed)}", names
+        return "run: a session's work", names
+    return f"run: work on {', '.join(listed)}", names
 
 
 def _distinct_names(jobs: Iterable[memory.Job]) -> tuple[str, ...]:

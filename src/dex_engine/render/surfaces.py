@@ -1446,7 +1446,7 @@ def _render_run_report(payload: Mapping[str, object]) -> str:
                        "count": int}],   #   to act, and how many do
           "left": [{"kind": str,      # optional: what still stands and was looked at
                     "count": int}],   #   and left, how many of each kind
-          "unread": [{"item": str,    # optional: the items nothing was fetched of, whole,
+          "unread": [{"item": str,    # optional: the items nothing could be read of, whole,
                       "sources": [str]}],  # and the sources of each that were left
           "set_aside": [{"kind": str,    # optional: what still stands and was tried too
                          "name": str,    #   often, whole
@@ -1620,7 +1620,7 @@ def _run_unread(surface: str, payload: Mapping[str, object]) -> str:
         for where, row in _run_rows(surface, payload, "unread", "item", "sources")
     ]
     return (
-        f"not written up, with nothing fetched to write from: {', '.join(named)}" if named else ""
+        f"not written up, because nothing of it could be read: {', '.join(named)}" if named else ""
     )
 
 

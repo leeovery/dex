@@ -23,7 +23,7 @@ from dex_engine.pipeline.results import (
     WriteupItem,
     needs_you,
 )
-from dex_engine.pipeline.types import Instance
+from dex_engine.pipeline.types import Instance, LedgerEntry
 from dex_engine.render import kernel
 from dex_engine.run import memory
 from dex_engine.run.git import Change
@@ -158,6 +158,9 @@ def utc_minute(instant: datetime) -> str:
 # ---------------------------------------------------------------------------
 
 
+_NOTHING_DONE = "nothing was synced, fetched, committed or pushed"
+
+
 def astray(  # noqa: PLR0913 — everything a session needs to tell whose the files are
     instance: Instance,
     wrong: Sequence[str],
@@ -177,7 +180,7 @@ def astray(  # noqa: PLR0913 — everything a session needs to tell whose the fi
         missing=(Missing.BRANCH,),
         stands=True,
         notes=(
-            "nothing was synced, fetched, committed or pushed",
+            _NOTHING_DONE,
             *(_whose(given, now) if changes else ()),
         ),
     )
@@ -188,7 +191,7 @@ def _whose(given: Sequence[Handover], now: datetime) -> list[str]:
     notes = [f"it is {utc_minute(now)} now, so a file changed within the hour may be in use"]
     for handover in given:
         jobs = ", ".join(f"{job.kind} {job.subject}" for job in handover.jobs)
-        became = "came back, and is not checked yet" if handover.back else "never came back"
+        became = "came back, and is not checked yet" if handover.back else "was not finished"
         notes.append(f"a list given at {utc_minute(handover.at)} {became}: {jobs or 'no jobs'}")
     return notes
 
@@ -285,6 +288,37 @@ def conflict(
     )
 
 
+GIT_LFS = "git-lfs"
+
+
+def unfit_for_lfs(said: str) -> Job:
+    """A clone git-lfs could not be set up in, with the first of what it ``said``."""
+    return Job(
+        kind=JobKind.REPAIR,
+        subject=GIT_LFS,
+        # Not by what it said: git-lfs words one failure differently from run to run.
+        fingerprint=_fingerprint(GIT_LFS),
+        rows=(
+            {
+                "name": GIT_LFS,
+                "details": [
+                    (
+                        "the run could not set it up in this clone, and it said: "
+                        f"{said.splitlines()[0]}"
+                    ),
+                    (
+                        "set up, git has its filter and requires it, and the `pre-push` hook git "
+                        'runs calls `git lfs pre-push "$@"`'
+                    ),
+                ],
+            },
+        ),
+        missing=(Missing.LFS,),
+        stands=True,
+        notes=(_NOTHING_DONE,),
+    )
+
+
 # A file whose every line an older engine wrote says enough in its first few.
 _FAULTS_SHOWN = 5
 
@@ -348,30 +382,6 @@ def lost_file(instance: Instance, path: str, why: str, note: str) -> Job:
     return dataclasses.replace(refused, rows=({"name": path, "details": details},))
 
 
-GIT_LFS = "git-lfs"
-
-
-def unfit_for_lfs(why: str, waiting: Collection[str]) -> Job:
-    """A clone git-lfs could not be set up in, and what is not committed until it is."""
-    return Job(
-        kind=JobKind.REPAIR,
-        subject=GIT_LFS,
-        # Not by why it failed: git-lfs words one failure differently from run to run.
-        fingerprint=_fingerprint(GIT_LFS),
-        rows=(
-            {
-                "name": GIT_LFS,
-                "details": [
-                    f"the run could not set it up in this clone: {one_line(why)}",
-                    "once that is mended, `git lfs install --local` at the instance's root does it",
-                    f"not committed until then: {', '.join(waiting)}",
-                ],
-            },
-        ),
-        missing=(Missing.LFS,),
-    )
-
-
 def unreadable_item(file: BrokenFile) -> Job:
     """A file of one item's that every run passes over until it is mended."""
     return Job(
@@ -387,13 +397,14 @@ _STANDING = "its digest is missing, or older than what it holds"
 _PART_WRITTEN = "its digest is in, and the rest of its write-up is not"
 
 
-def write_ups(
+def write_ups(  # noqa: PLR0913 — all that raises an item, and all its session is told of it
     instance: Instance,
     *,
     named: Iterable[WriteupItem],
     owing_digest: Iterable[str],
     part_written: Iterable[str],
     missing: Callable[[str], tuple[Missing, ...]],
+    left: Mapping[str, Sequence[LedgerEntry]],
 ) -> list[Job]:
     """The items to write up, one job each however many reasons raised it.
 
@@ -404,6 +415,7 @@ def write_ups(
         part_written: The items listed before that have a digest since, and
             not all that comes with one.
         missing: The steps an item's write-up still lacks.
+        left: The sources looked at and left of each item that has any.
     """
     reasons: dict[str, list[str]] = {}
     for item in named:
@@ -412,10 +424,17 @@ def write_ups(
         reasons.setdefault(item_id, [_STANDING])
     for item_id in part_written:
         reasons.setdefault(item_id, [_PART_WRITTEN])
+    for item_id in reasons:
+        reasons[item_id] += [_unreadable(entry) for entry in left.get(item_id, ())]
     return [
         _write_up(instance, item_id, why, missing(item_id))
         for item_id, why in sorted(reasons.items())
     ]
+
+
+def _unreadable(entry: LedgerEntry) -> str:
+    why = one_line(entry.reason or entry.error or "no reason recorded")
+    return f"could not be read, which the digest is to say: {entry.url} ({why})"
 
 
 def _write_up(
