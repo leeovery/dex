@@ -34,7 +34,8 @@ reach the part of the report that names it.
    your work is not committed yet: wait a few minutes and run it again.
    While it lists jobs, go back to step 2, until it says to end the run. A
    job you can take no further still gets this step: leave it as it is, and
-   the command counts the try and says what happens next.
+   the command counts the try and says what happens next. The one exception
+   is a job whose reference tells you to end the run without `--done`.
 5. **Report** to the owner, as below.
 
 When the first report says nothing is left to do, one line to the owner ends
