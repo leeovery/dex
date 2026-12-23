@@ -16,7 +16,7 @@ Four operations. Detailed procedures live in skills — load them, don't improvi
   fetch → map → health check when due → commit and push) and lists what needs
   judgment; the session works that list (for an item: harvest → lens verdict
   → digest → place → wiki) and runs `bin/dex run --done`, until nothing is
-  left. Covers scheduled runs, "process now", and "process the inbox"
+  left or it says to end. Covers scheduled runs, "process now", and "process the inbox"
   alike.
 - **query** (`.claude/skills/dex-query`) — answer from the wiki: `wiki/index.md`
   first, follow [[wikilinks]], prefer newest, cite item ids. File real syntheses

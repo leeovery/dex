@@ -347,7 +347,7 @@ needs no judgment and prints either that nothing is left, which ends a quiet run
 in one command, or a list of jobs, each naming the reference that says how it is
 done. The session works the list and runs `dex-run --done`, which commits the
 work, checks each job was finished and makes another pass, until nothing is
-left. A job counts as tried when a session came back with nothing on its whole
+left or nothing on the list had changed. A job counts as tried when a session came back with nothing on its whole
 list changed, never when one was cut short. After three tries it is filed as an
 engine issue by its kind alone, and set aside until it changes or a new engine
 release arrives. There is no headless daemon and no handoff. Entries that survive a session are `waiting`,

@@ -239,7 +239,7 @@ the engine stays unaware of which ones exist.
 - **Mechanical vs cognitive.** Engine commands fetch, move, and verify
   deterministically; the ledger is the work queue and `dex-run`'s report is
   the session's work list, which `dex-run --done` commits, checks and renews
-  until nothing is left. A job is worked out from the state on disk at every
+  until nothing is left, or nothing on the list had changed. A job is worked out from the state on disk at every
   pass, so what a dead session left is listed again; `cache/run.json` holds
   only what no file says, such as which steps of a write-up were seen
   missing and how often a job was tried, and a machine may lose it.

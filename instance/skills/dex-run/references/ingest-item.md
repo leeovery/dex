@@ -200,9 +200,9 @@ reaches:
 - an item with a source the engine still retries, or that waits on a
   provider or on your own look at it, which gets no verdict yet, just as it
   gets no digest;
-- an item with nothing to read but its own note, because every source was
-  given up on and left: it stays unwritten, and nobody judges what nobody
-  could read;
+- an item never digested with nothing to read but its own note, because
+  every source was given up on and left: it stays unwritten, and nobody
+  judges what nobody could read;
 - an item some of whose sources were left that way: it goes on to its digest
   from what did land, since the rest might have held what the lens reads for;
 - an item whose every unit is dead or skipped, or whose landed content
@@ -266,9 +266,9 @@ its own photo or file included, so a photo shared with a paywalled link is
 written up from the photo. The item's row names each source that was left
 and why. Digest what is there, and draw from that row a fact saying what
 could not be read and why, so that no page takes the digest for the whole. If
-the source ever lands, the item is listed again. Only an item whose every
-source was left, with nothing to read but its own note, is not listed: it
-stays unwritten, and the report names it.
+the source ever lands, the item is listed again. Only an item never
+digested whose every source was left, with nothing to read but its own note,
+is not listed: it stays unwritten, and the report names it.
 
 An item whose every unit is dead or skipped is not parked: a terminal
 unit that landed no content owes nothing, so the item owes only its

@@ -375,9 +375,9 @@ a malformed record impossible:
   output it names landed. A `done` line that re-records an output
   standing as it was (a rerun re-fetched to identical content, a stored
   copy kept, moved to the unit's own name or not) carries that earlier
-  day, so its `date` can predate its
-  `at`: the digest backstop reads `date` as when the item's enrichment
-  last changed. `bin/dex
+  day, so its `date` can predate its `at`. The digest backstop compares
+  that line's `at` with the digest pass's, and the days where either has
+  no `at` or the line carries an earlier day. `bin/dex
   enrich compact` settles the file down to the winners, keeping beside a
   winner that names no output (a requeued unit) the last line that named
   one — the only record of which file on disk is that unit's own.

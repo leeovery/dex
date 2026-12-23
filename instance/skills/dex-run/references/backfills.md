@@ -91,7 +91,7 @@ reports.
    exports and the items, fetches what they link to, and lists what to write
    up.
 3. Work the list and run `bin/dex run --done` again, until it says nothing
-   is left to do.
+   is left to do, or to end the run.
 
 A pulled item meets the same lens verdict a shared one does
 (`ingest-item.md`, step 3), after its enrichment and harvest and with no
