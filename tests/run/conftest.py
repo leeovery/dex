@@ -2,7 +2,8 @@
 
 ``dex`` is an instance up to date with its origin, a bare repository beside
 it, its health checked yesterday, so a pass over it as it stands finds
-nothing. ``phone`` is another clone of the origin: whatever moves it.
+nothing. Its machine has no git-lfs, so nothing that needs one goes in: that
+is ``lfs``. ``phone`` is another clone of the origin: whatever moves it.
 """
 
 import dataclasses
@@ -10,6 +11,7 @@ import datetime
 import functools
 import json
 import shutil
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -39,6 +41,7 @@ if TYPE_CHECKING:
     from dex_engine.capabilities import Capabilities
 
 TEMPLATE = Path(__file__).parents[2] / "instance"
+GIT_LFS = shutil.which("git-lfs")
 NOW = datetime.datetime(2026, 12, 22, 5, 41, tzinfo=datetime.UTC)
 TODAY = NOW.date()
 YESTERDAY = TODAY - datetime.timedelta(days=1)
@@ -136,10 +139,36 @@ class World:
         return self.now
 
     def inbox_git(self, args: list[str]) -> tuple[int, str]:
-        """The inbox's git: real where it stages, with every file staged as an LFS pointer."""
-        if args[0] == "add":
-            self.own_git(self.root, *args)
-        return self.github.git(args)
+        """The inbox's git: the instance's own, but for an origin it takes to be on GitHub."""
+        if args[0] == "config":
+            return self.github.git(args)
+        done = subprocess.run(  # noqa: S603 — engine-built args, no shell
+            ["git", "-C", str(self.root), *args],  # noqa: S607 — PATH resolution is the dependency contract
+            check=False,
+            capture_output=True,
+        )
+        return done.returncode, done.stdout.decode("utf-8", "replace")
+
+    def install_git_lfs(self) -> None:
+        """Put git-lfs on the machine, which sets it up in no clone."""
+        if GIT_LFS is None:
+            pytest.skip("git-lfs is not installed")
+        (self.root.parent / "bin/git-lfs").symlink_to(GIT_LFS)
+        # git-lfs copies its files straight to an origin on disk, where it is one by its URL.
+        origin = self.root.parent / "origin.git"
+        self.own_git(self.root, "remote", "set-url", "origin", origin.as_uri())
+
+    def set_up_git_lfs(self) -> None:
+        """Put git-lfs on the machine and set it up in the clone, as ``dex-new`` leaves one."""
+        self.install_git_lfs()
+        self.own_git(self.root, "lfs", "install", "--local")
+
+    def uninstall_git_lfs(self) -> None:
+        (self.root.parent / "bin/git-lfs").unlink()
+
+    def stored(self, path: str, commit: str = "HEAD") -> str:
+        """What ``commit`` holds at ``path``, which for a pointer is its first line."""
+        return self.git("cat-file", "blob", f"{commit}:{path}").partition("\n")[0]
 
     def run(self, seams: Seams | None = None, **how) -> PassResult:
         result = run_pass(self.instance, seams or self.seams(), **how)
@@ -209,6 +238,17 @@ class World:
     def capture_unpushed(self, text: str) -> None:
         self.write("inbox/20261222-050000.md", text)
         self.commit("capture", push=False)
+
+    def capture_beside_it(self, text: str) -> str:
+        """Have a capture arrive on the origin alone, with this tree left as it is."""
+        path, elsewhere = "inbox/20261222-060000.md", self.root.parent / "elsewhere"
+        self.own_git(self.root.parent, "clone", "-q", "origin.git", elsewhere.name)
+        (elsewhere / "inbox").mkdir(exist_ok=True)
+        (elsewhere / path).write_text(text)
+        self.own_git(elsewhere, "add", "-A")
+        self.own_git(elsewhere, "commit", "-q", "-m", "capture")
+        self.own_git(elsewhere, "push", "-q")
+        return path
 
     def write_up(self, item: str, *, without: Missing | None = None) -> None:
         """Leave ``item`` as a session does that wrote it up, all but one step of it."""
@@ -301,6 +341,13 @@ def dex(tmp_path: Path, own_git: Callable[..., None], monkeypatch: pytest.Monkey
     for role in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{role}_DATE", on(TODAY))
     return world
+
+
+@pytest.fixture
+def lfs(dex: World) -> World:
+    """The instance on a machine with git-lfs, set up in the clone."""
+    dex.set_up_git_lfs()
+    return dex
 
 
 @pytest.fixture

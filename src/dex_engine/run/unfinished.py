@@ -1,7 +1,7 @@
 """Filing the jobs no session could finish: the one way the maintainer hears of them.
 
 What is filed is worded here and in :class:`Missing`, and holds only the
-kind of job, that it was handed out three times, and what it lacked. No job
+kind of job, that it was tried three times, and what it lacked. No job
 is ever given to this module, so nothing of the instance's can be. The leak
 rejectors stand in the way as they do for a session's own report.
 """
@@ -54,10 +54,10 @@ def observation(job: Unfinished) -> Observation | None:
         return None
     return Observation(
         verb="run",
-        expected="a session finishes a job within three handovers",
-        observed=f"a job of the kind '{called}' was handed out three times, unfinished",
+        expected="a session finishes a job within three tries",
+        observed=f"a job of the kind '{called}' was tried three times, unfinished",
         steps=(
-            "each handover ended with the job still owed and nothing about it changed",
+            "each time, the session came back with nothing on its list changed",
             f"still missing after the third: {', '.join(missing)}",
         ),
     )

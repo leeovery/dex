@@ -221,16 +221,24 @@ class TestMediaPath:
         path = stage_capture(
             instance, "20260818-101530.md", "---\nname: 20260818-101530.jpg\n---\n\nnote\n"
         )
-        with pytest.raises(ValueError, match="dex inbox"):
+        with pytest.raises(ValueError, match="has no `asset:` line") as refused:
             new(instance, path)
+        # Which would find nothing to fetch, and leave it as it is.
+        assert "dex inbox" not in str(refused.value)
+        assert "'20260818-101530.jpg'" in str(refused.value)
 
 
 class TestGuards:
-    def test_existing_item_is_refused(self, instance):
+    def test_a_link_shared_again_that_day_is_refused_for_the_item_that_stands(self, instance):
         path = stage_capture(instance, "20260818-101530.md", "https://example.test/p\n")
         new(instance, path)
-        with pytest.raises(ValueError, match="already exists"):
+        path = stage_capture(instance, "20260818-171530.md", "https://example.test/p\n")
+        with pytest.raises(ValueError, match="already stands") as refused:
             new(instance, path)
+        said = str(refused.value)
+        assert f"at corpus/2026/{only_item(instance).id}.md — " in said
+        assert str(instance.root) not in said
+        assert "compare this capture with it" in said
 
     def test_created_item_round_trips_through_corpus(self, instance):
         path = stage_capture(instance, "20260818-101530.md", "https://example.test/p\n\nnote\n")

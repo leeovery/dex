@@ -20,6 +20,7 @@ __all__ = [
     "HandedCheck",
     "HandedItem",
     "Handover",
+    "InConflict",
     "Job",
     "Memory",
     "MissingFile",
@@ -49,18 +50,20 @@ class Job:
 class Handover:
     """A list of jobs given to a session, and when.
 
-    ``jobs`` are those of it nothing has checked since, and ``back`` says
-    whether the session came back from it.
+    ``jobs`` are those of it not known to have changed since, ``back`` says
+    whether the session came back from it, and ``moved`` whether any job on
+    it was finished, left or under way.
     """
 
     at: datetime
     jobs: tuple[Job, ...]
     back: bool = False
+    moved: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Tries:
-    """How many times a job has been handed over and come back unfinished."""
+    """How many times a session came back from a list with a job on it and none of it changed."""
 
     job: Job
     count: int
@@ -100,21 +103,31 @@ class MissingFile:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class InConflict:
+    """A file a checkout was found in conflict over, and a mark of each conflict it quotes."""
+
+    path: str
+    quoted: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class Memory:
     """Everything a run remembers.
 
     ``handover`` is the last list given out, ``None`` once every job on it was
     checked, and ``carried`` are earlier ones with a job no pass has got far
     enough to check. ``left`` is what was looked at and left as it stood,
-    ``set_aside`` what was handed over too often and is listed no more, and
-    ``unfiled`` what was handed over too often and is still to be filed.
+    ``set_aside`` what was tried too often and is listed no more, and
+    ``unfiled`` what was tried too often and is still to be filed. ``engine``
+    is the release those tries were made under.
     ``writing`` are the items whose write-up has fallen due and is not known
     to be finished, ``anomalies`` what migrations reported that nobody has
     closed, and ``last_mechanical_check`` the day of the last health check
     that needed no Claude. ``check_asked`` says someone asked for a check, and
     ``check_handed`` is the one a session was given; both stand until it is
-    answered. ``missing`` are the staged files nobody could find, and
-    ``begun`` is the day this memory started from nothing.
+    answered. ``missing`` are the staged files nobody could find,
+    ``in_conflict`` the files a checkout was in conflict over and no pass has
+    seen settled, and ``begun`` is the day this memory started from nothing.
     """
 
     handover: Handover | None = None
@@ -129,6 +142,8 @@ class Memory:
     check_asked: bool = False
     check_handed: HandedCheck | None = None
     missing: tuple[MissingFile, ...] = ()
+    in_conflict: tuple[InConflict, ...] = ()
+    engine: str | None = None
     begun: date | None = None
 
 
@@ -186,6 +201,10 @@ def write(cache_dir: Path, memory: Memory) -> None:
         "missing": [
             {"capture": one.capture, "since": one.since.isoformat()} for one in memory.missing
         ],
+        "in_conflict": [
+            {"path": one.path, "quoted": list(one.quoted)} for one in memory.in_conflict
+        ],
+        "engine": memory.engine,
         "begun": _day_field(memory.begun),
     }
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -205,6 +224,7 @@ def _handover_fields(handover: Handover) -> dict[str, object]:
         "at": handover.at.isoformat(),
         "jobs": [_job_fields(job) for job in handover.jobs],
         "back": handover.back,
+        "moved": handover.moved,
     }
 
 
@@ -227,6 +247,8 @@ def _memory(fields: dict[str, object]) -> Memory:
         check_asked=_flag(fields["check_asked"]),
         check_handed=_handed(fields["check_handed"]),
         missing=tuple(_missing(raw) for raw in _array(fields["missing"])),
+        in_conflict=tuple(_in_conflict(raw) for raw in _array(fields["in_conflict"])),
+        engine=None if fields["engine"] is None else _text(fields["engine"]),
         begun=_day(fields["begun"]),
     )
 
@@ -255,6 +277,15 @@ def _handover(raw: object) -> Handover:
         at=datetime.fromisoformat(_text(fields["at"])),
         jobs=tuple(_job(job) for job in _array(fields["jobs"])),
         back=_flag(fields["back"]),
+        moved=_flag(fields["moved"]),
+    )
+
+
+def _in_conflict(raw: object) -> InConflict:
+    fields = _object(raw)
+    return InConflict(
+        path=_text(fields["path"]),
+        quoted=tuple(_text(mark) for mark in _array(fields["quoted"])),
     )
 
 

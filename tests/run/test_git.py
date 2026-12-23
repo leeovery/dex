@@ -23,7 +23,7 @@ import pytest
 
 from dex_engine.gitread import git_output
 from dex_engine.run import git as run_git
-from dex_engine.run.git import Git, GitError, MergeOutcome, PathState, PushOutcome
+from dex_engine.run.git import Git, GitError, Lfs, MergeOutcome, PathState, PushOutcome
 
 GITATTRIBUTES = Path(__file__).parents[2] / "instance" / "gitattributes"
 
@@ -476,13 +476,6 @@ class TestCommitPaths:
         assert "corpus/call.md" in refused.value.said
         assert "lens.md" in refused.value.said
         assert said(alone, "rev-parse", "HEAD") == before
-
-    def test_media_the_attributes_give_to_lfs_commits_without_git_lfs(self, alone):
-        shutil.copy(GITATTRIBUTES, alone / ".gitattributes")
-        (alone / "media" / "item").mkdir(parents=True)
-        (alone / "media" / "item" / "clip.mp4").write_bytes(b"\x00\xff video")
-        commit = Git(alone).commit("media", ["media/item/clip.mp4"])
-        assert files_in(alone, commit) == {"media/item/clip.mp4": "A"}
 
     def test_the_first_commit_of_a_repository_is_made(self, tmp_path, alone, own_git):
         del alone  # for its configured identity
@@ -2260,10 +2253,10 @@ OPENED = "<<<<<<< HEAD\nOurs.\n"
 CLOSED = "=======\nTheirs.\n>>>>>>> origin/main\n"
 
 
-class TestConflictMarked:
+class TestStillMarked:
     def test_what_git_left_in_a_conflict_is_marked(self, instance, laptop):
         repo = conflicted(instance, laptop)
-        assert repo.conflict_marked(["corpus/call.md", "lens.md"]) == ("lens.md",)
+        assert repo.still_marked({"corpus/call.md": (), "lens.md": ()}) == ("lens.md",)
 
     @pytest.mark.parametrize(
         "text",
@@ -2277,7 +2270,7 @@ class TestConflictMarked:
     )
     def test_the_opening_and_closing_pair_is_a_marker(self, alone, text):
         (alone / "page.md").write_bytes(text.encode())
-        assert Git(alone).conflict_marked(["page.md"]) == ("page.md",)
+        assert Git(alone).still_marked({"page.md": ()}) == ("page.md",)
 
     @pytest.mark.parametrize(
         "text",
@@ -2294,11 +2287,213 @@ class TestConflictMarked:
     )
     def test_anything_less_is_text(self, alone, text):
         (alone / "page.md").write_text(text)
-        assert Git(alone).conflict_marked(["page.md"]) == ()
+        assert Git(alone).still_marked({"page.md": ()}) == ()
 
     def test_a_binary_a_directory_and_a_missing_file_hold_none(self, alone):
         (alone / "clip.mp4").write_bytes(b"\x00\n" + (OPENED + CLOSED).encode())
-        assert Git(alone).conflict_marked(["clip.mp4", "corpus", "gone.md", "lens.md/x"]) == ()
+        named = dict.fromkeys(["clip.mp4", "corpus", "gone.md", "lens.md/x"], ())
+        assert Git(alone).still_marked(named) == ()
+
+    def test_a_conflict_either_side_quoted_is_not_the_one_git_left(self, instance, laptop):
+        """Known by a mark of each, taken while git still has both sides."""
+        quote = "<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> main\n"
+        publish(laptop, "lens.md", f"Theirs.\n\n{quote}")
+        (instance / "lens.md").write_text("Ours.\n")
+        repo = Git(instance)
+        repo.commit("ours", ["lens.md"])
+        repo.fetch()
+        assert repo.merge().outcome is MergeOutcome.CONFLICTED
+        in_conflict = repo.in_conflict()
+        [(path, [_])] = in_conflict.items()
+        assert path == "lens.md"
+        assert repo.still_marked(in_conflict) == ("lens.md",)
+        (instance / "lens.md").write_text(f"Both.\n\n{quote}")
+        repo.finish_merge("settled", ["lens.md"])
+        assert repo.still_marked(in_conflict) == ()
+
+    def test_with_nothing_in_conflict_there_is_none(self, alone):
+        assert Git(alone).in_conflict() == {}
+
+
+POINTER = "version https://git-lfs.github.com/spec/v1\n"
+
+
+class TestGitLfs:
+    """A clone holding a clip git-lfs is to hold, on a machine that has it or not."""
+
+    @pytest.fixture(autouse=True)
+    def clip(self, instance: Path) -> None:
+        shutil.copy(GITATTRIBUTES, instance / ".gitattributes")
+        Git(instance).commit("attributes", [".gitattributes"])
+        (instance / "media").mkdir()
+        (instance / "media/clip.mp4").write_bytes(b"\x00\xff video")
+
+    @pytest.fixture
+    def on_the_machine(self) -> None:
+        if shutil.which("git-lfs") is None:
+            pytest.skip("git-lfs is not installed")
+
+    @pytest.fixture
+    def set_up(self, on_the_machine: None, instance: Path, own_git) -> None:  # noqa: ARG002 — ordered after it
+        own_git(instance, "lfs", "install", "--local")
+        # git-lfs copies its files straight to an origin on disk, where it is one by its URL.
+        origin = (instance.parent / "origin.git").as_uri()
+        own_git(instance, "remote", "set-url", "origin", origin)
+
+    @pytest.fixture
+    def taken_away(self, set_up: None, no_git_lfs: None) -> None:
+        """Set up in the clone, and since gone from the PATH, as a scheduled run's may be."""
+
+    @pytest.fixture
+    def no_git_lfs(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        git = shutil.which("git")
+        assert git is not None
+        (tmp_path / "bin").mkdir()
+        (tmp_path / "bin/git").symlink_to(git)
+        monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:/usr/bin:/bin")
+
+    @pytest.mark.usefixtures("on_the_machine")
+    def test_it_is_set_up_once_the_clone_has_its_filter_and_requires_it(self, instance, own_git):
+        repo = Git(instance)
+        assert repo.lfs() is Lfs.UNSET
+        repo.set_up_lfs()
+        assert repo.lfs() is Lfs.SET_UP
+        own_git(instance, "config", "--local", "filter.lfs.required", "false")
+        assert repo.lfs() is Lfs.UNSET
+
+    @pytest.mark.usefixtures("taken_away")
+    def test_a_filter_with_no_program_is_no_git_lfs(self, instance):
+        assert Git(instance).lfs() is Lfs.ABSENT
+
+    @pytest.mark.usefixtures("on_the_machine")
+    def test_only_a_file_with_content_of_its_own_would_go_in_whole(self, instance):
+        (instance / "media/shot.jpg").write_text(f"{POINTER}oid sha256:0\nsize 1\n")
+        (instance / "media/empty").touch()
+        (instance / "media/link").symlink_to("clip.mp4")
+        repo = Git(instance)
+        asked = ["media/clip.mp4", "media/shot.jpg", "media/empty", "media/link", "media/gone"]
+        assert repo.stored_whole([*asked, "lens.md"]) == {"media/clip.mp4"}
+        assert repo.stored_whole([]) == frozenset()
+        repo.commit("the rest", asked[1:])
+        repo.set_up_lfs()
+        assert repo.stored_whole(asked) == frozenset()
+
+    @pytest.mark.usefixtures("on_the_machine")
+    def test_no_commit_takes_one_in_whole(self, instance):
+        (instance / "lens.md").write_text("More.\n")
+        repo = Git(instance)
+        head = said(instance, "rev-parse", "HEAD")
+        for paths in (None, ["media", "lens.md"]):
+            with pytest.raises(GitError, match=r"for git-lfs, .*: media/clip\.mp4"):
+                repo.commit("all of it", paths)
+        assert said(instance, "rev-parse", "HEAD") == head
+        assert said(instance, "diff", "--cached", "--name-only") == ""
+        repo.set_up_lfs()
+        repo.commit("all of it")
+        assert said(instance, "cat-file", "blob", "HEAD:media/clip.mp4").startswith(POINTER)
+
+    @pytest.mark.usefixtures("on_the_machine")
+    @pytest.mark.parametrize("paths", [None, ["media"]])
+    def test_nor_one_that_was_staged_whole_before_it_was_set_up(self, instance, own_git, paths):
+        """Git keeps what it has staged of a file that has not changed on disk since."""
+        os.utime(instance / "media/clip.mp4", (0, 0))
+        own_git(instance, "add", "media/clip.mp4")
+        repo = Git(instance)
+        repo.set_up_lfs()
+        repo.commit("a clip", paths)
+        assert said(instance, "cat-file", "blob", "HEAD:media/clip.mp4").startswith(POINTER)
+        assert repo.changes() == ()
+
+    @pytest.mark.usefixtures("on_the_machine")
+    def test_nor_does_a_merge_whose_conflict_was_settled_with_one(self, instance, laptop):
+        (laptop / "media").mkdir()
+        publish(laptop, "media/clip.mp4", f"{POINTER}oid sha256:1\nsize 1\n")
+        (instance / "media/clip.mp4").write_text(f"{POINTER}oid sha256:2\nsize 2\n")
+        repo = Git(instance)
+        repo.commit("ours", ["media"])
+        repo.fetch()
+        assert repo.merge().conflicts == ("media/clip.mp4",)
+        (instance / "media/clip.mp4").write_bytes(b"\x00\xff video")
+        [why] = repo.unsettled(["media/clip.mp4"]).values()
+        assert "for git-lfs" in why
+        with pytest.raises(GitError, match="for git-lfs"):
+            repo.finish_merge("settled", ["media/clip.mp4"])
+        repo.set_up_lfs()
+        repo.finish_merge("settled", ["media/clip.mp4"])
+        assert repo.changes() == ()
+
+    @pytest.mark.usefixtures("on_the_machine")
+    @pytest.mark.parametrize("since", [True, False])
+    def test_nor_one_staged_beside_the_conflict_while_it_was_settled(
+        self, instance, laptop, own_git, since
+    ):
+        """Which `git add -A` does, and a merge is committed with all that is staged."""
+        shutil.rmtree(instance / "media")
+        repo = conflicted(instance, laptop)
+        (instance / "lens.md").write_text("Both.\n")
+        (instance / "media").mkdir()
+        (instance / "media/clip.mp4").write_bytes(b"\x00\xff video")
+        os.utime(instance / "media/clip.mp4", (0, 0))
+        own_git(instance, "add", "-A")
+        if since:
+            repo.set_up_lfs()
+        repo.finish_merge("settled", ["lens.md"])
+        assert said(instance, "show", "HEAD:lens.md") == "Both.\n"
+        if since:
+            assert said(instance, "cat-file", "blob", "HEAD:media/clip.mp4").startswith(POINTER)
+            assert repo.changes() == ()
+        else:
+            assert "media" not in said(instance, "ls-tree", "--name-only", "HEAD")
+            assert states(repo) == {"media/clip.mp4": PathState.UNTRACKED}
+
+    @pytest.mark.usefixtures("taken_away")
+    def test_a_machine_without_it_commits_and_pushes_all_else(self, instance):
+        """The clone's filter and its hooks each name a program that is not there."""
+        (instance / "lens.md").write_text("More.\n")
+        repo = Git(instance).without_lfs()
+        assert repo.stored_whole(["media/clip.mp4"]) == {"media/clip.mp4"}
+        repo.commit("more", ["lens.md"])
+        assert repo.push().outcome is PushOutcome.PUSHED
+        assert states(repo) == {"media/clip.mp4": PathState.UNTRACKED}
+
+    @pytest.mark.usefixtures("set_up")
+    def test_it_looks_at_and_leaves_one_that_changed_there(self, instance, request):
+        Git(instance).commit("a clip")
+        request.getfixturevalue("no_git_lfs")
+        # Of the length it was, so git has to read it to tell that it changed.
+        (instance / "media/clip.mp4").write_bytes(b"\x00\xff VIDEO")
+        with pytest.raises(GitError):
+            Git(instance).changes()
+        repo = Git(instance).without_lfs()
+        assert states(repo) == {"media/clip.mp4": PathState.MODIFIED}
+        (instance / "lens.md").write_text("More.\n")
+        repo.commit("more", ["lens.md"])
+        assert states(repo) == {"media/clip.mp4": PathState.MODIFIED}
+
+    @pytest.mark.usefixtures("set_up")
+    def test_it_pushes_no_pointer_to_a_file_the_origin_was_never_sent(self, instance, request):
+        Git(instance).commit("a clip")
+        request.getfixturevalue("no_git_lfs")
+        push = Git(instance).without_lfs().push()
+        assert push.outcome is PushOutcome.UNREACHABLE
+        assert "git-lfs" in push.said
+
+    @pytest.mark.usefixtures("no_git_lfs")
+    def test_a_hook_of_the_owners_own_still_has_its_say(self, instance):
+        executable(instance / ".git/hooks/pre-push", "echo 'not today' >&2\nexit 1")
+        (instance / "lens.md").write_text("More.\n")
+        repo = Git(instance).without_lfs()
+        repo.commit("more", ["lens.md"])
+        assert "not today" in repo.push().said
+
+    @pytest.mark.usefixtures("taken_away")
+    def test_what_git_was_told_from_the_environment_stands(self, instance, monkeypatch):
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+        monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", "Margaret Ellis")
+        (instance / "lens.md").write_text("More.\n")
+        Git(instance).without_lfs().commit("more", ["lens.md"])
+        assert said(instance, "log", "-1", "--format=%an") == "Margaret Ellis\n"
 
 
 class TestAddedBy:

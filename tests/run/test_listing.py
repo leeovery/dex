@@ -4,6 +4,7 @@ import dataclasses
 import datetime
 import itertools
 import json
+import shutil
 
 import pytest
 
@@ -26,8 +27,9 @@ from dex_engine.pipeline.types import (
     Status,
 )
 from dex_engine.pipeline.urls import work_hash
-from dex_engine.run.jobs import JobKind, Missing
-from dex_engine.run.listing import Left, what_is_left
+from dex_engine.run import memory
+from dex_engine.run.jobs import JobKind, Missing, as_remembered
+from dex_engine.run.listing import Left, Unread, what_is_left
 from dex_engine.run.memory import HandedItem, Memory
 from tests.conftest import FakeDriver
 from tests.pipeline.test_run import NOW, TODAY, make_ctx
@@ -67,7 +69,10 @@ STATES: dict[str, dict[str, object]] = {
     "done-media": {**MEDIA, "status": Status.DONE},
 }
 RESTS = {"queued-media", "blocked-media", "error-media"}
-CLOSED = {"dead", "skipped", "capped", "done", "done-media"}
+LANDED = {"done", "done-media"}
+CLOSED = {"dead", "skipped", "capped"} | LANDED
+# What a session may look at and leave as it is.
+TO_JUDGE = {"manual", "manual-media", "blocked-for-good"}
 
 NOTHING_NEW = RunResult(
     report="",
@@ -114,23 +119,36 @@ def items(instance: Instance) -> dict[str, tuple[str, ...]]:
         urls = [url_of(item, place) for place in range(len(mix))]
         add_item(instance, item, *urls)
         for url, name in zip(urls, mix, strict=True):
-            ledger.append(
-                instance.ledger_path,
-                LedgerEntry(
-                    hash=work_hash(url),
-                    url=url,
-                    item=item,
-                    engine="0.2.0",
-                    date=TODAY,
-                    at=NOW,
-                    **STATES[name],  # ty: ignore[invalid-argument-type]
-                ),
-            )
+            add_unit(instance, item, url, **STATES[name])
         made[item] = mix
     return made
 
 
-def left(instance: Instance, *, media: MediaFetch, provider: bool) -> Left:
+def add_unit(instance: Instance, item: str, url: str, **state: object) -> None:
+    """Record how one source of ``item`` stands, with a page on disk where one landed."""
+    path = None
+    if state["status"] is Status.DONE:
+        path = f"enrichment/{item}/web-{work_hash(url)[:6]}.md"
+        (instance.root / path).parent.mkdir(parents=True, exist_ok=True)
+        (instance.root / path).write_text("What a renewal costs.\n")
+    ledger.append(
+        instance.ledger_path,
+        LedgerEntry(
+            hash=work_hash(url),
+            url=url,
+            item=item,
+            engine="0.2.0",
+            date=TODAY,
+            at=NOW,
+            path=path,
+            **state,  # ty: ignore[invalid-argument-type]
+        ),
+    )
+
+
+def left(
+    instance: Instance, *, media: MediaFetch, provider: bool, remembered: Memory | None = None
+) -> Left:
     capabilities = Capabilities(transcribers=(), extractors=(), ocr_providers=())
     ctx = make_ctx(
         instance,
@@ -139,7 +157,13 @@ def left(instance: Instance, *, media: MediaFetch, provider: bool) -> Left:
         capabilities=capabilities,
         provider_available=lambda _need, _format: Availability(ok=provider, reason="r"),
     )
-    return what_is_left(ctx, NOTHING_NEW, Memory())
+    return what_is_left(ctx, NOTHING_NEW, remembered or Memory())
+
+
+def looked_at(found: Left) -> tuple[memory.Job, ...]:
+    """Every parked source of ``found``, as a run remembers one a session left."""
+    parked = (job for job in found.jobs if job.kind is JobKind.PARKED)
+    return tuple(one for job in parked for one in as_remembered(job))
 
 
 def subjects(found: Left, *kinds: JobKind) -> set[str]:
@@ -162,6 +186,84 @@ def test_every_item_not_written_up_is_a_job_or_waits_on_something_named(
         assert (item in write_ups) == (settled.issuperset(mix)), mix
         for place, name in enumerate(mix):
             assert (url_of(item, place) in said) == (name not in settled), (mix, name)
+
+
+@pytest.mark.parametrize("provider", [False, True])
+@pytest.mark.parametrize("media", list(MediaFetch))
+def test_nor_is_one_forgotten_once_what_is_parked_was_looked_at_and_left(
+    instance, items, media, provider
+):
+    """An item is a job, or waits on something named, or is named with what was left."""
+    before = left(instance, media=media, provider=provider)
+    remembered = Memory(left=looked_at(before))
+    found = left(instance, media=media, provider=provider, remembered=remembered)
+    write_ups = subjects(found, JobKind.WRITE_UP)
+    unread = {one.item: set(one.urls) for one in found.unread}
+    said = subjects(found, JobKind.READ) | {url for wait in found.waits for url in wait.urls}
+    settled = CLOSED | TO_JUDGE | (RESTS if media is MediaFetch.NONE else set())
+    for item, mix in items.items():
+        in_the_way = {url_of(item, place) for place, name in enumerate(mix) if name not in settled}
+        were_left = {url_of(item, place) for place, name in enumerate(mix) if name in TO_JUDGE}
+        assert in_the_way <= said, mix
+        nothing_read = were_left and not LANDED.intersection(mix)
+        assert (item in write_ups) == (not in_the_way and not nothing_read), mix
+        assert unread.get(item, set()) == (
+            were_left if nothing_read and not in_the_way else set()
+        ), mix
+
+
+class TestASourceLeft:
+    """An item whose page landed, and led its session to another that never came."""
+
+    ITEM = "2026-08-18-renewals-slip-ab12cd"
+    HOME = "https://example.test/pricing"
+    LINK = "https://example.test/walled"
+
+    @pytest.fixture
+    def item(self, instance: Instance) -> Instance:
+        add_item(instance, self.ITEM, self.HOME, self.LINK)
+        add_unit(instance, self.ITEM, self.HOME, **STATES["done"])
+        add_unit(instance, self.ITEM, self.LINK, **STATES["manual"])
+        return instance
+
+    @staticmethod
+    def found(instance: Instance, *left: memory.Job, begun: datetime.date | None = None) -> Left:
+        ctx = make_ctx(instance, FakeDriver())
+        return what_is_left(ctx, NOTHING_NEW, Memory(left=left, begun=begun))
+
+    def test_holds_its_item_back_until_it_is_left(self, item):
+        found = self.found(item)
+        assert [job.kind for job in found.jobs] == [JobKind.PARKED]
+        assert found.held == {self.ITEM}
+        again = self.found(item, *looked_at(found))
+        [write_up] = [job for job in again.jobs if job.kind is JobKind.WRITE_UP]
+        assert (write_up.subject, again.held, again.unread) == (self.ITEM, frozenset(), ())
+        assert Missing.HARVEST in write_up.missing
+
+    def test_is_taken_as_left_where_it_stood_before_runs_were_remembered(self, item):
+        found = self.found(item, begun=TODAY + ONE_DAY)
+        assert self.ITEM in subjects(found, JobKind.WRITE_UP)
+
+    def test_holds_it_back_again_once_something_about_it_changed(self, item):
+        was = looked_at(self.found(item))
+        add_unit(item, self.ITEM, self.LINK, **{**STATES["manual"], "reason": "a thin page"})
+        assert subjects(self.found(item, *was), JobKind.WRITE_UP) == set()
+
+    def test_of_an_item_with_nothing_else_is_named_with_it(self, item):
+        shutil.rmtree(item.enrichment_dir / self.ITEM)
+        found = self.found(item, *looked_at(self.found(item)))
+        assert subjects(found, JobKind.WRITE_UP) == set()
+        assert found.unread == (Unread(item=self.ITEM, urls=(self.LINK,)),)
+        assert found.held == {self.ITEM}
+
+    def test_leaves_the_item_digested_as_any_other_is(self, item):
+        """Nothing of the verb's minds that a source of the item never came."""
+        ctx = make_ctx(item, FakeDriver())
+        payload = {"id": self.ITEM, "signal": "high", "topics": ["renewals"], "facts": ["Slips."]}
+        item.cache_dir.mkdir(exist_ok=True)
+        (item.cache_dir / "digest.json").write_text(json.dumps(payload))
+        item_digest(item.cache_dir / "digest.json", ctx=ctx)
+        assert self.found(item, *looked_at(self.found(item))).writing == ()
 
 
 @pytest.mark.parametrize("media", list(MediaFetch))

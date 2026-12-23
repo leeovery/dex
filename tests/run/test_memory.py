@@ -13,6 +13,7 @@ from dex_engine.run.memory import (
     HandedCheck,
     HandedItem,
     Handover,
+    InConflict,
     Job,
     Memory,
     MissingFile,
@@ -26,7 +27,11 @@ WRITE_UP = Job(kind="write-up", subject="2026-12-21-sales-call", fingerprint="a1
 PARKED = Job(kind="parked", subject="9f3c", fingerprint="manual: paywall")
 FULL = Memory(
     handover=Handover(at=datetime(2026, 12, 22, 5, 41, tzinfo=UTC), jobs=(WRITE_UP, PARKED)),
-    carried=(Handover(at=datetime(2026, 12, 21, 5, 41, tzinfo=UTC), jobs=(PARKED,), back=True),),
+    carried=(
+        Handover(
+            at=datetime(2026, 12, 21, 5, 41, tzinfo=UTC), jobs=(PARKED,), back=True, moved=True
+        ),
+    ),
     tries=(Tries(job=WRITE_UP, count=2),),
     left=(PARKED,),
     set_aside=(WRITE_UP,),
@@ -37,6 +42,8 @@ FULL = Memory(
     check_asked=True,
     check_handed=HandedCheck(day=date(2026, 12, 21), lines=1),
     missing=(MissingFile(capture="20261221-050000.md", since=date(2026, 12, 21)),),
+    in_conflict=(InConflict(path="lens.md", quoted=("a1b2c3d4e5f6",)),),
+    engine="0.3.0",
     begun=date(2026, 12, 1),
 )
 STORED = {
@@ -48,12 +55,14 @@ STORED = {
             {"kind": "parked", "subject": "9f3c", "fingerprint": "manual: paywall"},
         ],
         "back": False,
+        "moved": False,
     },
     "carried": [
         {
             "at": "2026-12-21T05:41:00+00:00",
             "jobs": [{"kind": "parked", "subject": "9f3c", "fingerprint": "manual: paywall"}],
             "back": True,
+            "moved": True,
         }
     ],
     "tries": [
@@ -75,6 +84,8 @@ STORED = {
     "check_asked": True,
     "check_handed": {"day": "2026-12-21", "lines": 1},
     "missing": [{"capture": "20261221-050000.md", "since": "2026-12-21"}],
+    "in_conflict": [{"path": "lens.md", "quoted": ["a1b2c3d4e5f6"]}],
+    "engine": "0.3.0",
     "begun": "2026-12-01",
 }
 
@@ -102,6 +113,7 @@ HANDOVERS = st.builds(
     at=st.datetimes(timezones=ZONES),
     jobs=st.lists(JOBS, max_size=3).map(tuple),
     back=st.booleans(),
+    moved=st.booleans(),
 )
 UNFINISHED = st.builds(Unfinished, kind=TEXT, missing=st.lists(TEXT, max_size=3).map(tuple))
 WRITING = st.builds(HandedItem, item=TEXT, digests=st.integers(0, 9), wikis=st.integers(0, 9))
@@ -119,6 +131,10 @@ MEMORIES = st.builds(
     check_asked=st.booleans(),
     check_handed=st.none() | st.builds(HandedCheck, day=st.dates(), lines=st.integers(0, 9)),
     missing=st.lists(st.builds(MissingFile, capture=TEXT, since=st.dates()), max_size=3).map(tuple),
+    in_conflict=st.lists(
+        st.builds(InConflict, path=TEXT, quoted=st.lists(TEXT, max_size=2).map(tuple)), max_size=3
+    ).map(tuple),
+    engine=st.none() | TEXT,
     begun=st.none() | st.dates(),
 )
 
@@ -169,6 +185,8 @@ def test_another_versions_file_reads_as_empty(tmp_path, fields):
         pytest.param(json.dumps(STORED | {"missing": [{"capture": "a.md"}]}).encode(), id="no day"),
         pytest.param(json.dumps(STORED | {"unfiled": ["write-up"]}).encode(), id="a bare kind"),
         pytest.param(json.dumps(STORED | {"writing": [{"item": "a"}]}).encode(), id="no counts"),
+        pytest.param(json.dumps(STORED | {"in_conflict": ["a.md"]}).encode(), id="a bare path"),
+        pytest.param(json.dumps(STORED | {"engine": 3}).encode(), id="a number for a release"),
     ],
 )
 def test_a_torn_file_reads_as_empty(tmp_path, written):

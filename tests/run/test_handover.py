@@ -6,7 +6,18 @@ import datetime
 import pytest
 
 from dex_engine.run import handover, jobs, memory
-from dex_engine.run.handover import TRIES, Reckoning, came_back, check_logged, reckon, work_done
+from dex_engine.run.handover import (
+    TRIES,
+    Reckoning,
+    Tally,
+    at_release,
+    came_back,
+    check_logged,
+    count_tries,
+    looked_at,
+    reckon,
+    work_done,
+)
 from dex_engine.run.jobs import Job, JobKind, Missing, as_remembered
 from dex_engine.run.memory import Handover, Memory, Tries
 
@@ -40,9 +51,16 @@ def given(*listed: Job, back: bool = True, **kept) -> Memory:
     return Memory(handover=Handover(at=NOW, jobs=remembered, back=back), **kept)
 
 
-def all_there_is(kept: Memory, *found: Job) -> Reckoning:
-    """Reckon with ``found`` being everything owed."""
-    return reckon(kept, found, settles=lambda _one: True)
+def all_there_is(kept: Memory, *found: Job) -> tuple[Reckoning, Tally]:
+    """A pass that finds everything owed in one step, and reaches its end."""
+    made = reckon(kept, found, settles=lambda _one: True)
+    return made, count_tries(made.kept, made.owed, [made])
+
+
+def listed(kept: Memory, *found: Job) -> list[list[str]]:
+    """What the first row of each job still listed says, in a pass that finds all there is."""
+    _, tally = all_there_is(kept, *found)
+    return [job.rows[0].get("details", []) for job in tally.owed]
 
 
 def tried(one: Job, count: int) -> tuple[Tries, ...]:
@@ -51,66 +69,162 @@ def tried(one: Job, count: int) -> tuple[Tries, ...]:
 
 class TestOneJob:
     def test_owed_no_longer_it_is_closed_and_off_the_list(self):
-        made = all_there_is(given(job()))
+        made, tally = all_there_is(given(job()))
         assert made.closed == as_remembered(job())
-        assert made.owed == ()
-        assert made.kept == Memory()
-
-    def test_one_a_pass_cannot_tell_of_stays_on_its_list(self):
-        kept = given(job(), job(JobKind.PARKED, "a-source"))
-        made = reckon(kept, [], settles=lambda one: one.kind == JobKind.PARKED)
-        assert [one.subject for one in made.closed] == ["a-source"]
-        assert made.kept.handover is not None
-        assert [one.subject for one in made.kept.handover.jobs] == ["an-item"]
+        assert tally == Tally(kept=Memory())
 
     def test_still_owed_and_unchanged_it_counts_a_try_and_says_so(self):
-        made = all_there_is(given(job()), job())
-        assert made.kept.tries == tried(job(), 1)
-        assert made.owed[0].rows[0].get("details") == [
-            "handed out once before; still missing: a digest"
-        ]
+        _, tally = all_there_is(given(job()), job())
+        assert tally.kept == Memory(tries=tried(job(), 1))
+        assert listed(given(job()), job()) == [["tried once before; still missing: a digest"]]
 
     def test_changed_it_starts_its_tries_again(self):
-        made = all_there_is(given(job(), tries=tried(job(), 2)), job(state="2"))
-        assert made.kept.tries == ()
+        kept = given(job(), tries=tried(job(), 2))
+        made, tally = all_there_is(kept, job(state="2"))
+        assert tally.kept == Memory()
         assert made.closed == ()
-        assert made.owed[0].rows[0].get("details") == [
-            "listed before, and changed since; still missing: a digest"
+        assert listed(kept, job(state="2")) == [
+            ["listed before, and changed since; still missing: a digest"]
         ]
 
     def test_never_listed_it_says_nothing_of_before(self):
-        [owed] = all_there_is(Memory(), job(JobKind.PARKED)).owed
-        assert owed == job(JobKind.PARKED)
+        _, tally = all_there_is(Memory(), job(JobKind.PARKED))
+        assert tally.owed == (job(JobKind.PARKED),)
 
     def test_found_again_with_no_list_given_since_it_counts_nothing(self):
         kept = Memory(tries=tried(job(), 2))
-        assert all_there_is(kept, job()).kept == kept
+        assert all_there_is(kept, job())[1].kept == kept
 
     def test_the_third_try_sets_it_aside_and_queues_it_to_be_filed(self):
-        made = all_there_is(given(job(), tries=tried(job(), TRIES - 1)), job())
-        assert made.owed == ()
-        assert made.kept.set_aside == as_remembered(job())
-        assert made.kept.tries == ()
-        assert made.kept.unfiled == (memory.Unfinished(kind="write-up", missing=("a digest",)),)
-        assert dict(made.set_aside) == {as_remembered(job())[0]: (Missing.DIGEST,)}
+        _, tally = all_there_is(given(job(), tries=tried(job(), TRIES - 1)), job())
+        assert tally.owed == ()
+        assert tally.kept == Memory(
+            set_aside=as_remembered(job()),
+            unfiled=(memory.Unfinished(kind="write-up", missing=("a digest",)),),
+        )
+        assert dict(tally.set_aside) == {as_remembered(job())[0]: (Missing.DIGEST,)}
 
     def test_set_aside_it_is_named_and_not_listed_until_it_changes(self):
         kept = Memory(set_aside=as_remembered(job()))
-        made = all_there_is(kept, job())
-        assert (made.owed, made.kept) == ((), kept)
+        made, tally = all_there_is(kept, job())
+        assert (tally.owed, tally.kept) == ((), kept)
         assert made.set_aside
-        made = all_there_is(kept, job(state="2"))
-        assert len(made.owed) == 1
-        assert made.kept.set_aside == ()
+        _, tally = all_there_is(kept, job(state="2"))
+        assert len(tally.owed) == 1
+        assert tally.kept.set_aside == ()
 
-    def test_set_aside_it_stays_so_through_a_pass_that_cannot_tell_of_it(self):
+    def test_set_aside_it_stays_so_through_a_step_that_cannot_tell_of_it(self):
         kept = Memory(set_aside=as_remembered(job()), left=(finding("a"),), tries=tried(job(), 1))
         assert reckon(kept, [], settles=lambda _one: False).kept == kept
 
     def test_several_of_a_kind_out_of_tries_are_filed_once(self):
         both = (job(subject="one"), job(subject="two"))
         kept = given(*both, tries=(*tried(both[0], 2), *tried(both[1], 2)))
-        assert len(all_there_is(kept, *both).kept.unfiled) == 1
+        assert len(all_there_is(kept, *both)[1].kept.unfiled) == 1
+
+
+class TestAListIsTriedWhole:
+    """A session cut short has tried what it reached, and says nothing of the rest."""
+
+    ONE, TWO, THREE = (job(subject=name) for name in ("one", "two", "three"))
+
+    def test_one_nobody_came_back_from_counts_nothing(self):
+        kept = given(self.ONE, self.TWO, back=False)
+        for _ in range(5):
+            made, tally = all_there_is(kept, self.ONE, self.TWO)
+            assert [one.at for one in made.unanswered] == [NOW]
+            assert tally.kept == Memory()
+            assert len(tally.owed) == 2
+        assert listed(kept, self.ONE) == [["listed before; still missing: a digest"]]
+
+    @pytest.mark.parametrize(
+        "found",
+        [
+            pytest.param([], id="one closed"),
+            pytest.param([job(subject="one", state="2")], id="one under way"),
+        ],
+    )
+    def test_any_movement_on_it_and_nothing_on_it_counts(self, found):
+        kept = given(self.ONE, self.TWO, self.THREE, tries=tried(self.TWO, 2))
+        _, tally = all_there_is(kept, *found, self.TWO, self.THREE)
+        assert tally.kept == Memory(tries=tried(self.TWO, 2))
+        assert tally.set_aside == {}
+        assert "tried twice before; still missing: a digest" in str(tally.owed)
+
+    def test_a_source_left_is_movement_too(self):
+        parked = job(JobKind.PARKED)
+        _, tally = all_there_is(given(parked, self.ONE), parked, self.ONE)
+        assert tally.kept == Memory(left=as_remembered(parked))
+
+    def test_nothing_on_it_changed_and_each_job_counts(self):
+        _, tally = all_there_is(given(self.ONE, self.TWO), self.ONE, self.TWO)
+        assert tally.kept.tries == (*tried(self.ONE, 1), *tried(self.TWO, 1))
+
+    def test_one_job_nobody_finishes_is_given_up_on_once_the_rest_are_done(self):
+        """However long the list, it is not gone round for ever."""
+        kept, rest = given(self.ONE, self.TWO, self.THREE), [self.TWO, self.THREE]
+        given_out = 1
+        while True:
+            rest = rest[1:]
+            _, tally = all_there_is(kept, self.ONE, *rest)
+            if not tally.owed:
+                break
+            given_out += 1
+            remembered = tuple(one for each in tally.owed for one in as_remembered(each))
+            kept = dataclasses.replace(
+                tally.kept, handover=Handover(at=NOW, jobs=remembered, back=True)
+            )
+        assert given_out == 2 + TRIES
+        assert tally.kept.set_aside == as_remembered(self.ONE)
+
+    def test_a_step_that_tells_of_part_of_it_counts_nothing_until_all_is_told(self):
+        """Its work was met by a conflict on the way out, say, before the pass got further."""
+        parked = job(JobKind.DESCRIBE, "photos")
+        kept = given(self.ONE, parked)
+        first = reckon(kept, [self.ONE], settles=lambda _one: False)
+        assert first.kept == kept
+        tally = count_tries(first.kept, first.owed, [first])
+        assert tally.kept == kept
+        second = reckon(first.kept, [parked], settles=lambda _one: False)
+        tally = count_tries(second.kept, (*first.owed, *second.owed), [first, second])
+        assert tally.kept.tries == (*tried(self.ONE, 1), *tried(parked, 1))
+
+    def test_what_moved_is_remembered_for_the_pass_that_tells_of_the_rest(self):
+        kept = given(self.ONE, job(JobKind.DESCRIBE, "photos"))
+        made = reckon(kept, [], settles=lambda one: one.kind == JobKind.WRITE_UP)
+        assert [one.subject for one in made.closed] == ["one"]
+        kept = count_tries(made.kept, made.owed, [made]).kept
+        assert kept.handover == Handover(
+            at=NOW, jobs=as_remembered(job(JobKind.DESCRIBE, "photos")), back=True, moved=True
+        )
+        _, tally = all_there_is(kept, job(JobKind.DESCRIBE, "photos"))
+        assert tally.kept == Memory()
+
+    def test_what_a_pass_found_and_gave_up_listing_is_still_to_be_told(self):
+        """It was stopped after that by a conflict, which is all it lists."""
+        made = reckon(given(self.ONE), [self.ONE], settles=lambda _one: True)
+        tally = count_tries(made.kept, [job(JobKind.CONFLICT, "the pull")], [made])
+        assert tally.kept == given(self.ONE)
+
+
+class TestANewRelease:
+    def test_what_the_last_one_gave_up_on_is_owed_again_from_no_tries(self):
+        """The issue it filed may have been fixed in this one."""
+        kept = given(
+            job(subject="another"),
+            tries=tried(job(subject="another"), 2),
+            set_aside=as_remembered(job()),
+            unfiled=(memory.Unfinished(kind="write-up", missing=("a digest",)),),
+            left=(finding("a"),),
+            engine="0.3.0",
+        )
+        assert at_release(kept, "0.3.0") == kept
+        taken = at_release(kept, "0.4.0")
+        assert taken == given(job(subject="another"), left=(finding("a"),), engine="0.4.0")
+        assert listed(taken, job(), job(subject="another")) == [
+            [],
+            ["tried once before; still missing: a digest"],
+        ]
 
 
 class TestOneThatStands:
@@ -125,63 +239,64 @@ class TestOneThatStands:
             kept = dataclasses.replace(
                 kept, handover=Handover(at=NOW, jobs=as_remembered(stopping), back=True), unfiled=()
             )
-            made = all_there_is(kept, stopping)
-            assert len(made.owed) == 1
-            kept = made.kept
+            _, tally = all_there_is(kept, stopping)
+            assert len(tally.owed) == 1
+            kept = tally.kept
             filed.append(len(kept.unfiled))
         assert filed == [0, 0, 1, 0, 0]
         assert kept.set_aside == ()
 
     def test_a_session_just_back_from_its_third_try_has_nothing_to_gain(self, stopping):
-        kept = given(stopping, tries=tried(stopping, 2))
-        assert all_there_is(kept, stopping).spent
-        assert not all_there_is(given(stopping), stopping).spent
-        never_back = dataclasses.replace(kept, handover=given(stopping, back=False).handover)
-        assert not all_there_is(never_back, stopping).spent
+        def spent(kept: Memory, *found: Job) -> bool:
+            return all_there_is(kept, *found)[1].spent
 
-    def test_what_was_tried_over_a_list_of_more_is_not_spent(self, stopping):
         kept = given(stopping, tries=tried(stopping, 2))
-        assert not all_there_is(kept, stopping, job()).spent
+        assert spent(kept, stopping)
+        assert not spent(given(stopping), stopping)
+        never_back = dataclasses.replace(kept, handover=given(stopping, back=False).handover)
+        assert not spent(never_back, stopping)
+        assert not spent(kept, stopping, job())
 
     def test_a_directive_is_never_counted_and_is_spent_at_once(self):
         directive = job(JobKind.DIRECTIVE, "3", stands=True)
-        made = all_there_is(given(directive), directive)
-        assert (made.kept, made.spent) == (Memory(), True)
-        assert made.owed[0].rows[0].get("details") == [
-            "given to a session before; still missing: a digest"
+        _, tally = all_there_is(given(directive), directive)
+        assert (tally.kept, tally.spent) == (Memory(), True)
+        assert listed(given(directive), directive) == [
+            ["given to a session before; still missing: a digest"]
         ]
 
 
 class TestWhatMayBeLeft:
     def test_a_parked_source_still_there_was_looked_at_and_left(self):
         parked = job(JobKind.PARKED)
-        made = all_there_is(given(parked), parked)
-        assert (made.owed, made.left) == ((), as_remembered(parked))
-        assert made.kept == Memory(left=as_remembered(parked))
-        assert len(all_there_is(made.kept, job(JobKind.PARKED, state="2")).owed) == 1
+        made, tally = all_there_is(given(parked), parked)
+        assert (tally.owed, made.left) == ((), as_remembered(parked))
+        assert tally.kept == Memory(left=as_remembered(parked))
+        assert looked_at(given(parked)) == {*made.left} == looked_at(tally.kept)
+        assert len(all_there_is(tally.kept, job(JobKind.PARKED, state="2"))[1].owed) == 1
 
     def test_not_by_a_session_that_never_came_back(self):
         parked = job(JobKind.PARKED)
-        made = all_there_is(given(parked, back=False), parked)
-        assert made.kept.left == ()
-        assert made.kept.tries == tried(parked, 1)
-        assert [one.at for one in made.unanswered] == [NOW]
+        assert looked_at(given(parked, back=False)) == frozenset()
+        _, tally = all_there_is(given(parked, back=False), parked)
+        assert tally.kept == Memory()
+        assert len(tally.owed) == 1
 
     def test_a_check_leaves_what_it_failed_on_and_is_itself_still_to_be_logged(self):
-        made = all_there_is(given(check("a", "b")), check("b"))
+        made, tally = all_there_is(given(check("a", "b")), check("b"))
         assert made.closed == (finding("a"),)
-        assert made.kept.left == (finding("b"),)
-        assert [job.findings for job in made.owed] == [(jobs.CHECK,)]
+        assert tally.kept.left == (finding("b"),)
+        assert [job.findings for job in tally.owed] == [(jobs.CHECK,)]
 
     def test_one_logged_and_never_come_back_from_leaves_what_it_failed_on(self):
         kept = check_logged(given(check("a"), job(), back=False), back=False)
         assert kept.left == (finding("a"),)
-        assert kept.handover == given(job(), back=False).handover
+        assert kept.handover == Handover(at=NOW, jobs=as_remembered(job()), moved=True)
 
     def test_one_logged_and_come_back_from_has_what_it_failed_on_checked(self):
         kept = check_logged(given(check("a")), back=True)
         assert kept.left == ()
-        assert kept.handover == Handover(at=NOW, jobs=(finding("a"),), back=True)
+        assert kept.handover == Handover(at=NOW, jobs=(finding("a"),), back=True, moved=True)
 
     def test_what_a_session_just_back_was_given_is_nothing_new(self):
         found = [finding("a"), finding("b")]
@@ -191,14 +306,18 @@ class TestWhatMayBeLeft:
 
 
 class TestSeveralLists:
-    def test_each_with_the_same_job_on_it_counts(self):
+    def test_each_a_session_came_back_from_with_the_same_job_on_it_counts(self):
         """A pass that stopped early could not check the first, and gave out a second."""
-        kept = dataclasses.replace(
-            given(job()), carried=(Handover(at=NOW, jobs=as_remembered(job())),)
-        )
-        made = all_there_is(kept, job())
-        assert made.kept.tries == tried(job(), 2)
-        assert (made.kept.handover, made.kept.carried) == (None, ())
+        first = Handover(at=NOW, jobs=as_remembered(job()), back=True)
+        kept = dataclasses.replace(given(job()), carried=(first,))
+        assert all_there_is(kept, job())[1].kept == Memory(tries=tried(job(), 2))
+        never_back = dataclasses.replace(first, back=False)
+        kept = dataclasses.replace(given(job()), carried=(never_back,))
+        assert all_there_is(kept, job())[1].kept == Memory(tries=tried(job(), 1))
+
+    def test_one_still_holding_a_job_since_set_aside_is_not_kept_for_it(self):
+        kept = given(job(), set_aside=as_remembered(job()))
+        assert all_there_is(kept, job())[1].kept == Memory(set_aside=as_remembered(job()))
 
     def test_only_the_last_is_come_back_from(self):
         first = Handover(at=NOW, jobs=as_remembered(job()))
@@ -212,7 +331,7 @@ class TestSeveralLists:
         assert [one.subject for one in closed] == ["two items share an id"]
         assert kept.anomalies == ("another",)
         assert kept.carried == (first,)
-        assert kept.handover == Handover(at=NOW, jobs=as_remembered(job()), back=True)
+        assert kept.handover == Handover(at=NOW, jobs=as_remembered(job()), back=True, moved=True)
 
     def test_with_none_open_nothing_is_closed(self):
         assert came_back(Memory()) == (Memory(), ())
@@ -224,10 +343,14 @@ class TestTheCommitOfASessionsWork:
         remembered = [one for each in listed for one in as_remembered(each)]
         return work_done(remembered, {key[1:]: said for key, said in directives.items()})
 
-    def test_it_counts_each_kind_and_names_what_it_was_given(self):
+    def test_it_says_what_was_on_the_list_and_not_that_it_was_done(self):
+        """A session cut short has written up one of the five it was given."""
         assert self.said(
             job(subject="one"), job(subject="two"), job(JobKind.PARKED, "https://example.test/a")
-        ) == ("run: write up 2 items, judge 1 source", ("one", "two", "https://example.test/a"))
+        ) == (
+            "run: a session back from a list of 2 write-ups, 1 source to judge",
+            ("one", "two", "https://example.test/a"),
+        )
 
     def test_a_directive_is_worded_by_its_intent(self):
         assert self.said(job(JobKind.DIRECTIVE, "3"), _3="3: rehome the scope") == (
@@ -239,7 +362,7 @@ class TestTheCommitOfASessionsWork:
     def test_a_health_check_alone_is_its_repairs(self):
         assert self.said(check("a")) == ("health check: repairs", ())
         assert self.said(check("a"), job(JobKind.PARKED))[0] == (
-            "run: judge 1 source, repair what the health check found"
+            "run: a session back from a list of 1 source to judge, a health check"
         )
 
     @pytest.mark.parametrize("kind", [JobKind.LEFTOVERS, JobKind.BRANCH])

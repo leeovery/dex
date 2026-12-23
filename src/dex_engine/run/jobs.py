@@ -244,7 +244,7 @@ def anomaly(said: str) -> Job:
     )
 
 
-_SETTLED = "settled, and committed once the rest are"
+_SETTLED = "holds no conflict markers: see that both sides are in it"
 
 
 def conflict(
@@ -252,10 +252,11 @@ def conflict(
 ) -> Job:
     """A pull's conflict: each path both sides changed, and what is still wrong with it.
 
-    ``settled`` are those a session has resolved while others stand. They
+    ``settled`` are those that hold no conflict markers while others do. They
     stay on the list, because a merge is committed whole and git does not
-    say which paths were settled. ``merging`` is false when a session
-    committed the merge with a conflict still in it.
+    say which paths were settled: one side taken whole looks the same.
+    ``merging`` is false when there is no merge left to finish, and only
+    the markers a session kept.
     """
     said = {**dict.fromkeys(settled, _SETTLED), **paths}
     return Job(
@@ -279,7 +280,7 @@ def conflict(
         notes=(
             "leave the merge for `bin/dex run --done`, which commits it once no file is in conflict"
             if merging
-            else "the merge was committed with these still in conflict",
+            else "the conflict was called settled with these still in it",
         ),
     )
 
@@ -350,27 +351,20 @@ def lost_file(instance: Instance, path: str, why: str, note: str) -> Job:
 GIT_LFS = "git-lfs"
 
 
-def unfit_for_lfs(waiting: int, *, installed: bool) -> Job:
-    """A clone or a machine git-lfs is not set up for, which takes no staged file in."""
-    fix = (
-        "run `git lfs install --local` at the instance's root"
-        if installed
-        else "git-lfs is not on this machine: install it, then run `git lfs install --local` at "
-        "the instance's root"
-    )
+def unfit_for_lfs(why: str, waiting: Collection[str]) -> Job:
+    """A clone git-lfs could not be set up in, and what is not committed until it is."""
     return Job(
         kind=JobKind.REPAIR,
         subject=GIT_LFS,
-        fingerprint=_fingerprint(fix),
+        # Not by why it failed: git-lfs words one failure differently from run to run.
+        fingerprint=_fingerprint(GIT_LFS),
         rows=(
             {
                 "name": GIT_LFS,
                 "details": [
-                    fix,
-                    (
-                        f"{kernel.plural(waiting, 'staged file')} waiting on the inbox release "
-                        "until git can stage it as an LFS pointer"
-                    ),
+                    f"the run could not set it up in this clone: {one_line(why)}",
+                    "once that is mended, `git lfs install --local` at the instance's root does it",
+                    f"not committed until then: {', '.join(waiting)}",
                 ],
             },
         ),

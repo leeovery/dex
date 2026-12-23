@@ -17,8 +17,10 @@ def test_every_line_at_fault_is_named_and_a_blank_one_is_not(instance):
 
 
 def test_each_file_that_will_not_read_is_found(instance):
-    for name in ("migrations.jsonl", "directives.jsonl", "enrichment-ledger.jsonl"):
-        (instance.state_dir / name).write_text("{torn\n")
+    logs = ("migrations", "directives", "enrichment-ledger", "issue-reports")
+    for name in logs:
+        (instance.state_dir / f"{name}.jsonl").write_text("{torn\n")
+    (instance.state_dir / "exclusions.tsv").write_text("<<<<<<< HEAD\n")
     (instance.root / ".dex-engine-pin").write_text("half a l")
     instance.config_path.write_text('{"media_fetch": "leed"}')
     instance.taxonomy_path.write_text("[]")
@@ -27,10 +29,22 @@ def test_each_file_that_will_not_read_is_found(instance):
         "state/migrations.jsonl",
         "state/directives.jsonl",
         "state/enrichment-ledger.jsonl",
+        "state/issue-reports.jsonl",
+        "state/exclusions.tsv",
         ".dex-engine-pin",
         "state/config.json",
         "state/taxonomy.json",
     ]
+
+
+def test_only_a_conflicts_markers_are_a_fault_in_the_exclusions(instance):
+    """Any other line reads as one, so a marker would be taken for the id of an item."""
+    (instance.state_dir / "exclusions.tsv").write_text(
+        "a-ab12cd\tgone\n<<<<<<< HEAD\nb-cd34ef\tgone\n=======\nb-cd34ef\tspam\n"
+        ">>>>>>> origin/main\nan old line with no reason\n========\n"
+    )
+    [found] = unreadable(instance)
+    assert [fault.partition(":")[0] for fault in found.faults] == ["line 2", "line 4", "line 6"]
 
 
 @pytest.mark.parametrize("written", [b"\xff\xfe", b"{"])

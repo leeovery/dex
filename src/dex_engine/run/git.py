@@ -13,7 +13,9 @@ instance's content, and is neither listed nor committed.
 """
 
 import contextlib
+import copy
 import datetime
+import hashlib
 import os
 import re
 import shutil
@@ -28,6 +30,7 @@ from enum import StrEnum
 from functools import cache, partial
 from pathlib import Path, PurePosixPath
 from types import FrameType
+from typing import Self
 
 from dex_engine.origin import origin_url
 
@@ -35,6 +38,7 @@ __all__ = [
     "Change",
     "Git",
     "GitError",
+    "Lfs",
     "Merge",
     "MergeOutcome",
     "PathState",
@@ -74,6 +78,14 @@ class Change:
     path: str
     state: PathState
     changed_at: datetime.datetime | None
+
+
+class Lfs(StrEnum):
+    """Whether git-lfs takes in the files this clone gives it."""
+
+    SET_UP = "set up"
+    UNSET = "on the machine, and not set up in the clone"
+    ABSENT = "not on the machine"
 
 
 class MergeOutcome(StrEnum):
@@ -216,9 +228,19 @@ _IDENTITY = re.compile(r"(.*) <(.*)> (\d+ [+-]\d+)")
 
 _UNMERGED = "still unmerged"
 _MARKED = "still holds conflict markers"
+_WHOLE = "for git-lfs, which is not set up here to take it in"
 _CONFLICT_BLOCK = re.compile(
     rb"^<{7}(?=[ \r\n]).*?^>{7}(?=[ \r\n]|\Z)[^\n]*", re.MULTILINE | re.DOTALL
 )
+_LFS_POINTER = b"version https://git-lfs"
+# As if no filter were set for the files git-lfs holds. One that names a
+# program that is not there fails whatever git command meets such a file.
+_NO_LFS_FILTER = {
+    "filter.lfs.clean": "",
+    "filter.lfs.smudge": "",
+    "filter.lfs.process": "",
+    "filter.lfs.required": "false",
+}
 # How much of a file git reads to call it binary.
 _BINARY_PROBE = 8000
 
@@ -248,6 +270,7 @@ class Git:
         self._now = now
         # The stop signals recorded so far, while a merge holds them back.
         self._held: list[int] | None = None
+        self._without_lfs = False
 
     # -- what is uncommitted -------------------------------------------------
 
@@ -297,13 +320,60 @@ class Git:
         """The paths a merge left in conflict that nobody has resolved."""
         return tuple(change.path for change in self.changes() if change.state is PathState.UNMERGED)
 
-    def conflict_marked(self, paths: Iterable[str]) -> tuple[str, ...]:
-        """Which of ``paths`` are text files that still hold a conflict's markers.
+    # -- git-lfs -------------------------------------------------------------
 
-        Only the opening and closing pair counts: ``=======`` alone is a
-        markdown heading's underline.
+    def lfs(self) -> Lfs:
+        """Whether git-lfs would take in a file committed now."""
+        if self._without_lfs or self._git(["lfs", "version"]).code != 0:
+            return Lfs.ABSENT
+        # A filter git is not told to require is one it does without when it fails.
+        required = self._query(["config", "--type=bool", "--get", "filter.lfs.required"])
+        filtered = self._config("filter.lfs.clean") and (required or "").strip() == "true"
+        return Lfs.SET_UP if filtered else Lfs.UNSET
+
+    def set_up_lfs(self) -> None:
+        """Set git-lfs up in this clone alone.
+
+        Raises:
+            GitError: It could not be, or not all of it.
         """
-        return tuple(path for path in paths if _blocks(_text(self._root / path)))
+        self._must(["lfs", "install", "--local"])
+
+    def without_lfs(self) -> Self:
+        """This repository as a machine with no git-lfs can still work on it.
+
+        A clone git-lfs was once set up in has its filter in the config and
+        its hooks in place, and each fails there, whatever it is asked.
+        """
+        other = copy.copy(self)
+        other._without_lfs = True  # noqa: SLF001 — its own class
+        return other
+
+    def stored_whole(self, paths: Iterable[str]) -> frozenset[str]:
+        """Which of ``paths`` are git-lfs's to hold, and would be committed whole as things stand.
+
+        A file that is a pointer already goes in as one, whatever is set up.
+        """
+        whole = {path for path in self.for_lfs(paths) if _is_whole(self._root / path)}
+        return frozenset() if not whole or self.lfs() is Lfs.SET_UP else frozenset(whole)
+
+    def for_lfs(self, paths: Iterable[str]) -> list[str]:
+        """Those of ``paths`` the instance's attributes give git-lfs to hold."""
+        asked = _nul_joined(paths)
+        if not asked:
+            return []
+        fields = _nul_split(self._must(["check-attr", "-z", "--stdin", "filter"], stdin=asked))
+        return [path for path, _, value in zip(*(iter(fields),) * 3, strict=True) if value == "lfs"]
+
+    def unstage(self, paths: Collection[str]) -> None:
+        """Put the index back to HEAD's version of ``paths``, each left as it is on disk."""
+        if paths:
+            self._must(["reset", "--quiet", *_FROM_STDIN], stdin=_literals(paths))
+
+    def _refuse_whole(self, paths: Iterable[str]) -> None:
+        whole = self.stored_whole(paths)
+        if whole:
+            raise GitError("commit", f"{_WHOLE}: {', '.join(sorted(whole))}")
 
     # -- committing ----------------------------------------------------------
 
@@ -312,7 +382,8 @@ class Git:
 
         A path may be a directory, or one that is gone, whose deletion is
         committed; :meth:`changes` given the same paths lists what goes in.
-        Whatever else is staged or changed stays as it is.
+        Whatever else is staged or changed stays as it is. Nothing git-lfs is
+        to hold goes in but as its pointer: history keeps a video for good.
 
         Args:
             message: The commit message.
@@ -322,8 +393,9 @@ class Git:
             The new commit, or ``None`` when there was nothing to commit.
 
         Raises:
-            GitError: A merge is in progress, a path is unmerged, or git or a
-                hook refused.
+            GitError: A merge is in progress, a path is unmerged, one would be
+                committed whole that is for git-lfs (:meth:`stored_whole`), or
+                git or a hook refused.
         """
         if self.merging():
             raise GitError("commit", "a merge is in progress, and is finished on its own")
@@ -333,17 +405,15 @@ class Git:
         if unmerged:
             raise GitError("commit", f"still unmerged: {', '.join(unmerged)}")
         gone = [change.path for change in changes if change.state is PathState.DELETED]
-        self._stage(
-            [change.path for change in changes if change.state is not PathState.DELETED], gone
-        )
+        present = [change.path for change in changes if change.state is not PathState.DELETED]
+        self._refuse_whole(present)
+        self._stage(present, gone)
         if asked is None:
             return self._commit_index(message)
         return self._commit_only(message, {change.path for change in changes}, gone)
 
     def _commit_index(self, message: str) -> str | None:
-        links = [path for path, mode in self._staged().items() if mode == _LINK_MODE]
-        if links:
-            self._must(["reset", "--quiet", *_FROM_STDIN], stdin=_literals(links))
+        self.unstage([path for path, mode in self._staged().items() if mode == _LINK_MODE])
         return self._commit(message) if self._staged() else None
 
     def _commit_only(self, message: str, paths: set[str], gone: Collection[str]) -> str | None:
@@ -389,6 +459,17 @@ class Git:
         for how, paths in ((["--force-remove"], gone), (["--add", "--remove"], present)):
             if paths:
                 self._must(["update-index", *how, "-z", "--stdin"], stdin=_nul_joined(paths))
+        self._stage_as_pointers(present)
+
+    def _stage_as_pointers(self, staged: Iterable[str]) -> None:
+        """Stage afresh those of ``staged`` that git-lfs holds, where it is set up.
+
+        Git keeps what it has staged of a file unchanged on disk since, so
+        one staged before git-lfs was set up would go in whole.
+        """
+        for_lfs = self.for_lfs(staged)
+        if for_lfs and self.lfs() is Lfs.SET_UP:
+            self._must(["add", "--renormalize", *_FROM_STDIN], stdin=_literals(for_lfs))
 
     def _staged(self) -> dict[str, str]:
         """Each path whose index entry differs from HEAD, and the mode staged for it."""
@@ -437,7 +518,8 @@ class Git:
     def finish_merge(self, message: str, resolved: Iterable[str]) -> str:
         """Commit the merge in progress, with the ``resolved`` paths as they are on disk.
 
-        Git commits a merge whole, so whatever else is staged goes with it.
+        Git commits a merge whole, so whatever else is staged goes with it,
+        but for a file that would go in whole and is for git-lfs.
 
         Args:
             message: The commit message.
@@ -449,9 +531,10 @@ class Git:
             The merge commit.
 
         Raises:
-            GitError: No merge is in progress, a path is still unmerged or
-                still holds conflict markers, or a hook refused. Nothing in
-                conflict was staged as settled.
+            GitError: No merge is in progress, a path is still unmerged, still
+                holds conflict markers or would be committed whole that is for
+                git-lfs, or a hook refused. Nothing in conflict was staged as
+                settled.
         """
         if not self.merging():
             raise GitError("commit", "no merge is in progress")
@@ -459,7 +542,20 @@ class Git:
         self._refuse_unsettled(settled)
         there = {path for path in settled if os.path.lexists(self._root / path)}
         self._stage(there, [path for path in settled if path not in there])
+        added = [
+            path
+            for path in self._staged_beside_the_merge()
+            if path not in settled and os.path.lexists(self._root / path)
+        ]
+        self.unstage(self.stored_whole(added))
+        self._stage_as_pointers(added)
         return self._commit(message)
+
+    def _staged_beside_the_merge(self) -> list[str]:
+        """The files staged that are as neither side of the merge in progress has them."""
+        listing = ["diff-index", "--cached", "-z", "--name-only", "--diff-filter=d"]
+        ours, theirs = (_nul_split(self._must([*listing, side])) for side in ("HEAD", "MERGE_HEAD"))
+        return sorted({*ours} & {*theirs})
 
     def unsettled(self, resolved: Collection[str]) -> dict[str, str]:
         """What still keeps the merge in progress from being finished: each path, and why.
@@ -467,7 +563,8 @@ class Git:
         ``resolved`` are the paths settled on disk, as :meth:`finish_merge`
         takes them.
         """
-        found = {path: _UNMERGED for path in self.unmerged() if path not in resolved}
+        found = dict.fromkeys(self.stored_whole(resolved), _WHOLE)
+        found |= {path: _UNMERGED for path in self.unmerged() if path not in resolved}
         for path, quoted in self._quoted().items():
             content = _text(self._root / path) if path in resolved else self._blob(f":0:{path}")
             if not _blocks(content) <= quoted:
@@ -491,11 +588,33 @@ class Git:
                 held.append(path)
         return tuple(held)
 
+    def in_conflict(self) -> dict[str, tuple[str, ...]]:
+        """Each path whatever stopped part way left in conflict, staged since or not.
+
+        With each a mark of every conflict it quotes, for :meth:`still_marked`
+        to know them by once git has forgotten there was one.
+        """
+        return {
+            path: tuple(sorted(map(_mark_of, quoted))) for path, quoted in self._quoted().items()
+        }
+
+    def still_marked(self, quoted: Mapping[str, Collection[str]]) -> tuple[str, ...]:
+        """Which files hold a conflict's markers, but for those ``quoted`` says each quotes.
+
+        Only the opening and closing pair counts: ``=======`` alone is a
+        markdown heading's underline.
+        """
+        return tuple(
+            path
+            for path, marks in quoted.items()
+            if not {_mark_of(block) for block in _blocks(_text(self._root / path))} <= {*marks}
+        )
+
     def _refuse_unsettled(self, settled: Collection[str]) -> None:
         found = self.unsettled(settled)
         problems = [
             f"{problem}: {', '.join(path for path, why in found.items() if why == problem)}"
-            for problem in (_UNMERGED, _MARKED)
+            for problem in (_UNMERGED, _MARKED, _WHOLE)
             if problem in found.values()
         ]
         if problems:
@@ -851,10 +970,11 @@ class Git:
                 a rule on the branch.
         """
         upstream = self._upstream()
+        push = ["push", "--porcelain", "--no-follow-tags"]
+        if self._without_lfs and self._held_up_for_nothing(upstream.tracking):
+            push.append("--no-verify")
         try:
-            done = self._git(
-                ["push", "--porcelain", "--no-follow-tags", upstream.remote, f"HEAD:{upstream.ref}"]
-            )
+            done = self._git([*push, upstream.remote, f"HEAD:{upstream.ref}"])
         except _CutShortError as e:
             return Push(outcome=PushOutcome.UNREACHABLE, said=e.said)
         if done.code == 0:
@@ -866,6 +986,21 @@ class Git:
         if by == "rejected" or reason.startswith(_OVERTAKEN):
             return Push(outcome=PushOutcome.MOVED, said=done.said)
         raise GitError("push", done.said)
+
+    def _held_up_for_nothing(self, tracking: str) -> bool:
+        """Whether git-lfs's own hook would stop a push that holds nothing of git-lfs's.
+
+        The hook sends the files the pointers stand for, and fails with no
+        git-lfs to run. A commit that adds one must wait for it: the origin
+        would have a pointer to nothing.
+        """
+        hook = self._root / self._must(["rev-parse", "--git-path", "hooks/pre-push"]).strip()
+        if b"git lfs pre-push" not in _text(hook):
+            return False
+        since = [f"^{tracking}"] if self._commit_at(tracking) else []
+        adding = ["log", "-z", "--format=", "--name-only", "--no-renames", "--diff-filter=d"]
+        added = _nul_split(self._must([*adding, "HEAD", *since, "--"]))
+        return not self.for_lfs({path for path in added if path})
 
     def unpushed(self) -> bool:
         """Whether there are commits here the last fetch or push did not see on the origin.
@@ -988,6 +1123,8 @@ class Git:
         """
         limit = _LONG_LIMIT if limit is None else limit
         env = {**os.environ, **_UNATTENDED, **(env or {})}
+        if self._without_lfs:
+            env |= _configured(_NO_LFS_FILTER, after=int(env.get("GIT_CONFIG_COUNT") or 0))
         run = partial(self._run, args, stdin=stdin, limit=limit, env=env, heed=heed)
         done = run()
         for _ in range(_LOCK_RETRIES):
@@ -1067,6 +1204,14 @@ _UNATTENDED = {
     # Git's messages are read here, in English.
     "LC_ALL": "C",
 }
+
+
+def _configured(config: Mapping[str, str], *, after: int) -> dict[str, str]:
+    """The environment that sets ``config`` for git, ``after`` as many settings as it has."""
+    env = {"GIT_CONFIG_COUNT": str(after + len(config))}
+    for place, (key, value) in enumerate(config.items(), start=after):
+        env |= {f"GIT_CONFIG_KEY_{place}": key, f"GIT_CONFIG_VALUE_{place}": value}
+    return env
 
 
 @contextlib.contextmanager
@@ -1164,6 +1309,17 @@ def _starts(path: Path, whole: bytes) -> bool:
     with path.open("rb") as f:
         here = f.read(len(whole))
     return len(here) < len(whole) and whole.startswith(here)
+
+
+def _is_whole(path: Path) -> bool:
+    """Whether ``path`` is a file of its own content, and not the pointer git-lfs commits for it.
+
+    Git stores a link as a link, and git-lfs an empty file as it is.
+    """
+    if not _is_file(path) or not path.stat().st_size:
+        return False
+    with path.open("rb") as file:
+        return file.read(len(_LFS_POINTER)) != _LFS_POINTER
 
 
 def _naming(what: str, paths: Collection[str]) -> str:
@@ -1277,3 +1433,7 @@ def _text(path: Path) -> bytes:
 def _blocks(content: bytes) -> set[bytes]:
     """Each run of ``content`` from a conflict's opening marker to its closing one."""
     return set(_CONFLICT_BLOCK.findall(content))
+
+
+def _mark_of(block: bytes) -> str:
+    return hashlib.sha1(block).hexdigest()[:12]  # noqa: S324 — a change key, not a security context

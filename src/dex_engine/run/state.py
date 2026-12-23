@@ -14,7 +14,7 @@ from pathlib import Path
 from dex_engine import corpus, directives, instance_map, migrations, numbered_log
 from dex_engine.lint import digest_fault
 from dex_engine.pin import PIN_FILE, read_pin
-from dex_engine.pipeline import ledger
+from dex_engine.pipeline import issues, ledger
 from dex_engine.pipeline.types import Config, Instance
 from dex_engine.sync import check_pin
 
@@ -36,6 +36,8 @@ def unreadable(instance: Instance) -> tuple[Unreadable, ...]:
         (directives.log_path(instance.root), numbered_log.number_in),
         (instance.ledger_path, ledger.from_line),
         (instance.passes_path, _object),
+        (instance.state_dir / issues.MEMORY_FILE, _object),
+        (instance.state_dir / "exclusions.tsv", _no_marker),
     )
     whole: tuple[tuple[Path, Callable[[Path], object]], ...] = (
         (instance.root / PIN_FILE, _pin),
@@ -103,6 +105,15 @@ def _pin(path: Path) -> None:
     pin = read_pin(path.parent)
     if pin is not None:
         check_pin(pin)
+
+
+# Every line but these reads as an exclusion, so a merge's markers would pass for some.
+_CONFLICT_MARKER = re.compile(r"(?:<{7}|={7}|>{7})(?: |$)")
+
+
+def _no_marker(line: str) -> None:
+    if _CONFLICT_MARKER.match(line):
+        raise ValueError(f"a conflict's marker, left by a merge nobody settled: {line!r}")
 
 
 def _object(line: str) -> dict[str, object]:

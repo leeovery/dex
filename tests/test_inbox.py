@@ -202,7 +202,6 @@ class TestMaterialize:
         gh.assets = []
         [failure] = [one for one in reconcile(instance, gh.seams()).failures if one.capture]
         assert (failure.lost, failure.missing) == (why == "lost", why == "missing")
-        assert failure.unstaged == (github.get("lfs_ok") is False)
 
     def test_a_file_its_release_still_lists_is_not_missing(self, instance):
         write_capture(instance)

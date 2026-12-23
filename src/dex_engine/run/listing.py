@@ -1,11 +1,13 @@
 """Everything an instance owes, read off the state on disk: what a session does, and what waits.
 
-Whatever an item is held up by, it is in one or the other. An item that is
-in neither is one nobody would ever write up, with nothing saying so.
+Whatever an item is held up by, it is in one or the other, or is named with
+the sources of it that were looked at and left. An item that is nowhere is
+one nobody would ever write up, with nothing saying so.
 """
 
 import datetime
 from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -14,18 +16,20 @@ from dex_engine.pipeline.ownership import unit_owners
 from dex_engine.pipeline.results import ParkedUnit, RunResult, needs_you
 from dex_engine.pipeline.run import (
     RunContext,
+    digest_orphans,
     digested_items,
     is_resting,
     items_owing_work,
+    items_with_a_landing,
     status_result,
 )
 from dex_engine.pipeline.types import Config, Instance, LedgerEntry, Status
-from dex_engine.run import jobs, memory
+from dex_engine.run import handover, jobs, memory
 from dex_engine.run.jobs import Job, JobKind
 from dex_engine.run.memory import HandedItem, Memory
 from dex_engine.run.writeup import WriteUps
 
-__all__ = ["Left", "Wait", "what_is_left"]
+__all__ = ["Left", "Unread", "Wait", "what_is_left"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -37,12 +41,21 @@ class Wait:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class Unread:
+    """An item nobody could read anything of, and its sources a session looked at and left."""
+
+    item: str
+    urls: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class Left:
     """What an instance owes: the jobs only a session can do, and what waits on something else.
 
     ``writing`` are the items whose write-up is due and not finished, and
     ``held`` the items a source, or a file that won't read, holds up.
-    ``judged`` are the parked sources that stood before runs were
+    ``unread`` are those of them held up for good, by sources that were looked
+    at and left. ``judged`` are the parked sources that stood before runs were
     remembered: sessions looked at every one, every day, until then.
     """
 
@@ -50,6 +63,7 @@ class Left:
     waits: tuple[Wait, ...] = ()
     writing: tuple[HandedItem, ...] = ()
     held: frozenset[str] = frozenset()
+    unread: tuple[Unread, ...] = ()
     judged: tuple[memory.Job, ...] = ()
 
 
@@ -59,24 +73,34 @@ def what_is_left(context: RunContext, enriched: RunResult, remembered: Memory) -
     An item an earlier pass listed is owed until each step of its write-up
     is done. One no pass has listed owes only its digest, because items
     written up before the other steps were recorded have no record of them.
+
+    A source looked at and left holds no item back, so one is written up
+    from whatever else of it landed. One of which nothing did is not: a
+    lens verdict on what nobody could read would only drop it.
     """
-    instance = context.instance
+    instance, config = context.instance, context.config
     entries = ledger.load(instance.ledger_path)
     owners = unit_owners(instance.root, entries, context.drivers)
     standing = status_result(context)
-    owing = items_owing_work(instance, entries, owners, context.config)
+    parked = jobs.parked(standing.parked)
+    judged = _judged_before(remembered.begun, parked, entries)
+    left = _units_of(parked, {*handover.looked_at(remembered), *judged}, entries)
+    owing = items_owing_work(instance, entries, owners, config, left.keys())
+    # Of these only sources that were left are outstanding.
+    freed = items_owing_work(instance, entries, owners, config) - owing
+    unread = freed - items_with_a_landing(instance, owners)
     # Nothing can be written up from an item file that won't read, and
     # mending it is a job of its own.
-    held = owing | {Path(file["path"]).stem for file in enriched.broken}
-    undigested = {*standing.orphans, *_undigested(instance)} - held
-    steps = WriteUps.read(instance, context.config)
+    held = owing | unread | {Path(file["path"]).stem for file in enriched.broken}
+    never = _undigested(instance)
+    undigested = {*digest_orphans(instance, config, left.keys()), *never} - held
+    steps = WriteUps.read(instance, config, left.keys())
     changed = {item["id"] for item in enriched.items}
     writing = {item.item: item for item in _unfinished(steps, remembered.writing, held)}
     for item in undigested | changed:
         # One digested since it fell due, and owing another, has fallen due afresh.
         if item in changed or item not in writing or not steps.lacks_digest(writing[item]):
             writing[item] = steps.due_now(item)
-    parked = jobs.parked(standing.parked)
     return Left(
         jobs=(
             *jobs.write_ups(
@@ -90,11 +114,33 @@ def what_is_left(context: RunContext, enriched: RunResult, remembered: Memory) -
             *jobs.undescribed(standing.undescribed),
             *(jobs.unreadable_item(file) for file in enriched.broken),
         ),
-        waits=_waits(standing.parked, entries, context.config),
+        waits=_waits(standing.parked, entries, config),
         writing=tuple(writing[item] for item in sorted(writing)),
         held=frozenset(held),
-        judged=_judged_before(remembered.begun, parked, entries),
+        unread=tuple(
+            Unread(item=item, urls=_sources_of(item, left, owners))
+            for item in sorted(unread & never)
+        ),
+        judged=judged,
     )
+
+
+def _units_of(
+    parked: Iterable[Job], left: AbstractSet[memory.Job], entries: Mapping[str, LedgerEntry]
+) -> dict[str, str]:
+    """The url of each unit whose job is one of those ``left``, by the unit's hash."""
+    urls = {
+        job.subject
+        for job in parked
+        if job.kind is JobKind.PARKED and left >= {*jobs.as_remembered(job)}
+    }
+    return {entry.hash: entry.url for entry in entries.values() if entry.url in urls}
+
+
+def _sources_of(
+    item: str, left: Mapping[str, str], owners: Mapping[str, tuple[str, ...]]
+) -> tuple[str, ...]:
+    return tuple(url for unit, url in left.items() if item in owners.get(unit, ()))
 
 
 def _unfinished(
@@ -124,7 +170,7 @@ def _judged_before(
     )
 
 
-def _undigested(instance: Instance) -> Collection[str]:
+def _undigested(instance: Instance) -> set[str]:
     """The items never written up, whatever became of their sources."""
     live = {path.stem for path in instance.corpus_dir.glob("*/*.md")}
     return live - digested_items(instance, live)
