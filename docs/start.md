@@ -168,7 +168,9 @@ environment. The task:
   task → Edit → the Folder field sits below the prompt → set it to
   `{instance}` → save. A task the owner filled in by hand already has
   the right folder.
-- Then have the owner Run now once, answering permission prompts with
+- However it was made, its permission mode has to be Auto: a run in any
+  other stalls at the first command nobody has approved, with nobody there.
+- Then have the owner Run now once, answering any permission prompt with
   "always allow", so scheduled firings never stall on approval.
 - Local tasks fire only while the app is open and the machine awake; a
   missed schedule catches up once on wake. Captures wait in the inbox

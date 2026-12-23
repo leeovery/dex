@@ -240,9 +240,11 @@ the engine stays unaware of which ones exist.
   deterministically; the ledger is the work queue and `dex-run`'s report is
   the session's work list, which `dex-run --done` commits, checks and renews
   until nothing is left. A job is worked out from the state on disk at every
-  pass, never remembered, so what a dead session left is listed again. Understanding — describing media, digesting,
-  placing, writing wiki pages — is Claude's job, specified in the synced
-  skills. State-bearing reports render through surfaces, never
+  pass, so what a dead session left is listed again; `cache/run.json` holds
+  only what no file says, such as which steps of a write-up were seen
+  missing and how often a job was tried, and a machine may lose it.
+  Understanding — describing media, digesting, placing, writing wiki pages —
+  is Claude's job, specified in the synced skills. State-bearing reports render through surfaces, never
   hand-drawn; the one hand-composed report is a session's closing
   summary to the owner — free-form by design, its required content
   fixed by the dex-run skill.
