@@ -98,5 +98,5 @@ jobs:
 
       - run: uv sync
 
-      - name: pytest -m "not live" -n auto
-        run: uv run --no-sync pytest -m "not live" -n auto
+      - name: pytest -m "not live" -n auto --dist worksteal
+        run: uv run --no-sync pytest -m "not live" -n auto --dist worksteal
