@@ -102,3 +102,33 @@ def test_one_with_a_merge_half_done_is_in_its_place_all_the_same(root, own_git):
         own_git(root, "merge", "-q", "tidying")
     assert astray(Git(root), root)[0] == "a merge was started and not finished"
     assert not misplaced(Git(root), root)
+
+
+def test_one_half_way_through_a_merge_on_another_branch_the_origin_has_is_misplaced(root, own_git):
+    own_git(root, "push", "-q", "origin", "main", "main:laptop")
+    own_git(root, "checkout", "-q", "-b", "laptop")
+    here = (root / ".git" / "refs" / "heads" / "laptop").read_text()
+    (root / ".git" / "MERGE_HEAD").write_text(here)
+    assert Git(root).merging()
+    assert misplaced(Git(root), root)
+    own_git(root, "symbolic-ref", "HEAD", "refs/heads/main")
+    assert not misplaced(Git(root), root)
+    own_git(root, "remote", "remove", "origin")
+    own_git(root, "symbolic-ref", "HEAD", "refs/heads/laptop")
+    assert not misplaced(Git(root), root)
+
+
+@pytest.mark.parametrize("backend", ["--merge", "--apply"])
+def test_a_rebase_not_finished_is_named_with_its_branch(root, own_git, backend):
+    (root / "lens.md").write_text("First.\n")
+    own_git(root, "add", "-A")
+    own_git(root, "commit", "-q", "-m", "a lens")
+    own_git(root, "checkout", "-q", "-b", "tidying")
+    (root / "lens.md").write_text("Tidied.\n")
+    own_git(root, "commit", "-q", "-a", "-m", "tidied")
+    own_git(root, "checkout", "-q", "main")
+    (root / "lens.md").write_text("Since.\n")
+    own_git(root, "commit", "-q", "-a", "-m", "since")
+    with pytest.raises(Exception, match="rebase"):
+        own_git(root, "rebase", backend, "main", "tidying")
+    assert astray(Git(root), root) == ("a rebase of `tidying` was started and not finished",)

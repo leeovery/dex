@@ -91,6 +91,12 @@ def test_words_that_are_not_the_engines_own_are_never_filed(tmp_path, remembered
     assert gh.calls == []
 
 
+def test_one_never_filed_keeps_no_other_from_it(tmp_path):
+    gh = FakeGh()
+    file(tmp_path, gh, unfinished(JobKind.DIRECTIVE), unfinished())
+    assert len(gh.of("create")) == 1
+
+
 def test_the_rejectors_stand_in_the_way_of_whatever_is_filed(tmp_path):
     gh = FakeGh()
     leaking = Observation(
