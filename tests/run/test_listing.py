@@ -64,6 +64,7 @@ STATES: dict[str, dict[str, object]] = {
     "manual": {**PAGE, "status": Status.MANUAL, "reason": "a paywall"},
     "manual-media": {**MEDIA, "status": Status.MANUAL, "reason": "too big"},
     "dead": {**PAGE, "status": Status.DEAD, "reason": "gone"},
+    "page-lost": {**PAGE, "status": Status.DEAD, "reason": "gone", "rerun": True},
     "skipped": {**PAGE, "status": Status.SKIPPED, "reason": "ruled out"},
     "capped": {**PAGE, "status": Status.SKIPPED, "reason": "over", "cap": Cap.URL_REQUESTED},
     "done": {**PAGE, "status": Status.DONE},
@@ -71,7 +72,9 @@ STATES: dict[str, dict[str, object]] = {
 }
 RESTS = {"queued-media", "blocked-media", "error-media"}
 LANDED = {"done", "done-media"}
-CLOSED = {"dead", "skipped", "capped"} | LANDED
+CLOSED = {"dead", "page-lost", "skipped", "capped"} | LANDED
+# What makes a digest from before it out of date.
+CHANGED = LANDED | {"page-lost"}
 # What a session may look at and leave as it is.
 TO_JUDGE = {"manual", "manual-media", "blocked-for-good"}
 
@@ -144,9 +147,8 @@ def add_unit(instance: Instance, item: str, url: str, **state: object) -> None:
             item=item,
             engine="0.2.0",
             date=TODAY,
-            at=NOW,
             path=path,
-            **state,  # ty: ignore[invalid-argument-type]
+            **{"at": NOW, **state},  # ty: ignore[invalid-argument-type]
         ),
     )
 
@@ -252,6 +254,52 @@ def test_nor_is_one_forgotten_once_what_is_parked_was_looked_at_and_left(
             } == set(details), mix
 
 
+def digest(instance: Instance, item: str, at: datetime.datetime = NOW) -> None:
+    ctx = make_ctx(instance, FakeDriver(), today=at.date, now=lambda: at)
+    payload = {"id": item, "signal": "high", "topics": ["renewals"], "facts": ["Slips."]}
+    instance.cache_dir.mkdir(exist_ok=True)
+    (instance.cache_dir / "digest.json").write_text(json.dumps(payload))
+    item_digest(instance.cache_dir / "digest.json", ctx=ctx)
+
+
+def place(instance: Instance, *items: str, topic: str = "renewals") -> None:
+    """Have the taxonomy record these items, and no other."""
+    topics = {topic: {"items": list(items)}}
+    instance.taxonomy_path.write_text(json.dumps({"topics": topics, "entities": {}}))
+
+
+@pytest.mark.parametrize("hold", [hold_nothing, lose_a_photo])
+@pytest.mark.parametrize("whole", [False, True])
+@pytest.mark.parametrize("were_left", [False, True])
+def test_one_digested_is_a_job_once_it_is_owed_again_whatever_there_is_of_it_to_read(
+    instance, items, were_left, whole, hold
+):
+    """A change since its digest makes it owed, and so does the rest of a write-up undone."""
+    hold(instance, items)
+    for item in items:
+        digest(instance, item, NOW - ONE_DAY)
+        if whole:
+            record_pass(make_ctx(instance, FakeDriver()), item, "wiki")
+    placed = "2026-08-18-another-ffffff"
+    add_item(instance, placed)
+    digest(instance, placed)
+    place(instance, placed, *(items if whole else ()))
+    before = left(instance, media=MediaFetch.LEAD, provider=False)
+    remembered = Memory(left=looked_at(before) if were_left else ())
+    found = left(instance, media=MediaFetch.LEAD, provider=False, remembered=remembered)
+    write_ups = subjects(found, JobKind.WRITE_UP)
+    said = subjects(found, JobKind.PARKED, JobKind.READ) | {
+        url for wait in found.waits for url in wait.urls
+    }
+    settled = CLOSED | (TO_JUDGE if were_left else set())
+    for item, mix in items.items():
+        in_the_way = {url_of(item, place) for place, name in enumerate(mix) if name not in settled}
+        assert in_the_way <= said, mix
+        owed = not whole or CHANGED.intersection(mix)
+        assert (item in write_ups) == bool(owed and not in_the_way), mix
+    assert found.unread == ()
+
+
 class TestASourceLeft:
     """An item whose page landed, and led its session to another that never came."""
 
@@ -307,13 +355,24 @@ class TestASourceLeft:
         assert found.unread == (Unread(item=self.ITEM, urls=(self.LINK,)),)
         assert found.held == {self.ITEM}
 
+    def test_is_told_of_where_the_item_was_digested_and_has_lost_its_only_page_since(self, item):
+        """Its digest states what is gone, and only another can say so."""
+        digest(item, self.ITEM)
+        place(item, self.ITEM)
+        record_pass(make_ctx(item, FakeDriver()), self.ITEM, "wiki")
+        shutil.rmtree(item.enrichment_dir / self.ITEM)
+        add_unit(item, self.ITEM, self.HOME, **STATES["page-lost"], at=NOW + ONE_DAY)
+        found = self.found(item, *looked_at(self.found(item)))
+        [write_up] = [job for job in found.jobs if job.kind is JobKind.WRITE_UP]
+        assert Missing.DIGEST in write_up.missing
+        assert (found.held, found.unread) == (frozenset(), ())
+        assert f"could not be read, which the digest is to say: {self.LINK} (a paywall)" in (
+            write_up.rows[0].get("details", [])
+        )
+
     def test_leaves_the_item_digested_as_any_other_is(self, item):
         """Nothing of the verb's minds that a source of the item never came."""
-        ctx = make_ctx(item, FakeDriver())
-        payload = {"id": self.ITEM, "signal": "high", "topics": ["renewals"], "facts": ["Slips."]}
-        item.cache_dir.mkdir(exist_ok=True)
-        (item.cache_dir / "digest.json").write_text(json.dumps(payload))
-        item_digest(item.cache_dir / "digest.json", ctx=ctx)
+        digest(item, self.ITEM)
         assert self.found(item, *looked_at(self.found(item))).writing == ()
 
 
@@ -350,8 +409,77 @@ def test_one_with_no_retry_left_is_for_a_session_and_waits_on_nothing(instance, 
     assert not any(url_of(item, 0) in wait.urls for wait in found.waits)
 
 
+class TestAWriteUpNoPassListed:
+    """One whose digest went in and nothing after it: its session died there."""
+
+    ITEM = "2026-08-18-renewals-slip-ab12cd"
+    PLACED = "2026-08-18-invoices-go-out-late-cd34ef"
+
+    @pytest.fixture
+    def digested(self, instance: Instance) -> Instance:
+        for item in (self.ITEM, self.PLACED):
+            add_item(instance, item)
+            digest(instance, item)
+        place(instance, self.PLACED)
+        return instance
+
+    @staticmethod
+    def found(instance: Instance, *, writing: tuple[HandedItem, ...] = ()) -> Left:
+        return what_is_left(make_ctx(instance, FakeDriver()), NOTHING_NEW, Memory(writing=writing))
+
+    def test_owes_the_rest_of_it(self, digested):
+        found = self.found(digested)
+        [job] = found.jobs
+        assert (job.kind, job.subject) == (JobKind.WRITE_UP, self.ITEM)
+        assert job.missing == (Missing.PLACE, Missing.WIKI)
+        assert job.rows[0].get("details") == [
+            "its digest is in, and the rest of its write-up is not"
+        ]
+
+    def test_is_remembered_until_the_last_step(self, digested):
+        writing = self.found(digested).writing
+        place(digested, self.ITEM, self.PLACED)
+        assert self.found(digested).jobs == ()  # with no memory, this much is as good as whole
+        [job] = self.found(digested, writing=writing).jobs
+        assert job.missing == (Missing.WIKI,)
+        record_pass(make_ctx(digested, FakeDriver()), self.ITEM, "wiki")
+        assert self.found(digested, writing=writing) == Left()
+
+    def test_owes_no_other_digest_where_no_pass_records_the_one_it_has(self, digested):
+        digested.passes_path.unlink()
+        [job] = self.found(digested).jobs
+        assert job.missing == (Missing.PLACE, Missing.WIKI)
+
+    @pytest.mark.parametrize("topic", ["renewals", "uncategorized-shares"])
+    def test_is_whole_once_any_topic_records_it(self, digested, topic):
+        """Those written up before a wiki pass was recorded have a place and nothing else."""
+        place(digested, self.ITEM, self.PLACED, topic=topic)
+        assert self.found(digested) == Left()
+
+    def test_is_whole_once_a_wiki_pass_does(self, digested):
+        record_pass(make_ctx(digested, FakeDriver()), self.ITEM, "wiki")
+        assert self.found(digested) == Left()
+
+    def test_is_whole_where_a_topic_records_it_by_an_id_it_had(self, digested):
+        place(digested, "2026-08-18-renewals-ab12cd", self.PLACED)
+        assert self.found(digested) == Left()
+
+    @pytest.mark.parametrize("taxonomy", [None, {}, {"topics": {"renewals": {"items": []}}}])
+    def test_is_never_told_from_a_taxonomy_that_records_no_item(self, digested, taxonomy):
+        """That of an instance from before it had one: nothing in it was ever placed."""
+        digested.taxonomy_path.unlink()
+        if taxonomy is not None:
+            digested.taxonomy_path.write_text(json.dumps(taxonomy))
+        assert self.found(digested) == Left()
+
+    def test_is_never_told_from_one_that_will_not_read(self, digested):
+        digested.taxonomy_path.write_text("{torn")
+        with pytest.raises(ValueError, match=r"taxonomy\.json"):
+            self.found(digested)
+
+
 class TestAWriteUpListedBefore:
-    """One no pass has listed owes its digest alone: it may predate the other steps' records."""
+    """One no pass has listed may predate the records of its other steps, and owes its digest."""
 
     ITEM = "2026-08-18-renewals-slip-ab12cd"
     DUE = HandedItem(item=ITEM, digests=0, wikis=0)
@@ -359,15 +487,8 @@ class TestAWriteUpListedBefore:
     @pytest.fixture
     def digested(self, instance: Instance) -> Instance:
         add_item(instance, self.ITEM)
-        self.digest(instance)
+        digest(instance, self.ITEM)
         return instance
-
-    def digest(self, instance: Instance) -> None:
-        ctx = make_ctx(instance, FakeDriver())
-        payload = {"id": self.ITEM, "signal": "high", "topics": ["renewals"], "facts": ["Slips."]}
-        instance.cache_dir.mkdir(exist_ok=True)
-        (instance.cache_dir / "digest.json").write_text(json.dumps(payload))
-        item_digest(instance.cache_dir / "digest.json", ctx=ctx)
 
     @staticmethod
     def found(instance: Instance, *writing: HandedItem, named: tuple[str, ...] = ()) -> Left:
@@ -383,8 +504,7 @@ class TestAWriteUpListedBefore:
 
     def test_is_forgotten_once_it_is_whole(self, digested):
         record_pass(make_ctx(digested, FakeDriver()), self.ITEM, "wiki")
-        topics = {"renewals": {"items": [self.ITEM]}}
-        digested.taxonomy_path.write_text(json.dumps({"topics": topics, "entities": {}}))
+        place(digested, self.ITEM)
         assert self.found(digested, self.DUE) == Left()
 
     def test_owes_another_digest_once_a_pass_changed_what_it_holds(self, digested):

@@ -17,14 +17,13 @@ from dex_engine.pipeline.results import ParkedUnit, RunResult, needs_you
 from dex_engine.pipeline.run import (
     RunContext,
     digest_orphans,
-    digested_items,
     is_resting,
     items_owing_work,
     status_result,
     units_owed,
     with_something_to_read,
 )
-from dex_engine.pipeline.types import Config, Instance, LedgerEntry, Status
+from dex_engine.pipeline.types import Config, LedgerEntry, Status
 from dex_engine.run import handover, jobs, memory
 from dex_engine.run.jobs import Job, JobKind
 from dex_engine.run.memory import HandedItem, Memory
@@ -72,13 +71,15 @@ def what_is_left(context: RunContext, enriched: RunResult, remembered: Memory) -
     """Read off the instance everything it owes, joined with what ``enriched`` changed.
 
     An item an earlier pass listed is owed until each step of its write-up
-    is done. One no pass has listed owes only its digest, because items
-    written up before the other steps were recorded have no record of them.
+    is done, and so is one with its digest alone. Any other owes only a
+    digest, because items written up before the other steps were recorded
+    have no record of them.
 
     A source looked at and left holds no item back, so one is written up
     from whatever else there is of it, and its job names what could not be
-    read. One with nothing but its note is not: a lens verdict on what
-    nobody could read would only drop it.
+    read. One never digested, with nothing but its note, is not: a lens
+    verdict on what nobody could read would only drop it. One with a digest
+    is, however little there is, since what it says may be there no longer.
     """
     instance, config = context.instance, context.config
     entries = ledger.load(instance.ledger_path)
@@ -93,17 +94,18 @@ def what_is_left(context: RunContext, enriched: RunResult, remembered: Memory) -
     )
     sources = _by_item(left, owners)
     owing = items_owing_work(instance, entries, owners, config, left.keys())
+    steps = WriteUps.read(instance, config, left.keys())
+    never = steps.live - steps.digested
     # Of these only sources that were left are outstanding.
-    freed = sources.keys() - owing
+    freed = (never & sources.keys()) - owing
     unread = freed - with_something_to_read(instance, freed, owners)
     # Nothing can be written up from an item file that won't read, and
     # mending it is a job of its own.
     held = owing | unread | {Path(file["path"]).stem for file in enriched.broken}
-    never = _undigested(instance)
     undigested = {*digest_orphans(instance, config, left.keys()), *never} - held
-    steps = WriteUps.read(instance, config, left.keys())
     changed = {item["id"] for item in enriched.items}
-    writing = {item.item: item for item in _unfinished(steps, remembered.writing, held)}
+    unfinished = _unfinished(steps, remembered.writing, held)
+    writing = {item.item: item for item in (*steps.part_written(), *unfinished)}
     for item in undigested | changed:
         # One digested since it fell due, and owing another, has fallen due afresh.
         if item in changed or item not in writing or not steps.lacks_digest(writing[item]):
@@ -127,7 +129,7 @@ def what_is_left(context: RunContext, enriched: RunResult, remembered: Memory) -
         held=frozenset(held),
         unread=tuple(
             Unread(item=item, urls=tuple(one.url for one in sources[item]))
-            for item in sorted(unread & never)
+            for item in sorted(unread)
         ),
         judged=judged,
     )
@@ -180,12 +182,6 @@ def _judged_before(
         if job.kind is JobKind.PARKED and job.subject not in since
         for one in jobs.as_remembered(job)
     )
-
-
-def _undigested(instance: Instance) -> set[str]:
-    """The items never written up, whatever became of their sources."""
-    live = {path.stem for path in instance.corpus_dir.glob("*/*.md")}
-    return live - digested_items(instance, live)
 
 
 def _waits(

@@ -30,7 +30,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import assert_never
+from typing import NamedTuple, assert_never
 
 from dex_engine import atomic, corpus
 from dex_engine.capabilities import Capabilities
@@ -3745,14 +3745,17 @@ def digest_orphans(
 
     Staleness is read from committed records, never file mtimes: git stamps
     every file at checkout, so on a second machine the whole tree carries
-    one mtime and staleness would be undetectable. The two are the item's
-    newest ``done`` ledger line and its digest pass record, both of which
-    travel in git. Within one day the instants each was written at decide
-    (:data:`_Moment`): a source that lands in the evening is news to a
-    digest drawn that morning. A ``done`` line that re-records an output as
-    it stood — a rerun re-fetched to identical content, a stored copy kept —
-    carries the day that output landed (:func:`ledger.stamp`), so it says
-    when the enrichment last changed, never when a rerun last looked.
+    one mtime and staleness would be undetectable. They are the item's
+    ``done`` ledger lines and its digest pass records, both of which travel
+    in git, and each line wants a digest from after it. The instants the two
+    were written at decide wherever both have one (:func:`_covers`): a
+    source that lands in the evening is news to a digest drawn that
+    morning. A ``done`` line that re-records an
+    output as it stood — a rerun re-fetched to identical content, a stored
+    copy kept — carries the day that output landed (:func:`ledger.stamp`),
+    so it says when the enrichment last changed and not when a rerun last
+    looked, but for one that looked again within a day or so of the landing.
+    Nothing tells that line from a landing, and it lists its item once more.
 
     An item still owing a unit is never listed, however long it has owed
     it. Such an item derives ``raw``, and a raw item is one the ingest
@@ -3798,7 +3801,7 @@ def digest_orphans(
     entries = _ledger_or_none(instance)
     owners = _unit_owners(instance, entries) if entries is not None else {}
     owing = items_owing_work(instance, entries, owners, config, left)
-    enriched_on = _last_enriched(entries, owners)
+    enriched_on = _enriched_on(entries, owners)
     live = {path.stem for path in instance.corpus_dir.glob("*/*.md")}
     recorded = digested_items(instance, live)
     digested_on = _digested_on(instance, live)
@@ -3835,12 +3838,11 @@ def digest_orphans(
         if item_id not in recorded or item_id in page_lost:
             orphans.append(item_id)
             continue
-        landed = enriched_on.get(item_id)
         digested = digested_on.get(item_id)
         # No moment on either side is no claim: enrichment written outside
         # the ledger (a media description) and digests older than the pass
         # record are facts about history, not staleness.
-        if landed is not None and digested is not None and digested < landed:
+        if digested and _any_since(enriched_on.get(item_id, ()), digested):
             orphans.append(item_id)
     return orphans
 
@@ -4094,21 +4096,35 @@ def _terminal_no_content_items(
     )
 
 
-# When something happened: its day, where the owner is, and within that the
-# instant it was written at.
-_Moment = tuple[datetime.date, datetime.datetime]
+class _Moment(NamedTuple):
+    """When something was recorded: the day its writer had, and the instant, if it says."""
 
-# What stands for an instant nobody wrote. A digest recorded without one is
-# taken to cover its whole day, as every one was before they carried it.
-_DAY_BEGINS = datetime.datetime.min.replace(tzinfo=datetime.UTC)
-_DAY_ENDS = datetime.datetime.max.replace(tzinfo=datetime.UTC)
+    day: datetime.date
+    at: datetime.datetime | None
+
+
+def _covers(digest: _Moment, change: _Moment) -> bool:
+    """Whether ``digest`` was drawn from an item with ``change`` already made to it.
+
+    The day is the writer's own, so days can put what two machines in
+    different zones recorded in the wrong order. They decide only where an
+    instant is missing, and a digest then covers the whole of its day.
+    """
+    if digest.at is None or change.at is None:
+        return digest.day >= change.day
+    return digest.at >= change.at
+
+
+def _any_since(changes: Iterable[_Moment], digests: Collection[_Moment]) -> bool:
+    """Whether no digest covers one of ``changes``."""
+    return any(not any(_covers(digest, change) for digest in digests) for change in changes)
 
 
 def _page_lost_since_digest(
     instance: Instance,
     entries: Mapping[str, LedgerEntry] | None,
     owners: Mapping[str, tuple[str, ...]],
-    digested_on: Mapping[str, _Moment],
+    digested_on: Mapping[str, Collection[_Moment]],
 ) -> set[str]:
     """The items a rerun took a fetched page from since their last digest pass.
 
@@ -4125,16 +4141,16 @@ def _page_lost_since_digest(
     Shared by the run report and the digest backstop, like
     :func:`_terminal_no_content_items`. An unreadable ledger claims nothing.
     """
-    lost = _newest(
-        (item_id, (entry.date, entry.at or _DAY_BEGINS))
+    lost = _by_item(
+        (item_id, _Moment(entry.date, entry.at))
         for entry in (entries or {}).values()
         if _took_its_page_away(instance, entry, owners)
         for item_id in owners.get(entry.hash, (entry.item,))
     )
     return {
         item_id
-        for item_id, moment in lost.items()
-        if item_id not in digested_on or digested_on[item_id] < moment
+        for item_id, moments in lost.items()
+        if _any_since(moments, digested_on.get(item_id, ()))
     }
 
 
@@ -4159,22 +4175,22 @@ def _took_its_page_away(
     return _landed_file(instance, _owner(entry, owners), page) is None
 
 
-def _newest(moments: Iterable[tuple[str, _Moment]]) -> dict[str, _Moment]:
-    newest: dict[str, _Moment] = {}
+def _by_item(moments: Iterable[tuple[str, _Moment]]) -> dict[str, list[_Moment]]:
+    each: dict[str, list[_Moment]] = {}
     for item_id, moment in moments:
-        newest[item_id] = max(newest.get(item_id, moment), moment)
-    return newest
+        each.setdefault(item_id, []).append(moment)
+    return each
 
 
-def _last_enriched(
+def _enriched_on(
     entries: dict[str, LedgerEntry] | None, owners: Mapping[str, tuple[str, ...]]
-) -> dict[str, _Moment]:
-    """When each item's newest ``done`` ledger line says something of it landed.
+) -> dict[str, list[_Moment]]:
+    """When each item's ``done`` ledger lines say something of it landed.
 
     A nonconforming ledger (``entries`` None) is lint's own loud finding;
     the staleness backstop simply has nothing to compare and says nothing.
     """
-    return _newest(
+    return _by_item(
         (item_id, _landed_at(entry))
         for entry in (entries or {}).values()
         if entry.status is Status.DONE
@@ -4182,24 +4198,31 @@ def _last_enriched(
     )
 
 
+# Where a day ends last.
+_LAST_ZONE = datetime.timezone(datetime.timedelta(hours=-12))
+
+
 def _landed_at(entry: LedgerEntry) -> _Moment:
-    # A rerun that found its page as it stood carries the day that page
-    # landed, and the instant it was only looked at again.
-    looked_again = (
-        entry.rerun and entry.at is not None and entry.at.astimezone().date() != entry.date
-    )
-    return entry.date, _DAY_BEGINS if entry.at is None or looked_again else entry.at
+    """When what a ``done`` line records landed, which may be long before the line was written.
+
+    One that re-records an output as it stood carries the day that output
+    landed, and the instant it was only looked at again. It is known by a
+    day already over everywhere at that instant, since which zone wrote it
+    is not on record.
+    """
+    looked_again = entry.at is not None and entry.date < entry.at.astimezone(_LAST_ZONE).date()
+    return _Moment(entry.date, None if looked_again else entry.at)
 
 
-def _digested_on(instance: Instance, live: set[str]) -> dict[str, _Moment]:
-    """When each item's newest digest pass was recorded, by the live item it covers.
+def _digested_on(instance: Instance, live: set[str]) -> dict[str, list[_Moment]]:
+    """When each item's digest passes were recorded, by the live item they cover.
 
     A pass record names the item as of the day it was recorded, like the
     file it covers: resolved the same way (:func:`_dir_owner`), so a
     pre-rename pass still dates the live item's digest and every comparison
     against it survives the rename.
     """
-    return _newest(
+    return _by_item(
         (_dir_owner(item, live), moment)
         for stage, item, moment in _pass_records(instance)
         if stage == "digest" and moment is not None
@@ -4228,10 +4251,10 @@ def _pass_records(instance: Instance) -> Iterator[tuple[object, str, _Moment | N
 def _recorded_at(record: Mapping[str, object]) -> _Moment | None:
     try:
         day = datetime.date.fromisoformat(str(record.get("date")))
-        at = datetime.datetime.fromisoformat(str(record["at"])) if "at" in record else _DAY_ENDS
+        at = datetime.datetime.fromisoformat(str(record["at"])) if "at" in record else None
     except ValueError:
         return None
-    return day, at if at.tzinfo else _DAY_ENDS
+    return _Moment(day, at if at is not None and at.tzinfo else None)
 
 
 def passes_recorded(instance: Instance, live: set[str], stage: str) -> Counter[str]:

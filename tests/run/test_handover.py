@@ -91,6 +91,10 @@ class TestOneJob:
         _, tally = all_there_is(Memory(), job(JobKind.PARKED))
         assert tally.owed == (job(JobKind.PARKED),)
 
+    def test_never_listed_and_found_begun_it_says_what_is_left_of_it(self):
+        begun = dataclasses.replace(job(), missing=(Missing.PLACE, Missing.WIKI))
+        assert listed(Memory(), begun) == [["still missing: a place in the taxonomy, a wiki pass"]]
+
     def test_found_again_with_no_list_given_since_it_counts_nothing(self):
         kept = Memory(tries=tried(job(), 2))
         assert all_there_is(kept, job())[1].kept == kept
@@ -230,6 +234,41 @@ class TestANewRelease:
         ]
 
 
+class TestWhatIsNotWorthTryingAgain:
+    """Going round a list on which nothing changed uses up the tries of one night on another."""
+
+    ONE, TWO = job(subject="one"), job(JobKind.DESCRIBE, "photos")
+
+    @staticmethod
+    def spent(kept: Memory, *found: Job) -> bool:
+        return all_there_is(kept, *found)[1].spent
+
+    @pytest.mark.parametrize("stands", [False, True])
+    @pytest.mark.parametrize("before", [0, 1])
+    def test_a_list_its_session_changed_nothing_of(self, before, stands):
+        stuck = job(JobKind.REPAIR, stands=stands)
+        assert self.spent(given(stuck, tries=tried(stuck, before)), stuck)
+
+    def test_never_one_with_any_job_of_it_done_or_under_way(self):
+        kept = given(self.ONE, self.TWO)
+        assert self.spent(kept, self.ONE, self.TWO)
+        assert not self.spent(kept, self.TWO)
+        assert not self.spent(kept, job(subject="one", state="2"), self.TWO)
+
+    def test_nor_one_nobody_came_back_from(self):
+        assert not self.spent(given(self.ONE, back=False), self.ONE)
+
+    def test_nor_one_found_since_beside_those_just_tried(self):
+        assert not self.spent(given(self.ONE), self.ONE, self.TWO)
+
+    def test_nor_where_its_last_try_has_just_set_all_of_it_aside(self):
+        kept = given(self.ONE, self.TWO, tries=tried(self.ONE, TRIES - 1))
+        assert self.spent(kept, self.ONE, self.TWO)
+        kept = given(self.ONE, tries=tried(self.ONE, TRIES - 1))
+        assert all_there_is(kept, self.ONE)[1].owed == ()
+        assert not self.spent(kept, self.ONE)
+
+
 class TestOneThatStands:
     @pytest.fixture
     def stopping(self) -> Job:
@@ -248,17 +287,6 @@ class TestOneThatStands:
             filed.append(len(kept.unfiled))
         assert filed == [0, 0, 1, 0, 0]
         assert kept.set_aside == ()
-
-    def test_a_session_just_back_from_its_third_try_has_nothing_to_gain(self, stopping):
-        def spent(kept: Memory, *found: Job) -> bool:
-            return all_there_is(kept, *found)[1].spent
-
-        kept = given(stopping, tries=tried(stopping, 2))
-        assert spent(kept, stopping)
-        assert not spent(given(stopping), stopping)
-        never_back = dataclasses.replace(kept, handover=given(stopping, back=False).handover)
-        assert not spent(never_back, stopping)
-        assert not spent(kept, stopping, job())
 
     def test_a_directive_is_never_counted_and_is_spent_at_once(self):
         directive = job(JobKind.DIRECTIVE, "3", stands=True)
