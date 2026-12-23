@@ -5646,8 +5646,12 @@ class TestIssueFiling:
 
     def test_error_outcomes_file_and_appear_on_the_report(self, instance):
         gh = FakeGh()
-        report = run_mod.run(self._crashing_ctx(instance, gh))
-        assert len(gh.of("create")) == 1
+        ctx = self._crashing_ctx(instance, gh)
+        report = run_mod.run(ctx)
+        [created] = gh.of("create")
+        body = created[created.index("--body") + 1]
+        assert f"- engine: {ctx.engine_version}\n" in body
+        assert f"- command: {ctx.command}\n" in body
         assert "**Reported upstream** — 1 issue filed" in report
         assert "filed engine issue" in report
         assert (instance.state_dir / "issue-reports.jsonl").exists()

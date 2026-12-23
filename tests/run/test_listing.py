@@ -370,6 +370,29 @@ class TestASourceLeft:
             write_up.rows[0].get("details", [])
         )
 
+    def test_of_an_item_sharing_a_page_that_landed_under_another_it_is_written_up(self, item):
+        other = "2026-08-18-shared-too-cd34ef"
+        link = "https://example.test/also-walled"
+        add_item(item, other, self.HOME, link)
+        add_unit(item, other, link, **STATES["manual"])
+        found = self.found(item, *looked_at(self.found(item)))
+        assert subjects(found, JobKind.WRITE_UP) == {self.ITEM, other}
+        assert found.unread == ()
+
+    def test_of_an_item_with_only_a_desktops_files_or_half_a_page_is_unread(self, item):
+        shutil.rmtree(item.enrichment_dir / self.ITEM)
+        (item.enrichment_dir / self.ITEM).mkdir()
+        for name in (".DS_Store", "web-1.md.tmp"):
+            (item.enrichment_dir / self.ITEM / name).write_text("x")
+        found = self.found(item, *looked_at(self.found(item)))
+        assert found.unread == (Unread(item=self.ITEM, urls=(self.LINK,)),)
+
+    def test_of_an_item_that_will_not_read_since_stops_nothing(self, item):
+        remembered = looked_at(self.found(item))
+        shutil.rmtree(item.enrichment_dir / self.ITEM)
+        (item.corpus_dir / "2026" / f"{self.ITEM}.md").write_text("no frontmatter\n")
+        assert subjects(self.found(item, *remembered), JobKind.WRITE_UP) == set()
+
     def test_leaves_the_item_digested_as_any_other_is(self, item):
         """Nothing of the verb's minds that a source of the item never came."""
         digest(item, self.ITEM)
@@ -400,6 +423,38 @@ def test_what_a_source_waits_on_is_named(instance, items, state, on):
     [item] = [item for item, mix in items.items() if mix == (state,)]
     [wait] = [wait for wait in found.waits if url_of(item, 0) in wait.urls]
     assert wait.on == on
+
+
+@pytest.mark.usefixtures("items")
+def test_one_a_provider_is_here_for_waits_on_the_engine_itself(instance):
+    found = left(instance, media=MediaFetch.LEAD, provider=True)
+    assert not any(wait.on.startswith("a provider for") for wait in found.waits)
+
+
+@pytest.mark.parametrize("state", list(STATES))
+def test_a_source_of_an_item_gone_since_asks_for_no_write_up(instance, state):
+    """An exclusion takes its files, and its line names an item there is none of."""
+    add_unit(instance, "2026-08-18-gone-ab12cd", "https://example.test/gone", **STATES[state])
+    shutil.rmtree(instance.enrichment_dir / "2026-08-18-gone-ab12cd", ignore_errors=True)
+    found = left(instance, media=MediaFetch.LEAD, provider=False)
+    again = left(
+        instance, media=MediaFetch.LEAD, provider=False, remembered=Memory(left=looked_at(found))
+    )
+    for each in (found, again):
+        assert subjects(each, JobKind.WRITE_UP) == set()
+
+
+def test_media_the_config_keeps_resting_holds_no_later_digest_back(instance):
+    item, page = "2026-08-18-renewals-slip-ab12cd", "https://example.test/pricing"
+    add_item(instance, item, page)
+    digest(instance, item, NOW - ONE_DAY)
+    record_pass(make_ctx(instance, FakeDriver()), item, "wiki")
+    place(instance, item)
+    add_unit(instance, item, page, **STATES["done"])
+    add_unit(instance, item, "https://example.test/lead.jpg", **STATES["queued-media"])
+    (instance.enrichment_dir / item).mkdir(exist_ok=True)
+    found = left(instance, media=MediaFetch.NONE, provider=False)
+    assert subjects(found, JobKind.WRITE_UP) == {item}
 
 
 def test_one_with_no_retry_left_is_for_a_session_and_waits_on_nothing(instance, items):
@@ -502,6 +557,12 @@ class TestAWriteUpListedBefore:
         assert found.writing == (self.DUE,)
         assert self.found(digested) == Left()
 
+    def test_is_credited_with_a_pass_recorded_after_a_torn_line(self, digested):
+        with digested.passes_path.open("a") as passes:
+            passes.write('\n{"item": "2026-08-\n')
+        record_pass(make_ctx(digested, FakeDriver()), self.ITEM, "wiki")
+        assert [job.missing for job in self.found(digested, self.DUE).jobs] == [(Missing.PLACE,)]
+
     def test_is_forgotten_once_it_is_whole(self, digested):
         record_pass(make_ctx(digested, FakeDriver()), self.ITEM, "wiki")
         place(digested, self.ITEM)
@@ -527,6 +588,17 @@ class TestAWriteUpListedBefore:
         found = self.found(digested, self.DUE)
         assert found.writing == (self.DUE,)
         assert [job.missing for job in found.jobs] == [(Missing.DIGEST, Missing.PLACE)]
+
+    def test_is_known_by_the_name_it_was_given_since(self, digested):
+        renamed = "2026-08-18-renewals-late-ab12cd"
+        was = digested.corpus_dir / "2026" / f"{self.ITEM}.md"
+        add_item(digested, renamed)
+        was.unlink()
+        (digested.digests_dir / f"{self.ITEM}.md").rename(digested.digests_dir / f"{renamed}.md")
+        gone = HandedItem(item="2026-08-01-gone-ffffff", digests=0, wikis=0)
+        found = self.found(digested, gone, self.DUE)
+        assert [one.item for one in found.writing] == [renamed]
+        assert [job.subject for job in found.jobs] == [renamed]
 
     def test_is_gone_with_its_item(self, digested):
         (digested.corpus_dir / "2026" / f"{self.ITEM}.md").unlink()

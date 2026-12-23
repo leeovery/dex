@@ -126,6 +126,18 @@ class TestOneJob:
         kept = given(*both, tries=(*tried(both[0], 2), *tried(both[1], 2)))
         assert len(all_there_is(kept, *both)[1].kept.unfiled) == 1
 
+    def test_one_of_each_kind_out_of_tries_is_filed(self):
+        both = (job(), job(JobKind.DESCRIBE, "photos"))
+        kept = given(*both, tries=(*tried(both[0], 2), *tried(both[1], 2)))
+        unfiled = all_there_is(kept, *both)[1].kept.unfiled
+        assert [one.kind for one in unfiled] == ["write-up", "describe"]
+
+    def test_what_it_said_already_stays_beside_how_often_it_was_tried(self):
+        told = dataclasses.replace(job(), rows=({"name": "an-item", "details": ["a photo"]},))
+        assert listed(given(told), told) == [
+            ["a photo", "tried once before; still missing: a digest"]
+        ]
+
 
 class TestAListIsTriedWhole:
     """A session cut short has tried what it reached, and says nothing of the rest."""
@@ -207,6 +219,16 @@ class TestAListIsTriedWhole:
         _, tally = all_there_is(kept, job(JobKind.DESCRIBE, "photos"))
         assert tally.kept == Memory()
 
+    def test_what_is_settled_is_off_an_earlier_list_too(self):
+        rest = job(JobKind.DESCRIBE, "photos")
+        earlier = Handover(at=NOW, jobs=(*as_remembered(self.ONE), *as_remembered(rest)))
+        made = reckon(
+            Memory(carried=(earlier,)), [], settles=lambda one: one.kind == JobKind.WRITE_UP
+        )
+        assert made.closed == as_remembered(self.ONE)
+        [carried] = made.kept.carried
+        assert carried.jobs == as_remembered(rest)
+
     def test_what_a_pass_found_and_gave_up_listing_is_still_to_be_told(self):
         """It was stopped after that by a conflict, which is all it lists."""
         made = reckon(given(self.ONE), [self.ONE], settles=lambda _one: True)
@@ -287,6 +309,7 @@ class TestOneThatStands:
             filed.append(len(kept.unfiled))
         assert filed == [0, 0, 1, 0, 0]
         assert kept.set_aside == ()
+        assert "tried 5 times before; still missing: a digest" in tally.owed[0].notes
 
     def test_a_directive_is_never_counted_and_is_spent_at_once(self):
         directive = job(JobKind.DIRECTIVE, "3", stands=True)
@@ -305,6 +328,9 @@ class TestWhatMayBeLeft:
         assert tally.kept == Memory(left=as_remembered(parked))
         assert looked_at(given(parked)) == {*made.left} == looked_at(tally.kept)
         assert len(all_there_is(tally.kept, job(JobKind.PARKED, state="2"))[1].owed) == 1
+
+    def test_one_gone_since_is_left_no_longer(self):
+        assert all_there_is(Memory(left=as_remembered(job(JobKind.PARKED))))[1].kept == Memory()
 
     def test_not_by_a_session_that_never_came_back(self):
         parked = job(JobKind.PARKED)
@@ -328,6 +354,12 @@ class TestWhatMayBeLeft:
         kept = check_logged(given(check("a")), back=True)
         assert kept.left == ()
         assert kept.handover == Handover(at=NOW, jobs=(finding("a"),), back=True, moved=True)
+
+    def test_one_logged_is_off_every_list_it_was_on(self):
+        earlier = Handover(at=NOW, jobs=as_remembered(check("a")))
+        kept = check_logged(given(job(), back=False, carried=(earlier,)), back=False)
+        assert kept.left == (finding("a"),)
+        assert kept.carried == (Handover(at=NOW, jobs=(), moved=True),)
 
     def test_what_a_session_just_back_was_given_is_nothing_new(self):
         found = [finding("a"), finding("b")]

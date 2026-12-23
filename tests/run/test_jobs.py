@@ -11,6 +11,7 @@ from dex_engine.run import jobs, memory
 from dex_engine.run.git import Change, PathState
 from dex_engine.run.jobs import JobKind, Missing
 from dex_engine.run.state import Unreadable
+from tests.directives.conftest import make_directive
 
 NOW = datetime.datetime(2026, 12, 22, 5, 41, tzinfo=datetime.UTC)
 ITEM = "2026-12-20-renewals-slip-ab12cd"
@@ -256,3 +257,124 @@ def test_a_refused_captures_reason_is_one_line(instance):
     (instance.root / "inbox/a.md").write_text("x")
     job = jobs.refused_capture(instance, "inbox/a.md", "it will\n  not read")
     assert job.rows == ({"name": "inbox/a.md", "details": ["it will not read"]},)
+
+
+class TestEveryKind:
+    @staticmethod
+    def stopping(instance: Instance) -> list[jobs.Job]:
+        changes = {"lens.md": Change(path="lens.md", state=PathState.MODIFIED, changed_at=NOW)}
+        torn = Unreadable(path="state/passes.jsonl", faults=("line 1: torn",))
+        hook = instance.root / "pre-push"
+        return [
+            jobs.astray(instance, ["off main"], changes, hidden=(), given=(), now=NOW),
+            jobs.leftovers(instance, changes, hidden=(), pending=[], given=(), now=NOW),
+            jobs.conflict(instance, {"a.md": None}),
+            jobs.unfit_for_lfs("no", settings="", hook=hook),
+            jobs.unreadable_state(instance, torn),
+            jobs.directive(make_directive(1)),
+        ]
+
+    def test_one_the_run_ends_at_is_never_set_aside(self, instance):
+        found = self.stopping(instance)
+        assert all(job.stands for job in found)
+        assert [job.missing for job in found] == [
+            (Missing.BRANCH,),
+            (Missing.COMMIT,),
+            (Missing.MERGE,),
+            (Missing.LFS,),
+            (Missing.READABLE,),
+            (Missing.DIRECTIVE,),
+        ]
+
+    def test_any_other_may_be(self, instance):
+        scan = unit("file:media/a.pdf", status=Status.WAITING, need=Need.OCR, cognitive=True)
+        found = [
+            jobs.anomaly("two items share an id"),
+            jobs.refused_capture(instance, "inbox/a.md", "it will not read"),
+            jobs.unreadable_item(instance, {"path": "corpus/2026/a.md", "why": "no fence"}),
+            *jobs.parked([unit(), scan]),
+            *jobs.undescribed([{"item": ITEM, "binaries": 3, "described": 0}]),
+            jobs.health_check(TestHealthCheck.outcome(), why="asked for"),
+        ]
+        assert not any(job.stands for job in found)
+        assert [job.missing for job in found] == [
+            (Missing.MIGRATION,),
+            (Missing.CAPTURE,),
+            (Missing.READABLE,),
+            (Missing.JUDGMENT,),
+            (Missing.READING,),
+            (Missing.DESCRIPTION,),
+            (Missing.LINT,),
+        ]
+
+
+class TestWhenItIsAnotherJob:
+    """Whatever a session could have changed of it makes it one, as does a new fault."""
+
+    def test_a_source_to_read(self):
+        def fingerprint(need: Need = Need.OCR, reason: str = "a scan") -> str:
+            row = unit(status=Status.WAITING, reason=reason, need=need, cognitive=True)
+            [job] = jobs.parked([row])
+            assert job.kind is JobKind.READ
+            return job.fingerprint
+
+        assert fingerprint() == fingerprint()
+        assert len({fingerprint(), fingerprint(need=Need.EXTRACT), fingerprint(reason="b")}) == 3
+
+    def test_media_to_describe(self):
+        found = jobs.undescribed(
+            [{"item": ITEM, "binaries": held, "described": 1} for held in (2, 2, 3)]
+        )
+        first, same, more = (job.fingerprint for job in found)
+        assert first == same != more
+
+    def test_what_a_check_found_failing(self):
+        def found(kind: LintFault, text: str) -> memory.Job:
+            [one] = jobs.failures(
+                LintOutcome(report="", exit_code=1, failures=(LintFailure(kind=kind, text=text),))
+            )
+            return one
+
+        first = found(LintFault.BROKEN_LINK, "a").fingerprint
+        assert first == found(LintFault.BROKEN_LINK, "a").fingerprint
+        assert first != found(LintFault.BROKEN_LINK, "b").fingerprint
+
+    def test_a_capture_and_an_item_that_will_not_read(self, instance):
+        path = "inbox/a.md"
+        (instance.root / "inbox").mkdir()
+
+        def fingerprints(why: str) -> list[str]:
+            item = jobs.unreadable_item(instance, {"path": path, "why": why})
+            return [jobs.refused_capture(instance, path, why).fingerprint, item.fingerprint]
+
+        seen = [fingerprints("torn")]
+        (instance.root / path).write_text("x")
+        seen += [fingerprints("torn"), fingerprints("empty")]
+        assert all(len(set(each)) == 3 for each in zip(*seen, strict=True))
+
+    def test_a_checkout_astray(self, instance):
+        def fingerprint(wrong: str) -> str:
+            changes = {"a.md": Change(path="a.md", state=PathState.MODIFIED, changed_at=NOW)}
+            job = jobs.astray(instance, [wrong], changes, hidden=(), given=(), now=NOW)
+            return job.fingerprint
+
+        before = fingerprint("off main")
+        assert before != fingerprint("no branch")
+        (instance.root / "a.md").write_text("x")
+        assert before != fingerprint("off main") == fingerprint("off main")
+
+    def test_a_clone_git_lfs_is_not_set_up_in(self, instance):
+        hook = instance.root / "pre-push"
+
+        def fingerprint(said: str = "no", settings: str = "") -> str:
+            return jobs.unfit_for_lfs(said, settings=settings, hook=hook).fingerprint
+
+        before = fingerprint()
+        assert before == fingerprint(said="worded otherwise")
+        assert before != fingerprint(settings="filter.lfs.required true")
+        hook.write_text("#!/bin/sh\n")
+        assert before != fingerprint()
+
+    def test_a_directive(self):
+        [one, two] = (jobs.directive(make_directive(n)).fingerprint for n in (1, 2))
+        assert one != two
