@@ -46,6 +46,7 @@ class FakeGithub:
         self.lfs_ok = lfs_ok
         self.deleted: list[str] = []
         self.api_calls: list[tuple[str, str]] = []
+        self.posted: list[dict[str, object]] = []
         self.git_calls: list[list[str]] = []
         # Every seam call in one interleaved log, so ordering across seams
         # (git-add BEFORE asset delete) is assertable.
@@ -56,7 +57,7 @@ class FakeGithub:
 
     # -- seams ------------------------------------------------------------
 
-    def api(self, url, token, method="GET", data=None):  # noqa: ARG002 — the fake ignores POST bodies
+    def api(self, url, token, method="GET", data=None):
         assert token, "api must never be called without auth"
         self.api_calls.append((method, url))
         self.ops.append(("api", method, url))
@@ -74,6 +75,7 @@ class FakeGithub:
                 return self.release_status, None
             return 200, {"id": 9, "assets": self.assets}
         if url == f"/repos/{REPO}/releases" and method == "POST":
+            self.posted.append(data or {})
             return 201, {"id": 9}
         raise AssertionError(f"unexpected api call {method} {url}")
 
@@ -421,6 +423,9 @@ class TestReconcileModes:
         gh = FakeGithub(release_status=404)
         assert reconcile(instance, gh.seams()).exit_code == 0
         assert "created inbox release" in gh.out
+        # The tag is where every capture client uploads, and a prerelease is
+        # never shown as the repository's latest release.
+        assert [(made["tag_name"], made["prerelease"]) for made in gh.posted] == [("inbox", True)]
 
     def test_orphaned_assets_reported(self, instance):
         write_capture(instance)  # references asset 123
@@ -438,6 +443,20 @@ class TestReconcileModes:
         reconcile(instance, gh.seams())
         assert "1 asset(s) on the inbox release have no capture pointer" in gh.out
         assert "stray.png" in gh.out
+
+    def test_a_file_whose_capture_still_waits_for_it_is_not_stray(self, instance):
+        # The first capture is one no reader can open, so the pointer that
+        # counts is read past it.
+        unreadable = instance.root / "inbox" / "1.md"
+        unreadable.parent.mkdir(exist_ok=True)
+        unreadable.write_bytes(b"\xff\xfe")
+        write_capture(instance)
+        waiting = {"id": 123, "name": NAME, "size": 3, "url": ASSET_URL}
+        gh = FakeGithub(assets=[waiting, STRAY], lfs_ok=False)
+        reconcile(instance, gh.seams())
+        assert gh.deleted == []
+        assert "1 asset(s) on the inbox release have no capture pointer" in gh.out
+        assert f"{NAME} (3 bytes)" not in gh.out
 
 
 STRAY = {
@@ -458,6 +477,11 @@ class TestResult:
         assert result == InboxResult(
             materialized=1, captures=2, written=(REL, "inbox/20260818-101530.md")
         )
+
+    def test_every_file_brought_in_is_counted(self, instance):
+        write_capture(instance)
+        write_capture(instance, "20260818-101531.md")
+        assert reconcile(instance, FakeGithub().seams()).materialized == 2
 
     def test_no_inbox_is_an_empty_result(self, tmp_path):
         assert reconcile(Instance(root=tmp_path), FakeGithub().seams()) == InboxResult()

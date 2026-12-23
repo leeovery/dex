@@ -1,5 +1,6 @@
 """Tests for lint.py: the mechanical health check."""
 
+import dataclasses
 import datetime
 import json
 from pathlib import Path
@@ -714,6 +715,22 @@ class TestWrite:
         # A second run is clean — the reconcile converged.
         assert "item-count drift (frontmatter `items:` vs members) — none" in lint(instance).report
 
+    @pytest.mark.parametrize(
+        ("before", "after"), [({"items": 3}, {"items": 1}), ({"generated": None}, {})]
+    )
+    def test_write_leaves_the_rest_of_the_page_as_it_was(self, instance, before, after):
+        write_corpus_stub(instance)
+        write_taxonomy(instance, topics={"brewing": {"items": [ITEM]}})
+        body = f"cite `{ITEM}`\n\n---\nitems: 3\n---\n\nThe page's last line.\n"
+        write_page(instance, "brewing", page_text(**before, body=body))
+        write_index(instance, "[[brewing]]\n")
+        lint(instance, write=True)
+        page = instance.root / "wiki" / "topics" / "brewing.md"
+        head, _, rest = page.read_text().partition("\n---\n")
+        assert rest == body
+        assert head.startswith("---\ntopic: brewing\n")
+        assert f"items: {after.get('items', 1)}" in head
+
     def test_missing_closing_fence_is_a_note_never_a_claimed_repair(self, instance):
         write_corpus_stub(instance)
         write_taxonomy(instance, topics={"brewing": {"items": [ITEM]}})
@@ -847,6 +864,21 @@ class TestStateChecks:
         assert "waiting on a capability — `transcribe` 1" in outcome.report
         assert outcome.exit_code == 0
 
+    def test_every_waiting_unit_is_counted_and_no_other(self, instance):
+        self._bare_wiki(instance)
+        for entry in (
+            dataclasses.replace(
+                waiting_entry(Need.TRANSCRIBE, "0000000000"),
+                status=Status.MANUAL,
+                needs=None,
+                reason="login required",
+            ),
+            waiting_entry(Need.TRANSCRIBE, "1111111111"),
+            waiting_entry(Need.TRANSCRIBE, "2222222222"),
+        ):
+            ledger.append(instance.ledger_path, stamped(entry))
+        assert "waiting on a capability — `transcribe` 2" in lint(instance).report
+
     def test_schema_failure_is_loud_and_fails(self, instance):
         self._bare_wiki(instance)
         instance.ledger_path.parent.mkdir(parents=True, exist_ok=True)
@@ -896,6 +928,17 @@ class TestStateChecks:
         outcome = lint(instance)
         assert "harvest passes under old rules (re-judge) — **1**" in outcome.report
         assert f"**{ITEM}** — rules v0" in outcome.report
+
+    def test_a_pass_is_read_whatever_stands_before_it(self, instance):
+        self._bare_wiki(instance)
+        stale = {"stage": "harvest", "item": ITEM, "rules": 0, "date": "2026-08-01"}
+        other = {"stage": "digest", "item": ITEM, "date": "2026-08-01"}
+        instance.passes_path.write_text(
+            "\n".join(
+                ["", '{"stage": "digest", "item"', "[1]", json.dumps(other), json.dumps(stale)]
+            )
+        )
+        assert f"**{ITEM}** — rules v0" in lint(instance).report
 
     def test_latest_pass_supersedes_older_ones(self, instance):
         self._bare_wiki(instance)
